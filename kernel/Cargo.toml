@@ -1,0 +1,16 @@
+[package]
+name = "kernel"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+boot_protocol = { path = "../boot_protocol" }
+x86_64 = "0.15.5"
+spin = "0.9"

@@ -1,0 +1,16 @@
+# Rust
+/target
+**/target
+# Cargo.lock IS committed: reproducible kernel/bootloader builds matter.
+
+# Build artifacts
+/build
+*.img
+*.iso
+*.o
+*.efi
+OVMF_VARS*.fd
+
+# Editor
+.vscode
+*.swp

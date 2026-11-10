@@ -1,0 +1,243 @@
+//! Our own UEFI bootloader.
+//!
+//! Sequence (all firmware calls happen before `exit_boot_services`):
+//!   1. Initialize UEFI helpers (allocator, logger, panic handler).
+//!   2. Query the GOP framebuffer.
+//!   3. Read `kernel.elf` from the boot volume.
+//!   4. Build kernel page tables and load the kernel image (see `paging`).
+//!   5. Allocate the kernel stack and the `BootInfo`/memory-map buffers.
+//!   6. Find the ACPI RSDP in the UEFI configuration table.
+//!   7. Exit boot services, snapshot the memory map into our buffer.
+//!   8. Install the new page tables, switch stacks, and jump to the kernel.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod paging;
+mod serial;
+
+use alloc::vec::Vec;
+
+use boot_protocol::{
+    BootInfo, Framebuffer, MemoryKind, MemoryRegion, BOOT_MAGIC, BOOT_PROTOCOL_REVISION,
+    HHDM_OFFSET,
+};
+use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::cstr16;
+use uefi::fs::{FileSystem, Path};
+use uefi::mem::memory_map::{MemoryMap, MemoryType as MmType};
+use uefi::prelude::*;
+use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::table::cfg::ConfigTableEntry;
+use x86_64::registers::control::{Efer, EferFlags};
+
+/// Kernel stack: 128 KiB.
+const KERNEL_STACK_PAGES: usize = 32;
+/// Memory-map scratch buffer: 4 pages (~680 regions), far more than firmware reports.
+const MEMMAP_PAGES: usize = 4;
+
+#[entry]
+fn main() -> Status {
+    // Blind, unpolled marker: proves the image is executing at all, independent
+    // of UART state or LSR polling.
+    unsafe {
+        for &b in b"BL-START\r\n" {
+            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") b,
+                options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    serial::init();
+    bprintln!("=== UEFI bootloader starting ===");
+    uefi::helpers::init().expect("uefi helpers init failed");
+
+    let fb = query_framebuffer();
+    bprintln!(
+        "framebuffer {}x{} pitch={} @ {:#x}",
+        fb.width,
+        fb.height,
+        fb.pitch,
+        fb.addr
+    );
+
+    let kernel_elf = read_kernel_file();
+    bprintln!("kernel.elf is {} bytes", kernel_elf.len());
+
+    // Build the kernel address space and load the image (uses boot services).
+    let prep = paging::prepare(&kernel_elf);
+    bprintln!(
+        "kernel entry {:#018x}, phys base {:#018x}, pml4 {:#x}",
+        prep.entry,
+        prep.kernel_phys_base,
+        prep.pml4_phys
+    );
+
+    // Allocate the kernel stack and handoff buffers while allocation still works.
+    let stack_phys = alloc_zeroed_pages(KERNEL_STACK_PAGES);
+    let stack_top = HHDM_OFFSET + stack_phys + (KERNEL_STACK_PAGES * 4096) as u64;
+
+    let bootinfo_phys = alloc_zeroed_pages(1);
+    let memmap_phys = alloc_zeroed_pages(MEMMAP_PAGES);
+    let memmap_capacity = (MEMMAP_PAGES * 4096) / core::mem::size_of::<MemoryRegion>();
+
+    let rsdp = find_rsdp();
+    bprintln!("rsdp at {rsdp:#018x}; stack_top {stack_top:#x}; exiting boot services");
+
+    // --- Point of no return: after this, no firmware calls, only memory ops. ---
+    let uefi_map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
+
+    // Snapshot the final memory map into our pre-allocated buffer (identity still
+    // active because we have not switched CR3 yet).
+    let regions = unsafe {
+        core::slice::from_raw_parts_mut(memmap_phys as *mut MemoryRegion, memmap_capacity)
+    };
+    let mut count = 0usize;
+    for desc in uefi_map.entries() {
+        if count >= memmap_capacity {
+            break;
+        }
+        regions[count] = MemoryRegion {
+            start: desc.phys_start,
+            len: desc.page_count * 4096,
+            kind: classify(desc.ty),
+        };
+        count += 1;
+    }
+
+    // Fill in the handoff struct via its identity-mapped physical address.
+    let boot_info = unsafe { &mut *(bootinfo_phys as *mut BootInfo) };
+    *boot_info = BootInfo {
+        magic: BOOT_MAGIC,
+        revision: BOOT_PROTOCOL_REVISION,
+        hhdm_offset: HHDM_OFFSET,
+        framebuffer: fb,
+        memory_map_ptr: HHDM_OFFSET + memmap_phys,
+        memory_map_len: count as u64,
+        rsdp_addr: rsdp,
+        kernel_phys_base: prep.kernel_phys_base,
+        kernel_virt_base: prep.kernel_virt_base,
+    };
+
+    // The kernel reads BootInfo through the HHDM window.
+    let boot_info_virt = HHDM_OFFSET + bootinfo_phys;
+
+    bprintln!("{} mmap regions; jumping to kernel entry {:#x}", count, prep.entry);
+
+    // Enable NX so our W^X segment flags are honored, then hand off.
+    unsafe {
+        Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE));
+        jump_to_kernel(prep.pml4_phys, stack_top, boot_info_virt, prep.entry);
+    }
+}
+
+/// Query the Graphics Output Protocol and capture the linear framebuffer layout.
+fn query_framebuffer() -> Framebuffer {
+    let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
+        .expect("no GraphicsOutput handle");
+    let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
+        .expect("cannot open GraphicsOutput");
+
+    let mode = gop.current_mode_info();
+    let (width, height) = mode.resolution();
+    let stride = mode.stride();
+    let (red_shift, green_shift, blue_shift) = match mode.pixel_format() {
+        PixelFormat::Rgb => (0u8, 8, 16),
+        PixelFormat::Bgr => (16u8, 8, 0),
+        // Bitmask / BltOnly: assume a sane default; refined in a later phase.
+        _ => (0u8, 8, 16),
+    };
+
+    let addr = gop.frame_buffer().as_mut_ptr() as u64;
+
+    Framebuffer {
+        // Framebuffer physical address is < 4 GiB under QEMU, so it is covered by
+        // the HHDM mapping of low memory.
+        addr: HHDM_OFFSET + addr,
+        width: width as u32,
+        height: height as u32,
+        pitch: (stride * 4) as u32,
+        bpp: 32,
+        red_shift,
+        green_shift,
+        blue_shift,
+        _reserved: 0,
+    }
+}
+
+/// Read `kernel.elf` from the volume the bootloader was loaded from.
+fn read_kernel_file() -> Vec<u8> {
+    let proto = boot::get_image_file_system(boot::image_handle())
+        .expect("no SimpleFileSystem on boot volume");
+    let mut fs = FileSystem::new(proto);
+    fs.read(Path::new(cstr16!("kernel.elf")))
+        .expect("cannot read kernel.elf")
+}
+
+/// Allocate `count` zeroed 4 KiB pages; return the physical base address.
+fn alloc_zeroed_pages(count: usize) -> u64 {
+    let ptr = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, count)
+        .expect("allocate_pages failed");
+    let addr = ptr.as_ptr() as u64;
+    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * 4096) };
+    addr
+}
+
+/// Locate the ACPI 2.0 RSDP (fall back to 1.0) in the UEFI configuration table.
+fn find_rsdp() -> u64 {
+    let mut acpi1 = 0u64;
+    let mut acpi2 = 0u64;
+    uefi::system::with_config_table(|entries| {
+        for e in entries {
+            if e.guid == ConfigTableEntry::ACPI2_GUID {
+                acpi2 = e.address as u64;
+            } else if e.guid == ConfigTableEntry::ACPI_GUID {
+                acpi1 = e.address as u64;
+            }
+        }
+    });
+    if acpi2 != 0 {
+        acpi2
+    } else {
+        acpi1
+    }
+}
+
+/// Map a UEFI memory type to our coarse [`MemoryKind`].
+fn classify(ty: MmType) -> MemoryKind {
+    match ty {
+        MmType::CONVENTIONAL => MemoryKind::Usable,
+        MmType::LOADER_CODE
+        | MmType::LOADER_DATA
+        | MmType::BOOT_SERVICES_CODE
+        | MmType::BOOT_SERVICES_DATA => MemoryKind::BootloaderReclaimable,
+        MmType::ACPI_RECLAIM => MemoryKind::AcpiReclaimable,
+        MmType::ACPI_NON_VOLATILE => MemoryKind::AcpiNvs,
+        MmType::UNUSABLE => MemoryKind::BadMemory,
+        _ => MemoryKind::Reserved,
+    }
+}
+
+/// Install the kernel page tables, switch to the kernel stack, and jump to the
+/// kernel entry point with `BootInfo` in `RDI`. Never returns.
+///
+/// # Safety
+/// `pml4_phys` must be a valid PML4 that maps the identity region (so the next
+/// instructions stay valid across the `CR3` load), the kernel image at `entry`,
+/// and the stack at `stack_top`.
+unsafe fn jump_to_kernel(pml4_phys: u64, stack_top: u64, boot_info: u64, entry: u64) -> ! {
+    core::arch::asm!(
+        "cli",
+        "mov cr3, {pml4}",     // install kernel page tables
+        "mov rsp, {stack}",    // switch to the kernel stack (16-byte aligned)
+        "push 0",              // fake return address -> correct SysV entry alignment
+        "mov rdi, {info}",     // first argument: &BootInfo
+        "jmp {entry}",
+        pml4 = in(reg) pml4_phys,
+        stack = in(reg) stack_top,
+        info = in(reg) boot_info,
+        entry = in(reg) entry,
+        options(noreturn),
+    )
+}

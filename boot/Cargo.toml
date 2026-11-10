@@ -1,0 +1,21 @@
+[package]
+name = "boot"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+boot_protocol = { path = "../boot_protocol" }
+x86_64 = "0.15.5"
+xmas-elf = "0.10"
+log = "0.4"
+
+[dependencies.uefi]
+version = "0.41"
+features = ["alloc", "global_allocator", "logger", "panic_handler"]
