@@ -9,7 +9,8 @@ use alloc::{format, vec};
 use crate::gfx::{Canvas, Size, Weight};
 use crate::{apic, cpu, pmm, sched};
 
-const TEXT: (u8, u8, u8) = (56, 56, 60);
+const TEXT: (u8, u8, u8) = (222, 224, 230);
+const MUTED: (u8, u8, u8) = (140, 144, 156);
 
 const LINE_H: usize = 20;
 const FONT: Size = Size::Size16;
@@ -84,7 +85,13 @@ impl Terminal {
 
         let mut yy = y;
         for i in start..self.lines.len() {
-            cv.text(&self.lines[i], x, yy, TEXT, FONT, Weight::Regular);
+            let line = &self.lines[i];
+            if let Some(rest) = line.strip_prefix("$ ") {
+                cv.text("$", x, yy, accent, FONT, Weight::Regular);
+                cv.text(rest, x + cw * 2, yy, TEXT, FONT, Weight::Bold);
+            } else {
+                cv.text(line, x, yy, MUTED, FONT, Weight::Regular);
+            }
             yy += LINE_H;
         }
         // Prompt line: accent "$", then the current input, then a blinking block.

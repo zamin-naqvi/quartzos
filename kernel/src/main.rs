@@ -21,6 +21,7 @@ mod framebuffer;
 mod gdt;
 mod gfx;
 mod heap;
+mod icon;
 mod interrupts;
 mod kbd;
 mod mouse;

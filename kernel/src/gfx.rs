@@ -17,6 +17,7 @@ pub type Rgb = (u8, u8, u8);
 
 pub struct Canvas {
     buf: Vec<u32>,
+    shadow: Vec<u32>, // last pixels written to the framebuffer
     w: usize,
     h: usize,
     rs: u32,
@@ -29,6 +30,82 @@ pub struct Canvas {
 #[inline]
 fn lerp(a: u8, b: u8, t: u32) -> u8 {
     ((a as u32 * (255 - t) + b as u32 * t) / 255) as u8
+}
+
+/// Fast f32 square root (bit-hack seed + two Newton steps). Good enough for
+/// anti-aliasing coverage; avoids pulling in libm for `f32::sqrt`.
+#[inline]
+pub fn fsqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let i = x.to_bits();
+    let i = 0x1fbd_1df5u32.wrapping_add(i >> 1);
+    let mut y = f32::from_bits(i);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y
+}
+
+/// Anti-aliased coverage (0..1) of a rounded rect for a pixel center at
+/// (`px`,`py`) within a `w`x`h` rect of corner radius `r`. Signed-distance based.
+#[inline]
+fn round_cov(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let r = r.min(hx).min(hy).max(0.0);
+    let qx = (px - hx).abs() - (hx - r);
+    let qy = (py - hy).abs() - (hy - r);
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    let outside = fsqrt(ax * ax + ay * ay);
+    let inside = qx.max(qy).min(0.0);
+    let d = outside + inside - r; // < 0 inside
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Separable box blur over a heap RGB buffer (used by frosted panels).
+fn blur_vec(buf: &mut [Rgb], w: usize, h: usize, radius: i32, passes: usize) {
+    if radius <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = buf.to_vec();
+    for _ in 0..passes {
+        for j in 0..h {
+            for i in 0..w {
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                let lo = i as i32 - radius;
+                let hi = i as i32 + radius;
+                for k in lo..=hi {
+                    if k >= 0 && (k as usize) < w {
+                        let p = buf[j * w + k as usize];
+                        r += p.0 as u32;
+                        g += p.1 as u32;
+                        b += p.2 as u32;
+                        n += 1;
+                    }
+                }
+                tmp[j * w + i] = ((r / n) as u8, (g / n) as u8, (b / n) as u8);
+            }
+        }
+        for i in 0..w {
+            for j in 0..h {
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                let lo = j as i32 - radius;
+                let hi = j as i32 + radius;
+                for k in lo..=hi {
+                    if k >= 0 && (k as usize) < h {
+                        let p = tmp[k as usize * w + i];
+                        r += p.0 as u32;
+                        g += p.1 as u32;
+                        b += p.2 as u32;
+                        n += 1;
+                    }
+                }
+                buf[j * w + i] = ((r / n) as u8, (g / n) as u8, (b / n) as u8);
+            }
+        }
+    }
 }
 
 fn isqrt(n: i32) -> i32 {
@@ -50,6 +127,7 @@ impl Canvas {
         let h = fb.height as usize;
         Self {
             buf: vec![0u32; w * h],
+            shadow: vec![0xFFFF_FFFFu32; w * h], // force a full first paint
             w,
             h,
             rs: fb.red_shift as u32,
@@ -345,6 +423,263 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased filled rounded rectangle, alpha-blended over the backbuffer.
+    /// Only the four corner boxes pay the per-pixel distance cost; straight rows
+    /// blend at full alpha, which keeps large panels cheap.
+    pub fn fill_round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, a: u8) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if r <= 0 {
+            self.fill_rect_blend(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize, c, a);
+            return;
+        }
+        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
+        for j in 0..h {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let corner_row = j < r || j >= h - r;
+            for i in 0..w {
+                let px = x + i;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let aa = if corner_row && (i < r || i >= w - r) {
+                    let cov = round_cov(i as f32 + 0.5, j as f32 + 0.5, wf, hf, rf);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    (a as f32 * cov) as u8
+                } else {
+                    a
+                };
+                if aa == 0 {
+                    continue;
+                }
+                self.blend(px as usize, py as usize, c, aa);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded-rect hairline border of thickness `t` px. The deep
+    /// interior is skipped with integer tests before the distance math.
+    pub fn stroke_round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, a: u8, t: f32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
+        let ti = t as i32 + 2;
+        for j in 0..h {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let near_tb = j < r || j >= h - r || j < ti || j >= h - ti;
+            for i in 0..w {
+                let px = x + i;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let near_lr = i < r || i >= w - r || i < ti || i >= w - ti;
+                if !near_tb && !near_lr {
+                    continue; // deep interior: band is zero
+                }
+                let fx = i as f32 + 0.5;
+                let fy = j as f32 + 0.5;
+                let outer = round_cov(fx, fy, wf, hf, rf);
+                let inner = round_cov(fx - t, fy - t, wf - 2.0 * t, hf - 2.0 * t, (rf - t).max(0.0));
+                let band = (outer - inner).clamp(0.0, 1.0);
+                if band <= 0.0 {
+                    continue;
+                }
+                let aa = (a as f32 * band) as u8;
+                if aa == 0 {
+                    continue;
+                }
+                self.blend(px as usize, py as usize, c, aa);
+            }
+        }
+    }
+
+    /// Frosted-glass rounded panel: blur the backdrop *within the rounded mask*
+    /// and composite a translucent `tint` on top, leaving the pixels outside the
+    /// rounded corners untouched (no square halo). Anti-aliased edges.
+    pub fn frosted(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, tint: Rgb, a: u8, blur: i32, passes: usize) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y1 = (y + h).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let rw = (x1 - x0) as usize;
+        let rh = (y1 - y0) as usize;
+        let offx = (x0 - x) as f32;
+        let offy = (y0 - y) as f32;
+
+        let mut orig = vec![(0u8, 0u8, 0u8); rw * rh];
+        for j in 0..rh {
+            for i in 0..rw {
+                orig[j * rw + i] = self.unpack(self.buf[(y0 as usize + j) * self.w + x0 as usize + i]);
+            }
+        }
+        let mut blurred = orig.clone();
+        blur_vec(&mut blurred, rw, rh, blur, passes);
+
+        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
+        let mix = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
+        for j in 0..rh {
+            for i in 0..rw {
+                let cov = round_cov(offx + i as f32 + 0.5, offy + j as f32 + 0.5, wf, hf, rf);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let bl = blurred[j * rw + i];
+                let mixed = (mix(tint.0, bl.0), mix(tint.1, bl.1), mix(tint.2, bl.2));
+                let out = if cov >= 1.0 {
+                    mixed
+                } else {
+                    let o = orig[j * rw + i];
+                    let lp = |s: u8, d: u8| (s as f32 * (1.0 - cov) + d as f32 * cov) as u8;
+                    (lp(o.0, mixed.0), lp(o.1, mixed.1), lp(o.2, mixed.2))
+                };
+                self.buf[(y0 as usize + j) * self.w + x0 as usize + i] = self.pack(out);
+            }
+        }
+    }
+
+    /// Precompute two full-screen packed layers from the wallpaper (done once):
+    /// the cover-fit background, and a blurred copy used as the "Mica" material.
+    /// Per frame we then just memcpy the background and sample the blur — no live
+    /// blur, which keeps the compositor fast.
+    pub fn wallpaper_layers(&self, rgb: &[u8], sw: usize, sh: usize) -> (Vec<u32>, Vec<u32>) {
+        let (w, h) = (self.w, self.h);
+        let mut cover = vec![(0u8, 0u8, 0u8); w * h];
+        if sw > 0 && sh > 0 {
+            let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
+            let ox = (sw as f32 * scale - w as f32) * 0.5;
+            let oy = (sh as f32 * scale - h as f32) * 0.5;
+            for y in 0..h {
+                let sy = (((y as f32 + oy) / scale) as usize).min(sh - 1);
+                for x in 0..w {
+                    let sx = (((x as f32 + ox) / scale) as usize).min(sw - 1);
+                    let i = (sy * sw + sx) * 3;
+                    cover[y * w + x] = (rgb[i], rgb[i + 1], rgb[i + 2]);
+                }
+            }
+        }
+        let bg: Vec<u32> = cover.iter().map(|&c| self.pack(c)).collect();
+        let mut blurred = cover;
+        blur_vec(&mut blurred, w, h, 9, 2);
+        let blur: Vec<u32> = blurred.iter().map(|&c| self.pack(c)).collect();
+        (bg, blur)
+    }
+
+    /// Copy a precomputed full-screen packed layer into the backbuffer.
+    pub fn blit_cached(&mut self, buf: &[u32]) {
+        let n = (self.w * self.h).min(buf.len());
+        self.buf[..n].copy_from_slice(&buf[..n]);
+    }
+
+    /// Mica-style rounded panel: sample the precomputed blurred wallpaper within
+    /// the rounded mask and composite a translucent `tint` on top. Cheap (no live
+    /// blur); anti-aliased edges; pixels outside the corners are left as-is.
+    pub fn mica(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, blur: &[u32], tint: Rgb, a: u8) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let mix = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
+        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
+        for j in 0..h {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let corner_row = r > 0 && (j < r || j >= h - r);
+            for i in 0..w {
+                let px = x + i;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let cov = if corner_row && (i < r || i >= w - r) {
+                    round_cov(i as f32 + 0.5, j as f32 + 0.5, wf, hf, rf)
+                } else {
+                    1.0
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let idx = py as usize * self.w + px as usize;
+                let s = self.unpack(blur[idx]);
+                let mixed = (mix(tint.0, s.0), mix(tint.1, s.1), mix(tint.2, s.2));
+                if cov >= 1.0 {
+                    self.buf[idx] = self.pack(mixed);
+                } else {
+                    let o = self.unpack(self.buf[idx]);
+                    let lp = |s: u8, d: u8| (s as f32 * (1.0 - cov) + d as f32 * cov) as u8;
+                    self.buf[idx] = self.pack((lp(o.0, mixed.0), lp(o.1, mixed.1), lp(o.2, mixed.2)));
+                }
+            }
+        }
+    }
+
+    /// Copy only a sub-rectangle of the backbuffer to the framebuffer.
+    /// Used to restore clean UI under the moving cursor (damage repaint).
+    pub fn present_region(&self, x: i32, y: i32, w: i32, h: i32) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y1 = (y + h).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let dst = self.fb_addr as *mut u32;
+        let cols = (x1 - x0) as usize;
+        for yy in y0..y1 {
+            let src_off = yy as usize * self.w + x0 as usize;
+            let dst_off = yy as usize * self.fb_stride + x0 as usize;
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.buf.as_ptr().add(src_off), dst.add(dst_off), cols);
+            }
+        }
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
+    /// Composite a straight-alpha RGBA `sprite` over the backbuffer and write the
+    /// result straight to the framebuffer (only the sprite's box). The backbuffer
+    /// itself is left untouched, so it stays a clean UI layer for the next repaint.
+    pub fn present_overlay(&self, x: i32, y: i32, sprite: &[u8], sw: usize, sh: usize) {
+        let dst = self.fb_addr as *mut u32;
+        for row in 0..sh as i32 {
+            let py = y + row;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            for col in 0..sw as i32 {
+                let px = x + col;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let si = (row as usize * sw + col as usize) * 4;
+                let a = sprite[si + 3];
+                if a == 0 {
+                    continue;
+                }
+                let out = if a == 255 {
+                    (sprite[si], sprite[si + 1], sprite[si + 2])
+                } else {
+                    let base = self.unpack(self.buf[py as usize * self.w + px as usize]);
+                    let m = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
+                    (m(sprite[si], base.0), m(sprite[si + 1], base.1), m(sprite[si + 2], base.2))
+                };
+                unsafe { *dst.add(py as usize * self.fb_stride + px as usize) = self.pack(out) };
+            }
+        }
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
     /// Copy the backbuffer to the framebuffer.
     pub fn present(&self) {
         let src = self.buf.as_ptr();
@@ -352,6 +687,36 @@ impl Canvas {
         for y in 0..self.h {
             unsafe {
                 core::ptr::copy_nonoverlapping(src.add(y * self.w), dst.add(y * self.fb_stride), self.w);
+            }
+        }
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
+    /// Present only the pixels that changed since the last present. Diffs the
+    /// backbuffer against a shadow of what's on screen and writes just the
+    /// changed span of each row. This keeps framebuffer traffic (the slow path
+    /// in a VM) proportional to what actually moved, not the whole screen.
+    pub fn present_diff(&mut self) {
+        let dst = self.fb_addr as *mut u32;
+        for y in 0..self.h {
+            let row = y * self.w;
+            let mut lo = usize::MAX;
+            let mut hi = 0usize;
+            for x in 0..self.w {
+                if self.buf[row + x] != self.shadow[row + x] {
+                    if lo == usize::MAX {
+                        lo = x;
+                    }
+                    hi = x;
+                }
+            }
+            if lo != usize::MAX {
+                let n = hi - lo + 1;
+                let drow = y * self.fb_stride + lo;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.buf.as_ptr().add(row + lo), dst.add(drow), n);
+                }
+                self.shadow[row + lo..=row + hi].copy_from_slice(&self.buf[row + lo..=row + hi]);
             }
         }
         unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
