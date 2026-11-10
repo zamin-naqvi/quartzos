@@ -131,6 +131,11 @@ pub fn position() -> (i32, i32) {
     (MOUSE_X.load(Ordering::Relaxed), MOUSE_Y.load(Ordering::Relaxed))
 }
 
+/// Whether the left button is currently held (for drag).
+pub fn left_down() -> bool {
+    LEFT_DOWN.load(Ordering::Relaxed)
+}
+
 /// Consume a pending left-click (press edge). Returns true once per click.
 pub fn take_click() -> bool {
     CLICK_LATCH.swap(false, Ordering::Relaxed)

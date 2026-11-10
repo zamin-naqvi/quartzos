@@ -102,6 +102,14 @@ impl Canvas {
         self.buf[i] = self.pack((mix(c.0, d.0), mix(c.1, d.1), mix(c.2, d.2)));
     }
 
+    /// Fill the whole canvas with a solid color.
+    pub fn fill(&mut self, c: Rgb) {
+        let p = self.pack(c);
+        for v in self.buf.iter_mut() {
+            *v = p;
+        }
+    }
+
     /// Vertical gradient filling the whole canvas.
     pub fn gradient_v(&mut self, top: Rgb, bottom: Rgb) {
         for y in 0..self.h {
@@ -191,6 +199,69 @@ impl Canvas {
 
     pub fn text_width(&self, s: &str, size: RasterHeight, weight: FontWeight) -> usize {
         s.chars().count() * get_raster_width(weight, size)
+    }
+
+    /// Filled circle (used for icon details and window buttons).
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, c: Rgb) {
+        if r <= 0 {
+            return;
+        }
+        let r2 = r * r;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy <= r2 {
+                    let (x, y) = (cx + dx, cy + dy);
+                    if x >= 0 && y >= 0 {
+                        self.put(x as usize, y as usize, c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 2px-thick line (Bresenham). Handy for icon strokes.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgb) {
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        loop {
+            for oy in 0..2 {
+                for ox in 0..2 {
+                    if x + ox >= 0 && y + oy >= 0 {
+                        self.put((x + ox) as usize, (y + oy) as usize, c);
+                    }
+                }
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// Nearest-neighbour scaled RGBA blit (for shrinking the logo to an icon).
+    pub fn blit_rgba_scaled(&mut self, dx: usize, dy: usize, dw: usize, dh: usize, src: &[u8], sw: usize, sh: usize) {
+        for y in 0..dh {
+            for x in 0..dw {
+                let sx = x * sw / dw;
+                let sy = y * sh / dh;
+                let i = (sy * sw + sx) * 4;
+                if i + 3 < src.len() {
+                    let a = src[i + 3];
+                    if a > 0 {
+                        self.blend(dx + x, dy + y, (src[i], src[i + 1], src[i + 2]), a);
+                    }
+                }
+            }
+        }
     }
 
     /// Copy the backbuffer to the framebuffer.

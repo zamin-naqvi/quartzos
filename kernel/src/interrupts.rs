@@ -98,7 +98,8 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
-    let _scancode: u8 = unsafe { Port::new(0x60).read() };
+    let scancode: u8 = unsafe { Port::new(0x60).read() };
+    crate::kbd::on_scancode(scancode);
     apic::eoi();
 }
 

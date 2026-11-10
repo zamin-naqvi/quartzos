@@ -28,6 +28,7 @@ mod sched;
 mod serial;
 mod smp;
 mod splash;
+mod terminal;
 mod text;
 mod vmm;
 

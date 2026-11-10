@@ -5,6 +5,9 @@
 //! and tell the keyboard to start scanning. All polling loops are bounded so a
 //! misbehaving controller can never hang the boot.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use spin::Mutex;
 use x86_64::instructions::port::Port;
 
 const DATA: u16 = 0x60;
@@ -74,4 +77,95 @@ pub fn init() {
     if wait_output_full() {
         let _ = read_data();
     }
+}
+
+// --- Scancode (set 1) decoding + a small input ring buffer ---
+
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+struct Ring {
+    buf: [u8; 256],
+    head: usize,
+    tail: usize,
+}
+
+impl Ring {
+    fn push(&mut self, c: u8) {
+        let n = (self.tail + 1) % 256;
+        if n != self.head {
+            self.buf[self.tail] = c;
+            self.tail = n;
+        }
+    }
+    fn pop(&mut self) -> Option<u8> {
+        if self.head == self.tail {
+            None
+        } else {
+            let c = self.buf[self.head];
+            self.head = (self.head + 1) % 256;
+            Some(c)
+        }
+    }
+}
+
+static INPUT: Mutex<Ring> = Mutex::new(Ring { buf: [0; 256], head: 0, tail: 0 });
+
+/// Translate a set-1 make code to an ASCII byte (0 = none). Enter -> '\n',
+/// Backspace -> 0x08, Tab -> '\t'.
+fn translate(code: u8, shift: bool) -> u8 {
+    let c = match code {
+        0x02..=0x0B => {
+            let base = b"1234567890";
+            let sh = b"!@#$%^&*()";
+            return if shift { sh[(code - 0x02) as usize] } else { base[(code - 0x02) as usize] };
+        }
+        0x0C => return if shift { b'_' } else { b'-' },
+        0x0D => return if shift { b'+' } else { b'=' },
+        0x0E => return 0x08, // backspace
+        0x0F => return b'\t',
+        0x1C => return b'\n',
+        0x39 => return b' ',
+        0x1A => return if shift { b'{' } else { b'[' },
+        0x1B => return if shift { b'}' } else { b']' },
+        0x27 => return if shift { b':' } else { b';' },
+        0x28 => return if shift { b'"' } else { b'\'' },
+        0x29 => return if shift { b'~' } else { b'`' },
+        0x2B => return if shift { b'|' } else { b'\\' },
+        0x33 => return if shift { b'<' } else { b',' },
+        0x34 => return if shift { b'>' } else { b'.' },
+        0x35 => return if shift { b'?' } else { b'/' },
+        // Letter rows, mapped to their characters.
+        0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r', 0x14 => b't',
+        0x15 => b'y', 0x16 => b'u', 0x17 => b'i', 0x18 => b'o', 0x19 => b'p',
+        0x1E => b'a', 0x1F => b's', 0x20 => b'd', 0x21 => b'f', 0x22 => b'g',
+        0x23 => b'h', 0x24 => b'j', 0x25 => b'k', 0x26 => b'l',
+        0x2C => b'z', 0x2D => b'x', 0x2E => b'c', 0x2F => b'v', 0x30 => b'b',
+        0x31 => b'n', 0x32 => b'm',
+        _ => return 0,
+    };
+    if shift {
+        c.to_ascii_uppercase()
+    } else {
+        c
+    }
+}
+
+/// Feed a raw scancode (called from the IRQ 1 handler).
+pub fn on_scancode(code: u8) {
+    match code {
+        0x2A | 0x36 => SHIFT.store(true, Ordering::Relaxed),
+        0xAA | 0xB6 => SHIFT.store(false, Ordering::Relaxed),
+        _ if code & 0x80 == 0 => {
+            let ch = translate(code, SHIFT.load(Ordering::Relaxed));
+            if ch != 0 {
+                INPUT.lock().push(ch);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pop the next decoded key, if any.
+pub fn pop_char() -> Option<u8> {
+    INPUT.lock().pop()
 }
