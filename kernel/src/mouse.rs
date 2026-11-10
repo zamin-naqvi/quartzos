@@ -1,0 +1,137 @@
+//! PS/2 mouse: enables the auxiliary device and tracks cursor position/buttons.
+//!
+//! IRQ 12 delivers 3-byte packets. We keep an absolute cursor position (clamped
+//! to the screen) updated from the relative deltas, plus a left-button click
+//! latch the desktop can consume.
+
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+use spin::Mutex;
+use x86_64::instructions::port::Port;
+
+const DATA: u16 = 0x60;
+const STATUS_CMD: u16 = 0x64;
+const SPIN_LIMIT: u32 = 100_000;
+
+static MOUSE_X: AtomicI32 = AtomicI32::new(100);
+static MOUSE_Y: AtomicI32 = AtomicI32::new(100);
+static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+static CLICK_LATCH: AtomicBool = AtomicBool::new(false);
+static MAX_X: AtomicI32 = AtomicI32::new(1279);
+static MAX_Y: AtomicI32 = AtomicI32::new(799);
+
+struct PacketState {
+    cycle: u8,
+    bytes: [u8; 3],
+}
+static STATE: Mutex<PacketState> = Mutex::new(PacketState { cycle: 0, bytes: [0; 3] });
+
+fn status() -> u8 {
+    unsafe { Port::<u8>::new(STATUS_CMD).read() }
+}
+fn wait_input_clear() {
+    for _ in 0..SPIN_LIMIT {
+        if status() & 0b10 == 0 {
+            return;
+        }
+    }
+}
+fn wait_output_full() -> bool {
+    for _ in 0..SPIN_LIMIT {
+        if status() & 0b01 != 0 {
+            return true;
+        }
+    }
+    false
+}
+fn write_cmd(b: u8) {
+    wait_input_clear();
+    unsafe { Port::<u8>::new(STATUS_CMD).write(b) };
+}
+fn write_data(b: u8) {
+    wait_input_clear();
+    unsafe { Port::<u8>::new(DATA).write(b) };
+}
+fn read_data() -> u8 {
+    unsafe { Port::<u8>::new(DATA).read() }
+}
+
+/// Send a command byte to the mouse (via the 0xD4 prefix) and eat the ACK.
+fn mouse_cmd(b: u8) {
+    write_cmd(0xD4);
+    write_data(b);
+    if wait_output_full() {
+        let _ = read_data();
+    }
+}
+
+/// Set the screen bounds the cursor is clamped to, and center it.
+pub fn set_bounds(w: i32, h: i32) {
+    MAX_X.store(w - 1, Ordering::Relaxed);
+    MAX_Y.store(h - 1, Ordering::Relaxed);
+    MOUSE_X.store(w / 2, Ordering::Relaxed);
+    MOUSE_Y.store(h / 2, Ordering::Relaxed);
+}
+
+/// Initialize the auxiliary (mouse) device and enable IRQ 12.
+pub fn init() {
+    write_cmd(0xA8); // enable aux device
+
+    // Enable IRQ12 (bit1) in the controller config byte.
+    write_cmd(0x20);
+    let cfg = if wait_output_full() { read_data() } else { 0 };
+    let cfg = cfg | 0x02;
+    write_cmd(0x60);
+    write_data(cfg);
+
+    mouse_cmd(0xF6); // defaults
+    mouse_cmd(0xF4); // enable data reporting
+}
+
+/// Called by the IRQ 12 handler with the byte available on port 0x60.
+pub fn on_byte(byte: u8) {
+    let mut st = STATE.lock();
+    match st.cycle {
+        0 => {
+            // First byte must have bit3 set; otherwise resync.
+            if byte & 0x08 == 0 {
+                return;
+            }
+            st.bytes[0] = byte;
+            st.cycle = 1;
+        }
+        1 => {
+            st.bytes[1] = byte;
+            st.cycle = 2;
+        }
+        _ => {
+            st.bytes[2] = byte;
+            st.cycle = 0;
+            let flags = st.bytes[0];
+            let dx = st.bytes[1] as i8 as i32;
+            let dy = st.bytes[2] as i8 as i32;
+
+            let nx = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, MAX_X.load(Ordering::Relaxed));
+            // Screen Y grows downward; mouse Y grows upward.
+            let ny = (MOUSE_Y.load(Ordering::Relaxed) - dy).clamp(0, MAX_Y.load(Ordering::Relaxed));
+            MOUSE_X.store(nx, Ordering::Relaxed);
+            MOUSE_Y.store(ny, Ordering::Relaxed);
+
+            let left = flags & 0x01 != 0;
+            if left && !LEFT_DOWN.load(Ordering::Relaxed) {
+                CLICK_LATCH.store(true, Ordering::Relaxed); // press edge
+            }
+            LEFT_DOWN.store(left, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Current cursor position.
+pub fn position() -> (i32, i32) {
+    (MOUSE_X.load(Ordering::Relaxed), MOUSE_Y.load(Ordering::Relaxed))
+}
+
+/// Consume a pending left-click (press edge). Returns true once per click.
+pub fn take_click() -> bool {
+    CLICK_LATCH.swap(false, Ordering::Relaxed)
+}

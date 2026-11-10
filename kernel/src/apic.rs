@@ -16,6 +16,7 @@ use crate::vmm;
 // Interrupt vectors.
 pub const TIMER_VECTOR: u8 = 0x20;
 pub const KEYBOARD_VECTOR: u8 = 0x21;
+pub const MOUSE_VECTOR: u8 = 0x2C;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
 // LAPIC register offsets (bytes).
@@ -121,9 +122,11 @@ pub fn init(madt: &Madt) -> (u64, u32) {
     lapic_write(LAPIC_LVT_TIMER, TIMER_VECTOR as u32 | TIMER_PERIODIC);
     lapic_write(LAPIC_TIMER_INIT, (lapic_per_ms * 10).max(1));
 
-    // Route the keyboard to the BSP.
+    // Route the keyboard and mouse to the BSP.
     if IOAPIC_VIRT.load(Ordering::Relaxed) != 0 {
-        route_irq(madt.keyboard_gsi, KEYBOARD_VECTOR, BSP_APIC_ID.load(Ordering::Relaxed));
+        let bsp = BSP_APIC_ID.load(Ordering::Relaxed);
+        route_irq(madt.keyboard_gsi, KEYBOARD_VECTOR, bsp);
+        route_irq(madt.mouse_gsi, MOUSE_VECTOR, bsp);
     }
 
     (tsc_per_ms, lapic_per_ms)

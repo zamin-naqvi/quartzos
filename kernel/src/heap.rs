@@ -11,8 +11,8 @@ use crate::{pmm, vmm};
 
 /// Virtual base of the kernel heap.
 pub const HEAP_BASE: u64 = 0xffff_c000_0000_0000;
-/// Heap size (8 MiB).
-pub const HEAP_SIZE: usize = 8 * 1024 * 1024;
+/// Heap size (32 MiB) — large enough for a full-screen double buffer.
+pub const HEAP_SIZE: usize = 32 * 1024 * 1024;
 
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();

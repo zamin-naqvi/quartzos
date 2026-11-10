@@ -23,6 +23,8 @@ pub struct Madt {
     pub cpu_count: usize,
     /// GSI the PS/2 keyboard (IRQ 1) is wired to (after source overrides).
     pub keyboard_gsi: u32,
+    /// GSI the PS/2 mouse (IRQ 12) is wired to (after source overrides).
+    pub mouse_gsi: u32,
 }
 
 #[inline]
@@ -77,7 +79,8 @@ pub fn parse(rsdp_phys: u64, hhdm: u64) -> Option<Madt> {
         ioapic_gsi_base: 0,
         cpu_apic_ids: [0; MAX_CPUS],
         cpu_count: 0,
-        keyboard_gsi: 1, // default: IRQ 1 == GSI 1 unless overridden
+        keyboard_gsi: 1,  // default: IRQ 1 == GSI 1 unless overridden
+        mouse_gsi: 12,    // default: IRQ 12 == GSI 12 unless overridden
     };
 
     // Walk the variable-length entries.
@@ -112,6 +115,8 @@ pub fn parse(rsdp_phys: u64, hhdm: u64) -> Option<Madt> {
                 let gsi: u32 = unsafe { rd(ent + 4) };
                 if source == 1 {
                     result.keyboard_gsi = gsi;
+                } else if source == 12 {
+                    result.mouse_gsi = gsi;
                 }
             }
             5 => {

@@ -29,6 +29,7 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     // Hardware IRQs routed through the APIC.
     idt[apic::TIMER_VECTOR].set_handler_fn(timer_handler);
     idt[apic::KEYBOARD_VECTOR].set_handler_fn(keyboard_handler);
+    idt[apic::MOUSE_VECTOR].set_handler_fn(mouse_handler);
     idt[apic::SPURIOUS_VECTOR].set_handler_fn(spurious_handler);
     idt
 });
@@ -97,8 +98,13 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
-    let scancode: u8 = unsafe { Port::new(0x60).read() };
-    serial_println!("[kbd] scancode {:#04x}", scancode);
+    let _scancode: u8 = unsafe { Port::new(0x60).read() };
+    apic::eoi();
+}
+
+extern "x86-interrupt" fn mouse_handler(_frame: InterruptStackFrame) {
+    let byte: u8 = unsafe { Port::new(0x60).read() };
+    crate::mouse::on_byte(byte);
     apic::eoi();
 }
 

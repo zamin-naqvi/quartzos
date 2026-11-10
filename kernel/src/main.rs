@@ -15,17 +15,19 @@ mod acpi;
 mod apic;
 mod assets;
 mod cpu;
+mod desktop;
 mod framebuffer;
 mod gdt;
+mod gfx;
 mod heap;
 mod interrupts;
 mod kbd;
+mod mouse;
 mod pmm;
 mod sched;
 mod serial;
 mod smp;
 mod splash;
-mod status;
 mod text;
 mod vmm;
 
@@ -108,6 +110,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
             lapic_per_ms
         );
         kbd::init();
+        mouse::init();
         x86_64::instructions::interrupts::enable();
 
         // Confirm timer interrupts fire: ~10 ticks should elapse over 100 ms.
@@ -166,14 +169,15 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
     if timer_live {
-        serial_println!("=== init complete; starting scheduler ===");
-        let free_mib = (pmm::free_frames() as u64) * 4096 / (1024 * 1024);
+        serial_println!("=== init complete; starting desktop ===");
+        let (_free, _used, total) = pmm::stats();
+        let total_mib = (total as u64) * 4096 / (1024 * 1024);
         sched::init();
         sched::spawn(worker_one);
         sched::spawn(worker_two);
         sched::spawn(worker_three);
         sched::start();
-        status::run(&boot_info.framebuffer, cores, free_mib);
+        desktop::run(&boot_info.framebuffer, cores, total_mib);
     }
 
     serial_println!("=== no timer: halting ===");
