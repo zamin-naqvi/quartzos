@@ -71,4 +71,65 @@ impl Display {
             }
         }
     }
+
+    /// Composite an 8-bit intensity of `color` over a white background and write
+    /// it. Used for anti-aliased glyph edges (intensity 255 = solid color).
+    #[inline]
+    pub fn put_blended_over_white(&mut self, x: usize, y: usize, color: (u8, u8, u8), a: u8) {
+        let inv = 255u16 - a as u16;
+        let mix = |c: u8| ((c as u16 * a as u16 + 255 * inv) / 255) as u8;
+        self.put(x, y, mix(color.0), mix(color.1), mix(color.2));
+    }
+
+    /// Blit an RGBA8 image, alpha-compositing each pixel over white. The source
+    /// is `w * h` pixels, row-major, 4 bytes per pixel (R, G, B, A).
+    pub fn blit_rgba_over_white(&mut self, x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
+        for row in 0..h {
+            for col in 0..w {
+                let i = (row * w + col) * 4;
+                if i + 3 >= rgba.len() {
+                    continue;
+                }
+                let (sr, sg, sb, sa) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+                if sa == 0 {
+                    continue;
+                }
+                self.put_blended_over_white(x + col, y + row, (sr, sg, sb), sa);
+            }
+        }
+    }
+
+    /// Fill a circle of radius `r` centered at (`cx`, `cy`), clipped to screen.
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, col: (u8, u8, u8)) {
+        if r <= 0 {
+            return;
+        }
+        let r2 = r * r;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy <= r2 {
+                    let (px, py) = (cx + dx, cy + dy);
+                    if px >= 0 && py >= 0 {
+                        self.put(px as usize, py as usize, col.0, col.1, col.2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fill a horizontal pill (rounded-end bar) of height `h` with radius `h/2`.
+    pub fn fill_pill(&mut self, x: usize, y: usize, w: usize, h: usize, col: (u8, u8, u8)) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let radius = (h / 2) as i32;
+        let cy = y as i32 + radius;
+        // Left and right round caps.
+        self.fill_circle(x as i32 + radius, cy, radius, col);
+        if w as i32 > 2 * radius {
+            self.fill_circle(x as i32 + w as i32 - radius - 1, cy, radius, col);
+            // Center bridge.
+            self.fill_rect(x + radius as usize, y, w - 2 * radius as usize, h, col.0, col.1, col.2);
+        }
+    }
 }

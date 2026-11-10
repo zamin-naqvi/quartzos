@@ -44,7 +44,12 @@ QEMU+=(-drive "if=none,id=disk,format=raw,file=build/disk.img")
 QEMU+=(-device ide-hd,drive=disk,bus=ahci.0,bootindex=0)
 QEMU+=(-no-reboot)
 
-[ "${KVM:-0}" = "1" ] && QEMU+=(-enable-kvm -cpu host)
+# Auto-enable KVM when the device is usable (much faster); KVM=0 forces TCG.
+KVM="${KVM:-auto}"
+if [ "$KVM" = "auto" ]; then
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then KVM=1; else KVM=0; fi
+fi
+[ "$KVM" = "1" ] && QEMU+=(-enable-kvm -cpu host)
 if [ "${DISPLAY_ON:-0}" = "1" ]; then
     QEMU+=(-vga std)
 else

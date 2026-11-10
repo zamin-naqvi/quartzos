@@ -14,3 +14,6 @@ OVMF_VARS*.fd
 # Editor
 .vscode
 *.swp
+
+# Original logo source (canonical copy lives at assets/logo.png)
+/Minimalist Black Gem Emblem.png

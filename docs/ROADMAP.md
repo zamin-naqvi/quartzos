@@ -14,23 +14,27 @@ Legend: ✅ done · 🚧 in progress · ⬜ not started
 - ✅ Higher-half kernel entry, stack, CPU state.
 - ✅ Serial logging (COM1).
 - ✅ Print kernel boot information (memory map, framebuffer, ACPI RSDP).
-- ✅ Paint the framebuffer.
-- ⬜ GDT / IDT / deliberate-crash handling — moved into Phase 2.
+- ✅ Framebuffer: set the GOP mode, map it write-combining (PAT), paint pixels.
+- ✅ QuartzOS boot splash: gem logo on white, wordmark, loading bar.
 
-**Deliverable met:** it boots, prints to serial and screen, and reports the
-firmware memory map.
+**Deliverable met:** it boots, prints to serial and screen, shows the branded
+splash, and reports the firmware memory map.
 
 ## 🚧 Phase 2 — CPU and interrupt management
 
-- GDT (and TSS).
-- IDT.
-- Exception handling (and a deliberate crash that is caught cleanly).
-- Hardware interrupt handlers.
-- CPU feature detection (CPUID).
-- APIC (local + I/O) support.
-- Multicore (SMP) initialization.
+- ✅ GDT (and TSS with an IST stack for double faults).
+- ✅ IDT.
+- ✅ Exception handling (breakpoint recovers; serious faults report and halt).
+- ✅ Deliberate crash caught cleanly (`int3` self-test continues past the fault).
+- ⬜ Hardware interrupt handlers (timer, keyboard).
+- ⬜ CPU feature detection (CPUID).
+- ⬜ APIC (local + I/O) support.
+- ⬜ Multicore (SMP) initialization.
 
 **Deliverable:** faults are handled, interrupts are routed, all cores are up.
+
+> A real timer (APIC) also gives the boot splash wall-clock-paced animation;
+> today the loading bar is paced by a busy-wait.
 
 ## ⬜ Phase 3 — Physical memory manager
 

@@ -1,4 +1,4 @@
-# A Rust Operating System
+# QuartzOS
 
 A from-scratch x86-64 operating system: our own UEFI bootloader, our own
 `no_std` Rust kernel, our own memory managers and scheduler, built up toward a
@@ -65,17 +65,29 @@ KVM=1 ./scripts/run.sh      # enable KVM acceleration
 
 ## Status
 
-**Phase 1 (boot + hello) is complete.** Our UEFI bootloader loads the kernel,
-builds its address space, hands off a boot-info struct, and the kernel brings up
-serial logging, reports the firmware memory map, and paints the framebuffer:
+**Phase 1 (boot + hello) is complete**, and **Phase 2 (GDT, IDT, exceptions) is
+underway.** The bootloader loads the kernel, builds its address space (including
+a write-combining framebuffer mapping), and hands off a boot-info struct. The
+kernel installs its GDT/TSS and IDT, shows the QuartzOS boot splash (logo,
+wordmark, loading bar), and proves exception handling by catching a deliberate
+breakpoint and continuing:
 
 ```
-=== kernel alive ===
-boot magic     : OK
-hhdm offset    : 0xffff800000000000
-memory map     : 134 regions, 8 usable (463 MiB free)
-framebuffer    : painted test pattern
-=== phase 1 complete: halting ===
+=== QuartzOS booting ===
+GDT + TSS loaded; IDT installed
+splash: shown
+self-test: triggering #BP breakpoint ...
+[#BP] breakpoint at ... - caught, continuing
+self-test: survived the breakpoint, exceptions work
+memory map : 131 regions, 10 usable (466 MiB free)
+=== phase 2 complete: halting ===
 ```
 
-Next up: GDT, IDT, and exception handling (Phase 2). See the roadmap.
+Still to come in Phase 2: APIC (local + I/O), hardware IRQs (timer/keyboard),
+and SMP bring-up. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+### Boot splash asset
+
+The splash logo is `assets/logo.png`. `kernel/build.rs` decodes and downscales
+it at build time into a raw RGBA blob embedded in the kernel, so there is no PNG
+decoder at runtime. Replace that file to change the logo.

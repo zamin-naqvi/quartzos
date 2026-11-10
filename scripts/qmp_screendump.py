@@ -34,12 +34,12 @@ def main() -> int:
             if "return" in msg or "error" in msg:
                 return msg
 
+    fmt = sys.argv[3] if len(sys.argv) > 3 else "png"
     f.readline()  # QMP greeting
     cmd({"execute": "qmp_capabilities"})
     r = cmd({"execute": "screendump",
-             "arguments": {"filename": out, "format": "png"}})
+             "arguments": {"filename": out, "format": fmt}})
     print("screendump:", r)
-    cmd({"execute": "quit"})
     return 0
 
 

@@ -90,6 +90,40 @@ spaces, and the syscall boundary arrive in Phase 7.
   `-serial mon:stdio`.
 - GDB attaches to QEMU's stub for source-level kernel debugging (later phases).
 
+## Processor tables (Phase 2)
+
+- **GDT**: null, kernel code, kernel data, and a TSS descriptor. We reload all
+  segment registers and `ltr` the TSS.
+- **TSS + IST**: the double-fault handler runs on a dedicated Interrupt Stack
+  Table stack, so a corrupt or overflowed kernel stack still yields a clean fault
+  report instead of a triple-fault reboot.
+- **IDT**: handlers for breakpoint, divide error, invalid opcode, general
+  protection fault, page fault, and double fault. `#BP` is recoverable (log and
+  return); serious faults print a register/fault dump and halt. Handlers use the
+  `x86-interrupt` calling convention (the reason the toolchain is nightly).
+- Hardware IRQs (APIC timer/keyboard) and SMP are the remaining Phase 2 work.
+
+## Display and the boot splash
+
+- The bootloader **sets** a GOP graphics mode (it does not merely read the
+  current one — the hardware can otherwise stay in a text mode and never scan out
+  our linear framebuffer), prefers 1280×800, and reports the framebuffer.
+- The framebuffer is mapped **write-combining**: the bootloader programs the PAT
+  so index 1 = WC and maps the framebuffer pages with PWT set, at a dedicated
+  virtual base (`0xffff900000000000`). Write-back caching would strand pixel
+  writes in the CPU cache, invisible to the display controller.
+- The kernel draws the QuartzOS splash (logo, wordmark, loading bar) and issues
+  `sfence` to flush WC stores to VRAM.
+- The logo is decoded and downscaled from `assets/logo.png` at build time
+  (`kernel/build.rs`, `image` crate) into an embedded RGBA blob — no runtime PNG
+  decoder. Text uses the `noto-sans-mono-bitmap` crate (no_std, anti-aliased).
+
+> Note: a headless QEMU QMP `screendump` only reflects guest framebuffer writes
+> reliably under TCG, not KVM (KVM dirty-tracking can leave the captured surface
+> stale even though the pixels are in VRAM). `scripts/screenshot.sh` forces TCG.
+> This is an emulator capture quirk, not an OS issue — the kernel reads its own
+> pixels back as proof.
+
 ## Coding standards
 
 - Safe Rust by default; `unsafe` is confined to hardware/MMIO/boundary code and

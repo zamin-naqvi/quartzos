@@ -23,10 +23,15 @@ use x86_64::{PhysAddr, VirtAddr};
 use xmas_elf::program::Type as PhType;
 use xmas_elf::ElfFile;
 
-/// Low memory we identity- and HHDM-map (covers QEMU RAM + framebuffer + MMIO).
+/// Low memory we identity- and HHDM-map (covers QEMU RAM + MMIO).
 const MAP_LIMIT: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const PAGE_4K: u64 = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
+
+/// Dedicated virtual base for the framebuffer, mapped write-combining (see
+/// `map_framebuffer`). Kept separate from the HHDM so its caching type does not
+/// collide with the write-back HHDM mapping of the same physical pages.
+pub const FB_VIRT_BASE: u64 = 0xffff_9000_0000_0000;
 
 /// Result of preparing the kernel address space.
 pub struct Prepared {
@@ -38,6 +43,8 @@ pub struct Prepared {
     pub kernel_phys_base: u64,
     /// Virtual base of the loaded kernel image.
     pub kernel_virt_base: u64,
+    /// Virtual address of the (write-combining) framebuffer mapping.
+    pub fb_virt: u64,
 }
 
 /// Frame allocator backed by UEFI `allocate_pages`. Hands out zeroed 4 KiB frames.
@@ -61,8 +68,8 @@ fn alloc_pages(count: usize) -> u64 {
     addr
 }
 
-/// Build the kernel address space and load the kernel ELF into memory.
-pub fn prepare(kernel_elf: &[u8]) -> Prepared {
+/// Build the kernel address space, load the kernel ELF, and map the framebuffer.
+pub fn prepare(kernel_elf: &[u8], fb_phys: u64, fb_size: u64) -> Prepared {
     let mut falloc = BootFrameAllocator;
 
     // Fresh PML4 (identity-accessible while boot services live).
@@ -77,6 +84,7 @@ pub fn prepare(kernel_elf: &[u8]) -> Prepared {
     let mut mapper = unsafe { OffsetPageTable::new(pml4, VirtAddr::new(0)) };
 
     map_low_memory(&mut mapper, &mut falloc);
+    let fb_virt = map_framebuffer(&mut mapper, &mut falloc, fb_phys, fb_size);
     let (entry, kphys, kvirt) = load_kernel(kernel_elf, &mut mapper, &mut falloc);
 
     Prepared {
@@ -84,7 +92,46 @@ pub fn prepare(kernel_elf: &[u8]) -> Prepared {
         entry,
         kernel_phys_base: kphys,
         kernel_virt_base: kvirt,
+        fb_virt,
     }
+}
+
+/// Map the framebuffer at [`FB_VIRT_BASE`] with write-combining caching (PAT
+/// index 1, which the bootloader programs to WC before handoff). Write-back
+/// caching would leave pixel writes stranded in the CPU cache, invisible to the
+/// display controller. Returns the virtual address of the first pixel.
+fn map_framebuffer(
+    mapper: &mut OffsetPageTable,
+    falloc: &mut BootFrameAllocator,
+    fb_phys: u64,
+    fb_size: u64,
+) -> u64 {
+    // PWT set, PCD clear, PAT clear -> PAT index 1 (= WC after we program PAT).
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::HUGE_PAGE
+        | PageTableFlags::WRITE_THROUGH;
+
+    let base_phys = fb_phys & !(PAGE_2M - 1);
+    let offset = fb_phys - base_phys;
+    let end = fb_phys + fb_size;
+
+    let mut phys = base_phys;
+    while phys < end {
+        let frame = PhysFrame::<Size2MiB>::containing_address(PhysAddr::new(phys));
+        let page =
+            Page::<Size2MiB>::containing_address(VirtAddr::new(FB_VIRT_BASE + (phys - base_phys)));
+        unsafe {
+            mapper
+                .map_to(page, frame, flags, falloc)
+                .expect("framebuffer map failed")
+                .ignore();
+        }
+        phys += PAGE_2M;
+    }
+
+    FB_VIRT_BASE + offset
 }
 
 /// Identity-map and HHDM-map the low 4 GiB using 2 MiB pages.

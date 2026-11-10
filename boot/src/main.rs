@@ -29,9 +29,27 @@ use uefi::cstr16;
 use uefi::fs::{FileSystem, Path};
 use uefi::mem::memory_map::{MemoryMap, MemoryType as MmType};
 use uefi::prelude::*;
-use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat};
 use uefi::table::cfg::ConfigTableEntry;
 use x86_64::registers::control::{Efer, EferFlags};
+use x86_64::registers::model_specific::Msr;
+
+/// IA32_PAT MSR.
+const IA32_PAT: u32 = 0x277;
+/// PAT programmed so index 1 = Write-Combining (WC), others left sane.
+/// Bytes PA0..PA7 = WB, WC, UC-, UC, WB, WC, UC-, UC.
+const PAT_VALUE: u64 = 0x0007_0106_0007_0106;
+
+/// Raw framebuffer info captured from GOP before we build page tables.
+struct FbRaw {
+    phys: u64,
+    width: usize,
+    height: usize,
+    stride: usize,
+    red_shift: u8,
+    green_shift: u8,
+    blue_shift: u8,
+}
 
 /// Kernel stack: 128 KiB.
 const KERNEL_STACK_PAGES: usize = 32;
@@ -53,26 +71,41 @@ fn main() -> Status {
     bprintln!("=== UEFI bootloader starting ===");
     uefi::helpers::init().expect("uefi helpers init failed");
 
-    let fb = query_framebuffer();
+    let fbr = query_framebuffer();
+    let fb_size = (fbr.stride as u64 * 4) * fbr.height as u64;
     bprintln!(
-        "framebuffer {}x{} pitch={} @ {:#x}",
-        fb.width,
-        fb.height,
-        fb.pitch,
-        fb.addr
+        "framebuffer {}x{} stride={} phys={:#x} size={:#x}",
+        fbr.width,
+        fbr.height,
+        fbr.stride,
+        fbr.phys,
+        fb_size
     );
 
     let kernel_elf = read_kernel_file();
     bprintln!("kernel.elf is {} bytes", kernel_elf.len());
 
-    // Build the kernel address space and load the image (uses boot services).
-    let prep = paging::prepare(&kernel_elf);
+    // Build the kernel address space, load the image, map the framebuffer WC.
+    let prep = paging::prepare(&kernel_elf, fbr.phys, fb_size);
     bprintln!(
-        "kernel entry {:#018x}, phys base {:#018x}, pml4 {:#x}",
+        "kernel entry {:#018x}, phys base {:#018x}, pml4 {:#x}, fb_virt {:#x}",
         prep.entry,
         prep.kernel_phys_base,
-        prep.pml4_phys
+        prep.pml4_phys,
+        prep.fb_virt
     );
+
+    let fb = Framebuffer {
+        addr: prep.fb_virt,
+        width: fbr.width as u32,
+        height: fbr.height as u32,
+        pitch: (fbr.stride * 4) as u32,
+        bpp: 32,
+        red_shift: fbr.red_shift,
+        green_shift: fbr.green_shift,
+        blue_shift: fbr.blue_shift,
+        _reserved: 0,
+    };
 
     // Allocate the kernel stack and handoff buffers while allocation still works.
     let stack_phys = alloc_zeroed_pages(KERNEL_STACK_PAGES);
@@ -125,19 +158,47 @@ fn main() -> Status {
 
     bprintln!("{} mmap regions; jumping to kernel entry {:#x}", count, prep.entry);
 
-    // Enable NX so our W^X segment flags are honored, then hand off.
+    // Enable NX (for W^X), program PAT so the framebuffer's WC mapping is really
+    // write-combining, then hand off.
     unsafe {
         Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE));
+        Msr::new(IA32_PAT).write(PAT_VALUE);
         jump_to_kernel(prep.pml4_phys, stack_top, boot_info_virt, prep.entry);
     }
 }
 
 /// Query the Graphics Output Protocol and capture the linear framebuffer layout.
-fn query_framebuffer() -> Framebuffer {
+/// Returns the physical address and geometry; the mapping is done later.
+fn query_framebuffer() -> FbRaw {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
         .expect("no GraphicsOutput handle");
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
         .expect("cannot open GraphicsOutput");
+
+    // Pick a graphics mode and actually SET it: reading current_mode_info alone
+    // does not put the hardware into that mode, so the display can stay in a
+    // text mode and never scan out our linear framebuffer.
+    let mut best: Option<Mode> = None;
+    let mut best_score = 0usize;
+    for m in gop.modes() {
+        let info = m.info();
+        match info.pixel_format() {
+            PixelFormat::Rgb | PixelFormat::Bgr => {}
+            _ => continue,
+        }
+        let (w, h) = info.resolution();
+        if w > 1920 || h > 1200 {
+            continue; // keep framebuffer fills cheap and layout sane
+        }
+        let score = if w == 1280 && h == 800 { usize::MAX } else { w * h };
+        if score >= best_score {
+            best_score = score;
+            best = Some(m);
+        }
+    }
+    if let Some(m) = best {
+        gop.set_mode(&m).expect("failed to set graphics mode");
+    }
 
     let mode = gop.current_mode_info();
     let (width, height) = mode.resolution();
@@ -149,20 +210,16 @@ fn query_framebuffer() -> Framebuffer {
         _ => (0u8, 8, 16),
     };
 
-    let addr = gop.frame_buffer().as_mut_ptr() as u64;
+    let phys = gop.frame_buffer().as_mut_ptr() as u64;
 
-    Framebuffer {
-        // Framebuffer physical address is < 4 GiB under QEMU, so it is covered by
-        // the HHDM mapping of low memory.
-        addr: HHDM_OFFSET + addr,
-        width: width as u32,
-        height: height as u32,
-        pitch: (stride * 4) as u32,
-        bpp: 32,
+    FbRaw {
+        phys,
+        width,
+        height,
+        stride,
         red_shift,
         green_shift,
         blue_shift,
-        _reserved: 0,
     }
 }
 
