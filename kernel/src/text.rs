@@ -12,29 +12,37 @@ const WEIGHT: FontWeight = FontWeight::Regular;
 /// Raster height used for the wordmark. Must be enabled as a Cargo feature.
 pub const HEIGHT: RasterHeight = RasterHeight::Size32;
 
-/// Width in pixels of a string rendered at [`HEIGHT`] (the font is monospace).
-pub fn measure(s: &str) -> usize {
-    s.chars().count() * get_raster_width(WEIGHT, HEIGHT)
+/// Advance width of one glyph (the font is monospace).
+pub fn char_width() -> usize {
+    get_raster_width(WEIGHT, HEIGHT)
 }
 
-/// Draw `s` with its top-left at (`x`, `y`), compositing anti-aliased glyphs of
-/// color `color` over the white background.
+/// Width in pixels of a string rendered at [`HEIGHT`].
+pub fn measure(s: &str) -> usize {
+    s.chars().count() * char_width()
+}
+
+/// Draw one glyph at (`x`, `y`) with a global `alpha` (0..=255), compositing
+/// anti-aliased pixels of `color` over the white background.
+pub fn draw_char(display: &mut Display, ch: char, x: usize, y: usize, color: (u8, u8, u8), alpha: u8) {
+    if let Some(glyph) = get_raster(ch, WEIGHT, HEIGHT) {
+        let w = glyph.width();
+        for (i, &intensity) in glyph.pixels().iter().enumerate() {
+            let a = (intensity as u16 * alpha as u16 / 255) as u8;
+            if a == 0 {
+                continue;
+            }
+            display.put_blended_over_white(x + i % w, y + i / w, color, a);
+        }
+    }
+}
+
+/// Draw `s` with its top-left at (`x`, `y`) in `color`, fully opaque.
 pub fn draw(display: &mut Display, s: &str, x: usize, y: usize, color: (u8, u8, u8)) {
-    let advance = get_raster_width(WEIGHT, HEIGHT);
+    let advance = char_width();
     let mut pen_x = x;
     for ch in s.chars() {
-        if let Some(glyph) = get_raster(ch, WEIGHT, HEIGHT) {
-            let w = glyph.width();
-            let pixels = glyph.pixels();
-            for (i, &intensity) in pixels.iter().enumerate() {
-                if intensity == 0 {
-                    continue;
-                }
-                let gx = i % w;
-                let gy = i / w;
-                display.put_blended_over_white(pen_x + gx, y + gy, color, intensity);
-            }
-        }
+        draw_char(display, ch, pen_x, y, color, 255);
         pen_x += advance;
     }
 }

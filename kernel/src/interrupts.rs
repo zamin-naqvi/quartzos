@@ -7,10 +7,11 @@
 //! later in this phase.
 
 use spin::Lazy;
+use x86_64::instructions::port::Port;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
-use crate::gdt;
 use crate::serial_println;
+use crate::{apic, gdt};
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
@@ -25,6 +26,10 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
             .set_handler_fn(double_fault_handler)
             .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
     }
+    // Hardware IRQs routed through the APIC.
+    idt[apic::TIMER_VECTOR].set_handler_fn(timer_handler);
+    idt[apic::KEYBOARD_VECTOR].set_handler_fn(keyboard_handler);
+    idt[apic::SPURIOUS_VECTOR].set_handler_fn(spurious_handler);
     idt
 });
 
@@ -83,4 +88,19 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: P
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {
     report("#DF DOUBLE FAULT", &frame);
     halt();
+}
+
+extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+    apic::on_tick();
+    apic::eoi();
+}
+
+extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
+    let scancode: u8 = unsafe { Port::new(0x60).read() };
+    serial_println!("[kbd] scancode {:#04x}", scancode);
+    apic::eoi();
+}
+
+extern "x86-interrupt" fn spurious_handler(_frame: InterruptStackFrame) {
+    // Spurious interrupts need no EOI.
 }

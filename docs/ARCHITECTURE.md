@@ -124,6 +124,39 @@ spaces, and the syscall boundary arrive in Phase 7.
 > This is an emulator capture quirk, not an OS issue — the kernel reads its own
 > pixels back as proof.
 
+## Memory management (Phases 3–4)
+
+- **Physical** (`pmm`): a bitmap frame allocator built from the boot memory map,
+  one bit per 4 KiB frame, with a next-free hint and contiguous allocation. The
+  low 1 MiB is reserved (real-mode/AP-trampoline space) and only `Usable`
+  regions are ever handed out. A buddy allocator is a planned enhancement.
+- **Virtual** (`vmm`): adopts the bootloader's page tables through an
+  `OffsetPageTable` whose physical window is the HHDM, taking new page-table
+  frames from the PMM. It offers map/unmap/protect/translate and a bump
+  allocator of kernel virtual space for uncached device MMIO.
+
+## Interrupts, APIC, and time (Phase 2)
+
+- **ACPI**: a tiny hand-rolled MADT parser (no allocator needed) yields the
+  Local APIC base, the I/O APIC base/GSI, the CPU APIC-ID list, and the keyboard
+  GSI.
+- **APIC**: the Local APIC (xAPIC MMIO, mapped uncached) is software-enabled;
+  the Local APIC timer runs periodically at 100 Hz (vector 0x20). The keyboard
+  is routed through the I/O APIC to vector 0x21; the legacy PICs are masked.
+- **Clock**: the TSC and APIC timer are calibrated against a one-shot of the
+  legacy PIT, giving a monotonic millisecond clock that paces the boot animation.
+- **Keyboard**: the i8042 controller is initialized to raise IRQ 1; the handler
+  reads scancodes from port 0x60.
+
+## SMP (Phase 2)
+
+Application processors are started with INIT-SIPI-SIPI pointing at a trampoline
+(`kernel/src/trampoline.asm`, assembled by `build.rs`) copied to a reserved low
+page. The trampoline walks 16 → 32 → 64-bit on the kernel's `CR3`, then calls a
+Rust AP entry that loads the shared GDT (no TSS — the shared TSS is busy on the
+BSP) and IDT, enables its Local APIC, records itself, and parks. Bring-up is
+serial with a per-AP timeout, so the BSP never blocks.
+
 ## Coding standards
 
 - Safe Rust by default; `unsafe` is confined to hardware/MMIO/boundary code and

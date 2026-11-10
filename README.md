@@ -65,26 +65,34 @@ KVM=1 ./scripts/run.sh      # enable KVM acceleration
 
 ## Status
 
-**Phase 1 (boot + hello) is complete**, and **Phase 2 (GDT, IDT, exceptions) is
-underway.** The bootloader loads the kernel, builds its address space (including
-a write-combining framebuffer mapping), and hands off a boot-info struct. The
-kernel installs its GDT/TSS and IDT, shows the QuartzOS boot splash (logo,
-wordmark, loading bar), and proves exception handling by catching a deliberate
-breakpoint and continuing:
+**Phases 1–4 are complete.** The bootloader hands off to a higher-half kernel
+that brings up the full CPU and memory foundation, then shows an animated boot
+splash. Verified boot (under `-smp 4`):
 
 ```
 === QuartzOS booting ===
 GDT + TSS loaded; IDT installed
+pmm : stress 2,000,000 alloc/free OK, no leak; contiguous OK
+vmm : map/write/translate/protect/unmap OK
+cpu : GenuineIntel apic=true x2apic=true tsc=true sse2=true
+acpi: 4 CPU(s), lapic 0xfee00000, ioapic 0xfec00000, kbd gsi 1
+apic: tsc 2996422/ms, lapic 62607/ms; 100 Hz timer armed, keyboard routed
+[kbd] scancode 0xfa
+time: 100 ms elapsed, ticks 1 -> 10 (hardware interrupts live)
+smp : 3/3 application processors online
 splash: shown
-self-test: triggering #BP breakpoint ...
 [#BP] breakpoint at ... - caught, continuing
-self-test: survived the breakpoint, exceptions work
-memory map : 131 regions, 10 usable (466 MiB free)
 === phase 2 complete: halting ===
 ```
 
-Still to come in Phase 2: APIC (local + I/O), hardware IRQs (timer/keyboard),
-and SMP bring-up. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+- **Phase 2** — GDT/TSS, IDT, CPU exceptions (deliberate crash caught), CPUID,
+  Local + I/O APIC, 100 Hz timer, PS/2 keyboard, and SMP (all cores online).
+- **Phase 3** — bitmap physical frame allocator (stress-tested).
+- **Phase 4** — virtual memory manager (map/unmap/protect/translate + MMIO).
+- The boot splash animation is paced by the APIC-calibrated clock.
+
+Next: Phase 5 (kernel heap) and Phase 6 (scheduler). See
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ### Boot splash asset
 

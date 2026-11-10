@@ -41,7 +41,7 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     (gdt, Selectors { code, data, tss })
 });
 
-/// Load the GDT, reload the segment registers, and install the TSS.
+/// Load the GDT, reload the segment registers, and install the TSS (BSP).
 pub fn init() {
     GDT.0.load();
     unsafe {
@@ -50,5 +50,18 @@ pub fn init() {
         ES::set_reg(GDT.1.data);
         SS::set_reg(GDT.1.data);
         load_tss(GDT.1.tss);
+    }
+}
+
+/// Load the shared GDT and segments on an application processor, without the
+/// TSS: the single shared TSS is already busy on the BSP, so `ltr` here would
+/// #GP. Parked APs do not need a TSS yet.
+pub fn load_on_ap() {
+    GDT.0.load();
+    unsafe {
+        CS::set_reg(GDT.1.code);
+        DS::set_reg(GDT.1.data);
+        ES::set_reg(GDT.1.data);
+        SS::set_reg(GDT.1.data);
     }
 }

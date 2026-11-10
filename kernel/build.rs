@@ -14,6 +14,21 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     embed_logo(&dir);
+    assemble_trampoline(&dir);
+}
+
+/// Assemble the AP startup trampoline (16/32/64-bit) into a flat binary with
+/// nasm, for the kernel to embed and copy into low memory at runtime.
+fn assemble_trampoline(manifest_dir: &str) {
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let src = format!("{manifest_dir}/src/trampoline.asm");
+    println!("cargo:rerun-if-changed={src}");
+    let bin = out.join("trampoline.bin");
+    let status = std::process::Command::new("nasm")
+        .args(["-f", "bin", &src, "-o", bin.to_str().unwrap()])
+        .status()
+        .expect("failed to run nasm (is it installed?)");
+    assert!(status.success(), "nasm failed to assemble the trampoline");
 }
 
 /// Decode the PNG logo at build time and emit a raw RGBA blob plus dimension

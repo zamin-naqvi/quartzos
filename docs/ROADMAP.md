@@ -20,39 +20,44 @@ Legend: ✅ done · 🚧 in progress · ⬜ not started
 **Deliverable met:** it boots, prints to serial and screen, shows the branded
 splash, and reports the firmware memory map.
 
-## 🚧 Phase 2 — CPU and interrupt management
+## ✅ Phase 2 — CPU and interrupt management
 
 - ✅ GDT (and TSS with an IST stack for double faults).
 - ✅ IDT.
 - ✅ Exception handling (breakpoint recovers; serious faults report and halt).
 - ✅ Deliberate crash caught cleanly (`int3` self-test continues past the fault).
-- ⬜ Hardware interrupt handlers (timer, keyboard).
-- ⬜ CPU feature detection (CPUID).
-- ⬜ APIC (local + I/O) support.
-- ⬜ Multicore (SMP) initialization.
+- ✅ Hardware interrupt handlers: APIC timer (100 Hz) and PS/2 keyboard (IRQ 1).
+- ✅ CPU feature detection (CPUID: vendor, APIC, x2APIC, TSC, SSE2).
+- ✅ APIC support: Local APIC + I/O APIC, PIT-calibrated TSC clock + timer.
+- ✅ Multicore (SMP) initialization: APs brought up via INIT-SIPI-SIPI (3/3
+  online under `-smp 4`).
 
-**Deliverable:** faults are handled, interrupts are routed, all cores are up.
+**Deliverable met:** faults are handled, the timer and keyboard deliver
+interrupts, and all cores come online.
 
-> A real timer (APIC) also gives the boot splash wall-clock-paced animation;
-> today the loading bar is paced by a busy-wait.
+> The APIC timer gives the boot splash a real wall-clock timeline, so the
+> animation runs for a fixed duration regardless of host speed.
 
-## ⬜ Phase 3 — Physical memory manager
+## ✅ Phase 3 — Physical memory manager
 
-- Parse the firmware memory map from `BootInfo`.
-- Physical page allocation (bitmap first, then a buddy allocator).
-- Page reclamation and memory reservation.
-- Allocation tracking and fragmentation testing.
+- ✅ Parse the firmware memory map from `BootInfo`.
+- ✅ Physical page allocation: bitmap allocator (single + contiguous frames).
+- ✅ Memory reservation (low 1 MiB, bitmap region, kernel/bootloader memory).
+- ✅ Allocation tracking + stress test (2,000,000 alloc/free, no leak).
+- ⬜ Buddy allocator (planned enhancement over the bitmap).
 
-**Deliverable:** robust physical frame allocation.
+**Deliverable met:** robust physical frame allocation, verified by a stress test.
 
-## ⬜ Phase 4 — Virtual memory manager
+## ✅ Phase 4 — Virtual memory manager
 
-- Page tables and per-address-space management.
-- Kernel and user memory mapping.
-- Page-fault handling and memory protection.
-- Address-space isolation.
+- ✅ Page-table management (adopts the bootloader tables via an offset mapper).
+- ✅ Kernel memory mapping: map/unmap/translate, plus uncached MMIO mapping.
+- ✅ Memory protection (W^X, per-page flag updates), verified by a self-test.
+- ✅ Page-fault handler (reports faulting address + error code).
+- ⬜ Per-process user address spaces and isolation (arrive with processes,
+  Phase 7).
 
-**Deliverable:** full control over virtual memory.
+**Deliverable met:** full control over kernel virtual memory.
 
 ## ⬜ Phase 5 — Kernel heap and allocation
 

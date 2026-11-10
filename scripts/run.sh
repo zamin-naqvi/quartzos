@@ -24,7 +24,7 @@ for v in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd \
     [ -f "$v" ] && OVMF_VARS_SRC="$v" && break
 done
 
-QEMU=(qemu-system-x86_64 -machine q35 -m 512M)
+QEMU=(qemu-system-x86_64 -machine q35 -m 512M -smp 4)
 
 if [ -n "$OVMF_CODE" ] && [ -n "$OVMF_VARS_SRC" ]; then
     mkdir -p build
@@ -69,7 +69,8 @@ else
     QEMU+=(-serial "file:build/serial.log")
     rm -f build/serial.log
     echo "[run] ${QEMU[*]}"
-    timeout --signal=KILL "$TIMEOUT" "${QEMU[@]}" || true
+    # SIGTERM (default) lets QEMU flush the -serial file; SIGKILL after a grace.
+    timeout --kill-after=5 "$TIMEOUT" "${QEMU[@]}" || true
     echo "----- serial.log -----"
     tr -d '\r' <build/serial.log 2>/dev/null || true
 fi

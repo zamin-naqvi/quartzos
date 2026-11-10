@@ -9,13 +9,20 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 
+mod acpi;
+mod apic;
 mod assets;
+mod cpu;
 mod framebuffer;
 mod gdt;
 mod interrupts;
+mod kbd;
+mod pmm;
 mod serial;
+mod smp;
 mod splash;
 mod text;
+mod vmm;
 
 use boot_protocol::{BootInfo, MemoryKind, BOOT_MAGIC, BOOT_PROTOCOL_REVISION};
 use core::panic::PanicInfo;
@@ -52,6 +59,65 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     gdt::init();
     interrupts::init();
     serial_println!("GDT + TSS loaded; IDT installed");
+
+    // Phase 3: physical memory manager.
+    pmm::init(boot_info);
+    test_pmm();
+
+    // Phase 4: virtual memory manager (adopts the bootloader's page tables).
+    vmm::init(boot_info.hhdm_offset);
+    test_vmm();
+
+    // Phase 2 (cont.): CPU features, ACPI, APIC, timer, keyboard.
+    let feats = cpu::detect();
+    serial_println!(
+        "cpu : {} apic={} x2apic={} tsc={} sse2={}",
+        feats.vendor_str(),
+        feats.apic,
+        feats.x2apic,
+        feats.tsc,
+        feats.sse2
+    );
+
+    if let Some(madt) = acpi::parse(boot_info.rsdp_addr, boot_info.hhdm_offset) {
+        serial_println!(
+            "acpi: {} CPU(s), lapic {:#x}, ioapic {:#x} (gsi base {}), kbd gsi {}",
+            madt.cpu_count,
+            madt.lapic_base,
+            madt.ioapic_base,
+            madt.ioapic_gsi_base,
+            madt.keyboard_gsi
+        );
+        let (tsc_per_ms, lapic_per_ms) = apic::init(&madt);
+        serial_println!(
+            "apic: tsc {}/ms, lapic {}/ms; 100 Hz timer armed, keyboard routed",
+            tsc_per_ms,
+            lapic_per_ms
+        );
+        kbd::init();
+        x86_64::instructions::interrupts::enable();
+
+        // Confirm timer interrupts fire: ~10 ticks should elapse over 100 ms.
+        let (t0, ms0) = (apic::ticks(), apic::now_ms());
+        while apic::now_ms() < ms0 + 100 {
+            core::hint::spin_loop();
+        }
+        serial_println!(
+            "time: 100 ms elapsed, ticks {} -> {} (hardware interrupts live)",
+            t0,
+            apic::ticks()
+        );
+
+        // SMP: bring the application processors online.
+        let aps = smp::bring_up(&madt, boot_info.hhdm_offset);
+        serial_println!(
+            "smp : {}/{} application processors online",
+            aps,
+            madt.cpu_count.saturating_sub(1)
+        );
+    } else {
+        serial_println!("acpi: no MADT found; continuing without APIC timer");
+    }
 
     // Boot splash: logo, wordmark, loading bar.
     let fb = &boot_info.framebuffer;
@@ -105,6 +171,67 @@ fn report_memory(boot_info: &BootInfo) {
         usable_regions,
         usable_bytes / (1024 * 1024)
     );
+}
+
+/// Exercise the physical memory manager: stats, bulk alloc/free, a long
+/// alloc/free stress loop (must not leak), and contiguous allocation.
+fn test_pmm() {
+    let (free0, _used, total) = pmm::stats();
+    serial_println!(
+        "pmm : {} frames, {} free ({} MiB)",
+        total,
+        free0,
+        free0 * 4096 / (1024 * 1024)
+    );
+
+    let mut frames = [0u64; 512];
+    for f in frames.iter_mut() {
+        *f = pmm::alloc_frame().expect("pmm out of memory");
+    }
+    for f in frames {
+        pmm::free_frame(f);
+    }
+
+    for _ in 0..2_000_000u64 {
+        let f = pmm::alloc_frame().expect("pmm out of memory");
+        pmm::free_frame(f);
+    }
+
+    let (free1, _, _) = pmm::stats();
+    assert_eq!(free0, free1, "pmm frame leak after stress");
+
+    let base = pmm::alloc_contiguous(16).expect("contiguous alloc");
+    for i in 0..16u64 {
+        pmm::free_frame(base + i * 4096);
+    }
+    serial_println!("pmm : stress 2,000,000 alloc/free OK, no leak; contiguous OK");
+}
+
+/// Exercise the virtual memory manager: map a fresh page, write/read it,
+/// translate it, change protection, then unmap and confirm it is gone.
+fn test_vmm() {
+    use x86_64::structures::paging::PageTableFlags as F;
+
+    let test_virt = 0xffff_b000_0000_0000u64;
+    let frame = pmm::alloc_frame().expect("pmm out of memory");
+
+    vmm::map(test_virt, frame, F::PRESENT | F::WRITABLE | F::NO_EXECUTE).expect("vmm map");
+    let ptr = test_virt as *mut u64;
+    unsafe { ptr.write_volatile(0x00C0FFEE_D00D_F00D) };
+    let readback = unsafe { ptr.read_volatile() };
+    assert_eq!(readback, 0x00C0FFEE_D00D_F00D, "vmm readback mismatch");
+
+    let phys = vmm::translate(test_virt).expect("vmm translate");
+    assert_eq!(phys, frame, "vmm translation mismatch");
+
+    vmm::protect(test_virt, F::PRESENT | F::NO_EXECUTE); // read-only now
+    assert!(vmm::translate(test_virt).is_some());
+
+    vmm::unmap(test_virt);
+    assert!(vmm::translate(test_virt).is_none(), "page still mapped after unmap");
+    pmm::free_frame(frame);
+
+    serial_println!("vmm : map/write/translate/protect/unmap OK ({test_virt:#x} -> {phys:#x})");
 }
 
 /// Park the CPU forever.

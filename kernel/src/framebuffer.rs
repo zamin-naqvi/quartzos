@@ -84,17 +84,32 @@ impl Display {
     /// Blit an RGBA8 image, alpha-compositing each pixel over white. The source
     /// is `w * h` pixels, row-major, 4 bytes per pixel (R, G, B, A).
     pub fn blit_rgba_over_white(&mut self, x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
+        self.blit_rgba_over_white_alpha(x, y, w, h, rgba, 255);
+    }
+
+    /// Blit an RGBA8 image with an additional global alpha (0..=255) multiplied
+    /// into each pixel's alpha. Transparent pixels are skipped (so the caller
+    /// should clear the region first when fading or moving the image).
+    pub fn blit_rgba_over_white_alpha(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        rgba: &[u8],
+        global_alpha: u8,
+    ) {
         for row in 0..h {
             for col in 0..w {
                 let i = (row * w + col) * 4;
                 if i + 3 >= rgba.len() {
                     continue;
                 }
-                let (sr, sg, sb, sa) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
-                if sa == 0 {
+                let a = (rgba[i + 3] as u16 * global_alpha as u16 / 255) as u8;
+                if a == 0 {
                     continue;
                 }
-                self.put_blended_over_white(x + col, y + row, (sr, sg, sb), sa);
+                self.put_blended_over_white(x + col, y + row, (rgba[i], rgba[i + 1], rgba[i + 2]), a);
             }
         }
     }
