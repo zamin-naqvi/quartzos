@@ -93,7 +93,12 @@ pub fn on_byte(byte: u8) {
     let mut st = STATE.lock();
     match st.cycle {
         0 => {
-            // First byte must have bit3 set; otherwise resync.
+            // ACK (0xFA) / self-test (0xAA) replies are not packet data; they
+            // also have bit3 set, so skip them to keep 3-byte framing aligned.
+            if byte == 0xFA || byte == 0xAA {
+                return;
+            }
+            // First packet byte must have bit3 set; otherwise resync.
             if byte & 0x08 == 0 {
                 return;
             }

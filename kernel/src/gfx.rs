@@ -162,6 +162,28 @@ impl Canvas {
         }
     }
 
+    /// Cover-fit an opaque RGB8 image over the whole canvas: scale to fill,
+    /// center-crop the overflow (like CSS `background-size: cover`). Used for
+    /// the desktop wallpaper so it fills any framebuffer without distortion.
+    pub fn blit_cover_rgb(&mut self, rgb: &[u8], sw: usize, sh: usize) {
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let scale = (self.w as f32 / sw as f32).max(self.h as f32 / sh as f32);
+        let ox = (sw as f32 * scale - self.w as f32) * 0.5;
+        let oy = (sh as f32 * scale - self.h as f32) * 0.5;
+        for y in 0..self.h {
+            let sy = (((y as f32 + oy) / scale) as usize).min(sh - 1);
+            let srow = sy * sw;
+            let drow = y * self.w;
+            for x in 0..self.w {
+                let sx = (((x as f32 + ox) / scale) as usize).min(sw - 1);
+                let i = (srow + sx) * 3;
+                self.buf[drow + x] = self.pack((rgb[i], rgb[i + 1], rgb[i + 2]));
+            }
+        }
+    }
+
     /// Blit an RGBA8 image, alpha-compositing over the current backbuffer.
     pub fn blit_rgba(&mut self, x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
         for row in 0..h {
@@ -259,6 +281,65 @@ impl Canvas {
                     if a > 0 {
                         self.blend(dx + x, dy + y, (src[i], src[i + 1], src[i + 2]), a);
                     }
+                }
+            }
+        }
+    }
+
+    /// Separable box blur of a region, in place. Used for frosted-glass panels:
+    /// blur the backdrop, then overlay a translucent white on top.
+    pub fn box_blur(&mut self, rx: usize, ry: usize, rw: usize, rh: usize, radius: i32, passes: usize) {
+        let rw = rw.min(self.w.saturating_sub(rx));
+        let rh = rh.min(self.h.saturating_sub(ry));
+        if rw == 0 || rh == 0 || radius <= 0 {
+            return;
+        }
+        let mut tmp = alloc::vec![(0u8, 0u8, 0u8); rw * rh];
+        for _ in 0..passes {
+            // horizontal
+            for j in 0..rh {
+                for i in 0..rw {
+                    tmp[j * rw + i] = self.unpack(self.buf[(ry + j) * self.w + rx + i]);
+                }
+            }
+            for j in 0..rh {
+                for i in 0..rw {
+                    let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
+                    let lo = i as i32 - radius;
+                    let hi = i as i32 + radius;
+                    for k in lo..=hi {
+                        if k >= 0 && (k as usize) < rw {
+                            let p = tmp[j * rw + k as usize];
+                            sr += p.0 as u32;
+                            sg += p.1 as u32;
+                            sb += p.2 as u32;
+                            n += 1;
+                        }
+                    }
+                    self.buf[(ry + j) * self.w + rx + i] = self.pack(((sr / n) as u8, (sg / n) as u8, (sb / n) as u8));
+                }
+            }
+            // vertical
+            for j in 0..rh {
+                for i in 0..rw {
+                    tmp[j * rw + i] = self.unpack(self.buf[(ry + j) * self.w + rx + i]);
+                }
+            }
+            for i in 0..rw {
+                for j in 0..rh {
+                    let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
+                    let lo = j as i32 - radius;
+                    let hi = j as i32 + radius;
+                    for k in lo..=hi {
+                        if k >= 0 && (k as usize) < rh {
+                            let p = tmp[k as usize * rw + i];
+                            sr += p.0 as u32;
+                            sg += p.1 as u32;
+                            sb += p.2 as u32;
+                            n += 1;
+                        }
+                    }
+                    self.buf[(ry + j) * self.w + rx + i] = self.pack(((sr / n) as u8, (sg / n) as u8, (sb / n) as u8));
                 }
             }
         }

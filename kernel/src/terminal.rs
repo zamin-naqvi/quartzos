@@ -9,10 +9,7 @@ use alloc::{format, vec};
 use crate::gfx::{Canvas, Size, Weight};
 use crate::{apic, cpu, pmm, sched};
 
-const TEXT: (u8, u8, u8) = (235, 219, 178);
-const GREEN: (u8, u8, u8) = (184, 187, 38);
-const DIM: (u8, u8, u8) = (168, 153, 132);
-const AMBER: (u8, u8, u8) = (250, 189, 47);
+const TEXT: (u8, u8, u8) = (56, 56, 60);
 
 const LINE_H: usize = 20;
 const FONT: Size = Size::Size16;
@@ -78,7 +75,7 @@ impl Terminal {
         }
     }
 
-    pub fn render(&self, cv: &mut Canvas, x: usize, y: usize, w: usize, h: usize, now_ms: u64) {
+    pub fn render(&self, cv: &mut Canvas, x: usize, y: usize, w: usize, h: usize, now_ms: u64, accent: (u8, u8, u8)) {
         let _ = w;
         let cw = cv.text_width("M", FONT, Weight::Regular);
         let rows = (h / LINE_H).max(1);
@@ -90,13 +87,13 @@ impl Terminal {
             cv.text(&self.lines[i], x, yy, TEXT, FONT, Weight::Regular);
             yy += LINE_H;
         }
-        // Prompt line: green "$", then the current input, then a blinking block.
-        cv.text("$", x, yy, GREEN, FONT, Weight::Regular);
+        // Prompt line: accent "$", then the current input, then a blinking block.
+        cv.text("$", x, yy, accent, FONT, Weight::Regular);
         let ix = x + cw * 2;
         cv.text(&self.input, ix, yy, TEXT, FONT, Weight::Regular);
         let cursor_x = ix + self.input.chars().count() * cw;
         if (now_ms / 500) % 2 == 0 {
-            cv.fill_rect(cursor_x, yy, cw.max(8), 16, AMBER);
+            cv.fill_rect(cursor_x, yy, cw.max(8), 16, accent);
         }
     }
 }

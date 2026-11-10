@@ -18,4 +18,5 @@ noto-sans-mono-bitmap = { version = "0.4", features = ["size_16", "size_20", "si
 linked_list_allocator = "0.10"
 
 [build-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+fontdue = "0.9"
