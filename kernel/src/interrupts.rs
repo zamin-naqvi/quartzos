@@ -93,6 +93,7 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code
 extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     apic::on_tick();
     apic::eoi();
+    crate::sched::tick(); // may context-switch to another thread
 }
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {

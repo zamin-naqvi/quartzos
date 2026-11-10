@@ -89,10 +89,20 @@ splash: shown
   Local + I/O APIC, 100 Hz timer, PS/2 keyboard, and SMP (all cores online).
 - **Phase 3** — bitmap physical frame allocator (stress-tested).
 - **Phase 4** — virtual memory manager (map/unmap/protect/translate + MMIO).
+- **Phase 5** — kernel heap (`Box`/`Vec`/`String` work).
+- **Phase 6** — preemptive round-robin scheduler with kernel threads; a live
+  status screen shows uptime, cores, memory, and per-thread activity.
 - The boot splash animation is paced by the APIC-calibrated clock.
 
-Next: Phase 5 (kernel heap) and Phase 6 (scheduler). See
-[`docs/ROADMAP.md`](docs/ROADMAP.md).
+Next: Phase 6 extras (sync primitives, multicore scheduling) and Phase 7
+(processes + syscalls). See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+## Run it in VirtualBox
+
+`make build` produces `build/quartzos.iso` (UEFI CD) and `build/quartzos.vdi`
+(disk). In VirtualBox, create a VM, **enable EFI** (Settings → System →
+Motherboard), attach the ISO to the optical drive (or the VDI as a SATA disk),
+and boot. Full steps: [`docs/RUNNING-VIRTUALBOX.md`](docs/RUNNING-VIRTUALBOX.md).
 
 ### Boot splash asset
 

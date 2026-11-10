@@ -13,20 +13,14 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 mod paging;
 mod serial;
-
-use alloc::vec::Vec;
 
 use boot_protocol::{
     BootInfo, Framebuffer, MemoryKind, MemoryRegion, BOOT_MAGIC, BOOT_PROTOCOL_REVISION,
     HHDM_OFFSET,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
-use uefi::cstr16;
-use uefi::fs::{FileSystem, Path};
 use uefi::mem::memory_map::{MemoryMap, MemoryType as MmType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat};
@@ -50,6 +44,9 @@ struct FbRaw {
     green_shift: u8,
     blue_shift: u8,
 }
+
+/// The kernel image, embedded at build time (see build.rs).
+static KERNEL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.bin"));
 
 /// Kernel stack: 128 KiB.
 const KERNEL_STACK_PAGES: usize = 32;
@@ -82,11 +79,11 @@ fn main() -> Status {
         fb_size
     );
 
-    let kernel_elf = read_kernel_file();
-    bprintln!("kernel.elf is {} bytes", kernel_elf.len());
+    let kernel_elf: &[u8] = KERNEL_ELF;
+    bprintln!("kernel is {} bytes (embedded)", kernel_elf.len());
 
     // Build the kernel address space, load the image, map the framebuffer WC.
-    let prep = paging::prepare(&kernel_elf, fbr.phys, fb_size);
+    let prep = paging::prepare(kernel_elf, fbr.phys, fb_size);
     bprintln!(
         "kernel entry {:#018x}, phys base {:#018x}, pml4 {:#x}, fb_virt {:#x}",
         prep.entry,
@@ -221,15 +218,6 @@ fn query_framebuffer() -> FbRaw {
         green_shift,
         blue_shift,
     }
-}
-
-/// Read `kernel.elf` from the volume the bootloader was loaded from.
-fn read_kernel_file() -> Vec<u8> {
-    let proto = boot::get_image_file_system(boot::image_handle())
-        .expect("no SimpleFileSystem on boot volume");
-    let mut fs = FileSystem::new(proto);
-    fs.read(Path::new(cstr16!("kernel.elf")))
-        .expect("cannot read kernel.elf")
 }
 
 /// Allocate `count` zeroed 4 KiB pages; return the physical base address.

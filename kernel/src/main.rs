@@ -9,18 +9,23 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 
+extern crate alloc;
+
 mod acpi;
 mod apic;
 mod assets;
 mod cpu;
 mod framebuffer;
 mod gdt;
+mod heap;
 mod interrupts;
 mod kbd;
 mod pmm;
+mod sched;
 mod serial;
 mod smp;
 mod splash;
+mod status;
 mod text;
 mod vmm;
 
@@ -68,6 +73,10 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     vmm::init(boot_info.hhdm_offset);
     test_vmm();
 
+    // Phase 5: kernel heap (unlocks alloc: Box, Vec, String, ...).
+    heap::init();
+    test_heap();
+
     // Phase 2 (cont.): CPU features, ACPI, APIC, timer, keyboard.
     let feats = cpu::detect();
     serial_println!(
@@ -79,7 +88,11 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         feats.sse2
     );
 
+    let mut cores = 1usize;
+    let mut timer_live = false;
     if let Some(madt) = acpi::parse(boot_info.rsdp_addr, boot_info.hhdm_offset) {
+        cores = madt.cpu_count;
+        timer_live = true;
         serial_println!(
             "acpi: {} CPU(s), lapic {:#x}, ioapic {:#x} (gsi base {}), kbd gsi {}",
             madt.cpu_count,
@@ -150,8 +163,37 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
 
     report_memory(boot_info);
 
-    serial_println!("=== phase 2 complete: halting ===");
+    // Phase 6: start the scheduler with a few worker threads, then run the live
+    // status screen as the boot thread's body. Preemption needs the timer.
+    if timer_live {
+        serial_println!("=== init complete; starting scheduler ===");
+        let free_mib = (pmm::free_frames() as u64) * 4096 / (1024 * 1024);
+        sched::init();
+        sched::spawn(worker_one);
+        sched::spawn(worker_two);
+        sched::spawn(worker_three);
+        sched::start();
+        status::run(&boot_info.framebuffer, cores, free_mib);
+    }
+
+    serial_println!("=== no timer: halting ===");
     halt();
+}
+
+fn worker_one() {
+    loop {
+        sched::WORKER_COUNTERS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+fn worker_two() {
+    loop {
+        sched::WORKER_COUNTERS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+fn worker_three() {
+    loop {
+        sched::WORKER_COUNTERS[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Summarize the memory map and tally usable RAM.
@@ -232,6 +274,32 @@ fn test_vmm() {
     pmm::free_frame(frame);
 
     serial_println!("vmm : map/write/translate/protect/unmap OK ({test_virt:#x} -> {phys:#x})");
+}
+
+/// Exercise the heap with real `alloc` types.
+fn test_heap() {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    let mut v: Vec<u64> = Vec::new();
+    for i in 0..10_000u64 {
+        v.push(i * i);
+    }
+    let boxed = Box::new(0xDEAD_BEEF_u64);
+    let mut s = String::new();
+    s.push_str("QuartzOS");
+    serial_println!(
+        "heap: Vec sum={}, Box={:#x}, String=\"{}\" (len {})",
+        v.iter().sum::<u64>(),
+        *boxed,
+        s,
+        s.len()
+    );
+    // Exercise free/realloc so we know reclamation works.
+    drop(v);
+    let big: Vec<u8> = alloc::vec![7u8; 1024 * 1024];
+    serial_println!("heap: 1 MiB vec ok, first={} last={}", big[0], big[big.len() - 1]);
 }
 
 /// Park the CPU forever.

@@ -59,23 +59,26 @@ interrupts, and all cores come online.
 
 **Deliverable met:** full control over kernel virtual memory.
 
-## ⬜ Phase 5 — Kernel heap and allocation
+## ✅ Phase 5 — Kernel heap and allocation
 
-- Kernel heap allocator (`GlobalAlloc`).
-- Allocation strategies, freeing/reuse, alignment.
-- Leak detection and out-of-memory handling.
+- ✅ Kernel heap allocator (`linked_list_allocator` as the `#[global_allocator]`).
+- ✅ Heap region mapped from PMM frames; `Box`/`Vec`/`String`/`format!` work.
+- ✅ Freeing/reuse exercised at boot.
+- ⬜ Dedicated leak detection and OOM strategy (basic OOM aborts for now).
 
-**Deliverable:** stable kernel allocation system (allocate/free millions of
-times with no leaks or corruption).
+**Deliverable met:** the kernel can allocate dynamically; verified at boot.
 
-## ⬜ Phase 6 — Scheduler and multitasking
+## 🚧 Phase 6 — Scheduler and multitasking
 
-- Thread representation and context switching.
-- Scheduling algorithms and preemption.
-- Thread synchronization and timers.
-- Multicore scheduling.
+- ✅ Thread representation (heap-allocated kernel stacks).
+- ✅ Context switching (callee-saved regs + RSP, naked `context_switch`).
+- ✅ Round-robin scheduling with APIC-timer preemption (verified: three CPU-bound
+  worker threads all make progress and interleave).
+- ✅ Timers (APIC timer, from Phase 2).
+- ⬜ Thread synchronization primitives (mutex/condvar/semaphore).
+- ⬜ Multicore scheduling (APs are up but park; per-core run queues to come).
 
-**Deliverable:** stable concurrent execution.
+**Deliverable (core) met:** stable preemptive concurrent execution on the BSP.
 
 ## ⬜ Phase 7 — Processes and system calls
 

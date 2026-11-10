@@ -15,7 +15,7 @@ QMP_SOCK="$(mktemp -u /tmp/osqmp.XXXXXX.sock)"
 # Force TCG (no KVM): headless QMP screendump only reflects guest VRAM writes
 # reliably when QEMU traps them, which it does under TCG. KVM's dirty-tracking
 # can leave the captured surface stale even though the pixels are in VRAM.
-qemu-system-x86_64 -machine q35 -m 512M \
+qemu-system-x86_64 -machine q35 -m 512M -smp 4 \
     -drive if=pflash,format=raw,unit=0,file="$CODE",readonly=on \
     -drive if=pflash,format=raw,unit=1,file=build/OVMF_VARS.fd \
     -device ahci,id=ahci \

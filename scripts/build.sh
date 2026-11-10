@@ -41,7 +41,36 @@ mmd -i "$IMG@@1M" ::/EFI ::/EFI/BOOT
 mcopy -i "$IMG@@1M" "$ESP/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
 mcopy -i "$IMG@@1M" "$ESP/kernel.elf" ::/
 
+# Build a UEFI-bootable ISO (for VirtualBox / real optical media). The kernel is
+# embedded in BOOTX64.EFI, so the ESP only needs the bootloader.
+ISO="build/quartzos.iso"
+ESP_IMG="build/esp.img"
+echo "[build] building UEFI ISO ${ISO}"
+rm -f "$ESP_IMG"
+# 64 MiB so FAT32 (-F) is valid; OVMF/VirtualBox reject a too-small FAT32.
+dd if=/dev/zero of="$ESP_IMG" bs=1M count=64 status=none
+mformat -i "$ESP_IMG" -F ::
+mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT
+mcopy -i "$ESP_IMG" "$BOOT_EFI" ::/EFI/BOOT/BOOTX64.EFI
+rm -rf build/iso && mkdir -p build/iso
+cp "$ESP_IMG" build/iso/esp.img
+# El Torito EFI entry + an actual EFI partition (GPT) built from the same image,
+# plus a protective MBR. This dual exposure is what makes OVMF and VirtualBox
+# reliably find and boot the ESP.
+xorriso -as mkisofs -V QUARTZOS -J -R \
+    --efi-boot esp.img \
+    -efi-boot-part --efi-boot-image \
+    --protective-msdos-label \
+    -o "$ISO" build/iso >/dev/null 2>&1
+
+# VirtualBox-native disk image, for attaching as a SATA hard disk.
+VDI="build/quartzos.vdi"
+echo "[build] building VirtualBox VDI ${VDI}"
+rm -f "$VDI"
+qemu-img convert -f raw -O vdi "$IMG" "$VDI" >/dev/null 2>&1
+
 echo "[build] done:"
 echo "        bootloader -> $ESP/EFI/BOOT/BOOTX64.EFI"
-echo "        kernel     -> $ESP/kernel.elf"
 echo "        disk image -> $IMG"
+echo "        iso        -> $ISO  (UEFI; enable EFI in VirtualBox)"
+echo "        vdi        -> $VDI  (attach as SATA disk; enable EFI)"
