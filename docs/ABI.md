@@ -15,7 +15,8 @@ crate ever disagree, the crate is the truth and this document has a bug.
 3. `ABI_VERSION` (currently **3**) increases with every addition. v2 added
    `OBJECT_WAIT`, the writable `home/` filesystem calls, and the window
    protocol. v3 added threads (`THREAD_CREATE`, `THREAD_EXIT`), futexes
-   (`FUTEX_WAIT`, `FUTEX_WAKE`), `TIME_NOW`, `CPU_TIMES`, the window protocol's`n   `NOTIFY`, and the thread count in `ProcInfo` (the field
+   (`FUTEX_WAIT`, `FUTEX_WAKE`), `TIME_NOW`, `CPU_TIMES`, the window protocol's
+   `NOTIFY`, and the thread count in `ProcInfo` (the field
    that was `_reserved`, always 0 before). Every earlier call is unchanged.
    Programs can read the version from `SYS_INFO` and refuse to run on an
    older kernel.
