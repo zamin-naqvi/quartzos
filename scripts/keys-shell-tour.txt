@@ -1,0 +1,46 @@
+{enter}
+{wait:2}
+help
+{enter}
+mem
+{enter}
+cpu
+{enter}
+uptime
+{enter}
+ls
+{enter}
+cat readme.txt
+{enter}
+echo "quoted  text" ok
+{enter}
+fault null
+{enter}
+{wait:1}
+spin 2000 &
+{enter}
+echod &
+{enter}
+{wait:1}
+ps
+{enter}
+ping 100 --quit
+{enter}
+{wait:2}
+spin 60000
+{enter}
+{wait:1}
+{ctrl-c}
+{wait:1}
+jobs
+{enter}
+nosuchcmd
+{enter}
+{wait:3}
+exit 3
+{enter}
+{wait:1}
+{enter}
+{wait:2}
+ver
+{enter}

@@ -1,47 +1,102 @@
-//! Preemptive round-robin scheduler (Phase 6).
+//! Preemptive scheduler: kernel threads and user threads.
 //!
-//! Kernel threads each own a heap-allocated stack. A context switch saves the
-//! callee-saved registers and stack pointer of the running thread and restores
-//! the next one's. The APIC timer drives preemption: on each tick the timer
-//! handler calls [`tick`], which rotates to the next thread. The boot context
-//! becomes thread 0, so no thread is special.
+//! Each thread owns a kernel stack (with a guard page, see `kstack`), an FPU
+//! state, and the CR3 of its address space (the kernel's for kernel threads).
+//! A context switch saves RFLAGS and the callee-saved registers on the old
+//! thread's kernel stack, stores its stack pointer, loads the new one, switches
+//! CR3 if the address space differs, and restores the new thread's registers.
 //!
-//! Scheduling runs on the BSP only for now; the APs stay parked.
+//! States: `Running` (exactly one), `Ready` (in the run queue), `Blocked`
+//! (waiting on an IPC object or a child), `Sleeping` (until a deadline), `Dead`
+//! (reaped on a later switch; a thread can't free the stack it runs on).
+//! When nothing is ready the idle thread halts the CPU until the next
+//! interrupt.
+//!
+//! Every scheduler entry point runs with interrupts disabled, and the state
+//! lives in an [`IrqMutex`]. The timer interrupt (`tick`) preempts the running
+//! thread every tick, round-robin.
+//!
+//! Scope: everything runs on the bootstrap processor. The APs are online but
+//! park; per-CPU run queues are future work (docs/ROADMAP.md).
 
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use spin::Mutex;
+use crate::cpu::{self, FpuState};
+use crate::kstack::KernelStack;
+use crate::sync::IrqMutex;
+use crate::{gdt, syscall, vmm};
 
-/// Per-thread activity counters, exposed so the UI can visualize concurrency.
-pub static WORKER_COUNTERS: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub type Tid = u64;
 
-const STACK_SIZE: usize = 64 * 1024;
+/// Timer frequency; one tick is one scheduling quantum.
+pub const TICK_HZ: u32 = 250;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Running,
+    Ready,
+    Blocked,
+    Sleeping,
+    Dead,
+}
+
+/// What a thread does the first time it runs.
+#[derive(Clone, Copy)]
+enum Start {
+    None,
+    Kernel(fn()),
+    User { rip: u64, rsp: u64, a0: u64, a1: u64, a2: u64 },
+}
 
 struct Thread {
+    pid: u64, // 0 = kernel thread
+    name: &'static str,
+    state: State,
     rsp: u64,
-    entry: fn(),
-    _stack: Option<Box<[u8]>>, // keeps the stack alive; None for the boot thread
+    cr3: u64,
+    kstack: Option<KernelStack>, // None for the boot thread
+    fpu: Box<FpuState>,
+    queued: bool,
+    wake_at: u64,
+    ticks: u64,
+    kill: bool,
+    start: Start,
+}
+
+impl Thread {
+    fn kstack_top(&self) -> u64 {
+        self.kstack.as_ref().map_or(0, |k| k.top())
+    }
 }
 
 struct Scheduler {
-    threads: Vec<Thread>,
-    current: usize,
+    // Boxed so a thread's `rsp` field keeps its address while the map changes.
+    threads: BTreeMap<Tid, Box<Thread>>,
+    runq: VecDeque<Tid>,
+    sleepers: Vec<Tid>,
+    current: Tid,
+    idle: Tid,
+    next_tid: Tid,
+    total_ticks: u64,
+    idle_ticks: u64,
 }
 
-static SCHED: Mutex<Option<Scheduler>> = Mutex::new(None);
+static SCHED: IrqMutex<Option<Scheduler>> = IrqMutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static NOW_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Switch CPU context: save callee-saved regs + RSP into `*save`, load `load`.
-/// System V: `save` in RDI, `load` in RSI.
+fn with<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
+    let mut g = SCHED.lock();
+    f(g.as_mut().expect("scheduler not initialized"))
+}
+
+/// Save the old context and load the new one. System V args: `save` (where to
+/// store the old RSP) in RDI, `load` (new RSP) in RSI, new CR3 in RDX.
 #[unsafe(naked)]
-unsafe extern "C" fn context_switch(save: *mut u64, load: u64) {
+unsafe extern "C" fn context_switch(save: *mut u64, load: u64, cr3: u64) {
     core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -49,8 +104,17 @@ unsafe extern "C" fn context_switch(save: *mut u64, load: u64) {
         "push r13",
         "push r14",
         "push r15",
+        "pushfq",
         "mov [rdi], rsp",
         "mov rsp, rsi",
+        // Both stacks live in the shared kernel half, so switching CR3 after
+        // the stack switch is safe. Skip it (and the TLB flush) if unchanged.
+        "mov rax, cr3",
+        "cmp rax, rdx",
+        "je 2f",
+        "mov cr3, rdx",
+        "2:",
+        "popfq",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -61,61 +125,151 @@ unsafe extern "C" fn context_switch(save: *mut u64, load: u64) {
     );
 }
 
-/// First code a new thread runs. We are entered with interrupts disabled (the
-/// switch happened inside the timer handler), so read our entry before enabling
-/// them, then run it.
-extern "C" fn thread_bootstrap() -> ! {
-    let entry = {
-        let guard = SCHED.lock();
-        let s = guard.as_ref().unwrap();
-        s.threads[s.current].entry
-    };
-    x86_64::instructions::interrupts::enable();
-    entry();
-    // A thread entry should not return; park if it does.
+/// Drop to ring 3 at `rip` with stack `rsp` and the entry arguments in
+/// rdi/rsi/rdx. Every other register is zeroed so no kernel value leaks.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_user(rip: u64, rsp: u64, a0: u64, a1: u64, a2: u64) -> ! {
+    core::arch::naked_asm!(
+        "push {ss}",
+        "push rsi",
+        "push 0x202",   // RFLAGS: IF=1
+        "push {cs}",
+        "push rdi",
+        "mov rdi, rdx",
+        "mov rsi, rcx",
+        "mov rdx, r8",
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
+        "iretq",
+        ss = const gdt::USER_SS as u64,
+        cs = const gdt::USER_CS as u64,
+    );
+}
+
+/// First code every new thread runs (entered with interrupts disabled).
+extern "C" fn thread_start() -> ! {
+    let start = with(|s| {
+        let t = s.threads.get_mut(&s.current).unwrap();
+        core::mem::replace(&mut t.start, Start::None)
+    });
+    match start {
+        Start::Kernel(f) => {
+            x86_64::instructions::interrupts::enable();
+            f();
+            exit_current();
+        }
+        Start::User { rip, rsp, a0, a1, a2 } => unsafe { enter_user(rip, rsp, a0, a1, a2) },
+        Start::None => panic!("thread started twice"),
+    }
+}
+
+fn idle_main() {
     loop {
+        x86_64::instructions::interrupts::enable();
         x86_64::instructions::hlt();
     }
 }
 
-/// Register the current (boot) execution as thread 0.
+/// Register the boot context as the "desktop" kernel thread and create the
+/// idle thread.
 pub fn init() {
-    let boot = Thread {
-        rsp: 0, // filled in on the first switch away
-        entry: || {},
-        _stack: None,
-    };
+    let kcr3 = vmm::kernel_pml4();
+    let mut threads = BTreeMap::new();
+    threads.insert(
+        1,
+        Box::new(Thread {
+            pid: 0,
+            name: "desktop",
+            state: State::Running,
+            rsp: 0,
+            cr3: kcr3,
+            kstack: None,
+            fpu: cpu::new_fpu_state(),
+            queued: false,
+            wake_at: 0,
+            ticks: 0,
+            kill: false,
+            start: Start::None,
+        }),
+    );
     *SCHED.lock() = Some(Scheduler {
-        threads: alloc::vec![boot],
-        current: 0,
+        threads,
+        runq: VecDeque::new(),
+        sleepers: Vec::new(),
+        current: 1,
+        idle: 0,
+        next_tid: 2,
+        total_ticks: 0,
+        idle_ticks: 0,
+    });
+    let idle = spawn_kernel("idle", idle_main).expect("no memory for the idle thread");
+    with(|s| {
+        s.idle = idle;
+        // The idle thread is never queued; it runs only when the queue is empty.
+        s.runq.retain(|&t| t != idle);
+        s.threads.get_mut(&idle).unwrap().queued = false;
     });
 }
 
-/// Create a new thread that will run `entry`.
-pub fn spawn(entry: fn()) {
-    let mut stack = alloc::vec![0u8; STACK_SIZE].into_boxed_slice();
-    let base = stack.as_mut_ptr() as u64;
-    // Entry RSP must be 8 (mod 16) so the ABI holds after the initial `ret`.
-    let top = ((base + STACK_SIZE as u64) & !0xF) - 8;
-
-    // Build the initial frame the switch will pop: r15..rbp (zeros) then the
-    // return address (the bootstrap), which `ret` jumps to.
-    let rsp = top - 7 * 8;
+fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Tid> {
+    let kstack = KernelStack::new()?;
+    let top = kstack.top();
+    // Initial frame popped by context_switch: rflags, r15..rbp, return address.
+    // `ret` lands in thread_start with rsp = top - 8, as if it had been called.
+    let rsp = top - 16 - 7 * 8;
     unsafe {
         let slots = rsp as *mut u64;
-        for i in 0..6 {
-            slots.add(i).write(0); // r15, r14, r13, r12, rbx, rbp
+        slots.write(0x2); // RFLAGS: reserved bit only, IF=0
+        for i in 1..7 {
+            slots.add(i).write(0);
         }
-        slots.add(6).write(thread_bootstrap as *const () as u64); // ret target
+        slots.add(7).write(thread_start as *const () as u64);
+        slots.add(8).write(0);
     }
+    let fpu = cpu::new_fpu_state();
+    Some(with(|s| {
+        let tid = s.next_tid;
+        s.next_tid += 1;
+        s.threads.insert(
+            tid,
+            Box::new(Thread {
+                pid,
+                name,
+                state: State::Ready,
+                rsp,
+                cr3,
+                kstack: Some(kstack),
+                fpu,
+                queued: true,
+                wake_at: 0,
+                ticks: 0,
+                kill: false,
+                start,
+            }),
+        );
+        s.runq.push_back(tid);
+        tid
+    }))
+}
 
-    let mut guard = SCHED.lock();
-    let s = guard.as_mut().unwrap();
-    s.threads.push(Thread {
-        rsp,
-        entry,
-        _stack: Some(stack),
-    });
+/// Create a kernel thread running `f`.
+pub fn spawn_kernel(name: &'static str, f: fn()) -> Option<Tid> {
+    new_thread(0, name, vmm::kernel_pml4(), Start::Kernel(f))
+}
+
+/// Create the first thread of a user process.
+pub fn spawn_user(pid: u64, cr3: u64, rip: u64, rsp: u64, args: [u64; 3]) -> Option<Tid> {
+    new_thread(pid, "user", cr3, Start::User { rip, rsp, a0: args[0], a1: args[1], a2: args[2] })
 }
 
 /// Enable preemptive scheduling.
@@ -123,44 +277,270 @@ pub fn start() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
-/// Voluntarily give the CPU to the next thread. Background threads call this
-/// after a small batch of work so the interactive (desktop) thread is never
-/// starved for a whole timer slice.
+/// Pick the next thread and switch to it. Interrupts must be disabled.
+fn schedule() {
+    let mut reaped: Vec<Box<Thread>> = Vec::new();
+    let switch = {
+        let mut g = SCHED.lock();
+        let s = g.as_mut().unwrap();
+
+        // Free dead threads other than the one we are running on.
+        let cur = s.current;
+        let dead: Vec<Tid> =
+            s.threads.iter().filter(|(t, th)| **t != cur && th.state == State::Dead).map(|(t, _)| *t).collect();
+        for t in dead {
+            reaped.push(s.threads.remove(&t).unwrap());
+        }
+
+        let idle = s.idle;
+        {
+            let t = s.threads.get_mut(&cur).unwrap();
+            if t.state == State::Running {
+                t.state = State::Ready;
+                if cur != idle && !t.queued {
+                    t.queued = true;
+                    s.runq.push_back(cur);
+                }
+            }
+        }
+        let next = loop {
+            match s.runq.pop_front() {
+                Some(n) => {
+                    let Some(t) = s.threads.get_mut(&n) else { continue };
+                    t.queued = false;
+                    if t.state == State::Ready {
+                        break n;
+                    }
+                }
+                None => break idle,
+            }
+        };
+        s.threads.get_mut(&next).unwrap().state = State::Running;
+        if next == cur {
+            None
+        } else {
+            s.current = next;
+            let n = s.threads.get(&next).unwrap();
+            let top = n.kstack_top();
+            if top != 0 {
+                gdt::set_kernel_stack(top);
+                syscall::set_kernel_stack(top);
+            }
+            let load = n.rsp;
+            let cr3 = n.cr3;
+            let fpu_next: *const FpuState = &*n.fpu;
+            let p = s.threads.get_mut(&cur).unwrap();
+            let save: *mut u64 = &mut p.rsp;
+            let fpu_prev: *mut FpuState = &mut *p.fpu;
+            Some((save, load, cr3, fpu_prev, fpu_next))
+        }
+    };
+    drop(reaped);
+    if let Some((save, load, cr3, fpu_prev, fpu_next)) = switch {
+        // The boxed threads stay alive: neither `cur` nor `next` is Dead-and-
+        // not-current, so neither can be reaped before we switch.
+        unsafe {
+            cpu::fxsave(fpu_prev);
+            cpu::fxrstor(fpu_next);
+            context_switch(save, load, cr3);
+        }
+    }
+}
+
+/// Timer interrupt hook: account the tick, wake sleepers, preempt.
+pub fn tick() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = NOW_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    with(|s| {
+        s.total_ticks += 1;
+        let cur = s.current;
+        if cur == s.idle {
+            s.idle_ticks += 1;
+        }
+        s.threads.get_mut(&cur).unwrap().ticks += 1;
+        let mut i = 0;
+        while i < s.sleepers.len() {
+            let tid = s.sleepers[i];
+            let due = s.threads.get(&tid).map_or(true, |t| t.state != State::Sleeping || t.wake_at <= now);
+            if due {
+                s.sleepers.swap_remove(i);
+                make_ready(s, tid);
+            } else {
+                i += 1;
+            }
+        }
+    });
+    schedule();
+}
+
+/// Wake a Blocked/Sleeping thread. It goes to the *front* of the run queue
+/// (a wake-up boost): threads that sleep or wait on I/O — the desktop, the
+/// shell, servers — run as soon as their event arrives instead of waiting
+/// behind every CPU-bound thread's full time slice. CPU-bound threads still
+/// get every tick the interactive ones don't use.
+fn make_ready(s: &mut Scheduler, tid: Tid) {
+    if let Some(t) = s.threads.get_mut(&tid) {
+        if matches!(t.state, State::Blocked | State::Sleeping) {
+            t.state = State::Ready;
+            if !t.queued {
+                t.queued = true;
+                s.runq.push_front(tid);
+            }
+        }
+    }
+}
+
+/// Give the CPU to the next ready thread.
 pub fn yield_now() {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let was = x86_64::instructions::interrupts::are_enabled();
-    x86_64::instructions::interrupts::disable();
-    schedule();
-    if was {
-        x86_64::instructions::interrupts::enable();
-    }
+    crate::sync::without_interrupts(schedule);
 }
 
-/// Called from the timer interrupt (interrupts disabled). Rotate to the next
-/// thread if scheduling is enabled.
-pub fn tick() {
-    if ENABLED.load(Ordering::Relaxed) {
-        schedule();
-    }
+pub fn current_tid() -> Tid {
+    with(|s| s.current)
 }
 
-fn schedule() {
-    // Decide the switch under the lock, then release it before switching so the
-    // thread we switch to can take the lock itself.
-    let (save, load) = {
-        let mut guard = SCHED.lock();
-        let s = guard.as_mut().unwrap();
-        if s.threads.len() < 2 {
-            return;
+/// Process id of the running thread (0 for kernel threads).
+pub fn current_pid() -> u64 {
+    with(|s| s.threads.get(&s.current).map_or(0, |t| t.pid))
+}
+
+/// Mark the running thread Blocked. Call while holding the lock of the object
+/// it waits on (so interrupts are already off), after registering as a waiter;
+/// then release the lock and call [`block`].
+pub fn prepare_block() {
+    with(|s| {
+        let cur = s.current;
+        let t = s.threads.get_mut(&cur).unwrap();
+        if t.state == State::Running {
+            t.state = State::Blocked;
         }
-        let prev = s.current;
-        let next = (prev + 1) % s.threads.len();
-        s.current = next;
-        let save = &mut s.threads[prev].rsp as *mut u64;
-        let load = s.threads[next].rsp;
-        (save, load)
-    };
-    unsafe { context_switch(save, load) };
+    });
+}
+
+/// Switch away if the running thread is still Blocked. If a waker already
+/// made it Ready (between `prepare_block` and here), return immediately.
+pub fn block() {
+    crate::sync::without_interrupts(|| {
+        let blocked = with(|s| s.threads.get(&s.current).map(|t| t.state) == Some(State::Blocked));
+        if blocked {
+            schedule();
+        } else {
+            with(|s| {
+                let cur = s.current;
+                let t = s.threads.get_mut(&cur).unwrap();
+                if t.state == State::Ready {
+                    t.state = State::Running;
+                }
+            });
+        }
+    });
+}
+
+/// Make a Blocked or Sleeping thread runnable. Safe from any context.
+pub fn wake(tid: Tid) {
+    with(|s| make_ready(s, tid));
+}
+
+/// Sleep the running thread for at least `ms` milliseconds (rounded up to
+/// whole ticks). Returns early if the thread is being killed.
+pub fn sleep_ms(ms: u64) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        crate::apic::delay_ms(ms);
+        return;
+    }
+    let ticks = (ms * TICK_HZ as u64).div_ceil(1000).max(1);
+    crate::sync::without_interrupts(|| {
+        let sleep = with(|s| {
+            let cur = s.current;
+            let t = s.threads.get_mut(&cur).unwrap();
+            if t.kill {
+                return false;
+            }
+            t.state = State::Sleeping;
+            t.wake_at = NOW_TICKS.load(Ordering::Relaxed) + ticks;
+            s.sleepers.push(cur);
+            true
+        });
+        if sleep {
+            schedule();
+        }
+    });
+}
+
+/// End the running thread. Its stack is freed on a later switch.
+pub fn exit_current() -> ! {
+    x86_64::instructions::interrupts::disable();
+    with(|s| {
+        let cur = s.current;
+        let t = s.threads.get_mut(&cur).unwrap();
+        t.state = State::Dead;
+        // Its address space may already be gone; never switch back to it.
+        t.cr3 = vmm::kernel_pml4();
+    });
+    schedule();
+    unreachable!("dead thread rescheduled");
+}
+
+/// Ask a thread to terminate at its next safe point (return to user mode or
+/// the end of a syscall). Wakes it if it is waiting.
+pub fn request_kill(tid: Tid) {
+    with(|s| {
+        if let Some(t) = s.threads.get_mut(&tid) {
+            t.kill = true;
+        }
+        make_ready(s, tid);
+    });
+}
+
+/// Should the running thread terminate?
+pub fn kill_pending() -> bool {
+    with(|s| s.threads.get(&s.current).is_some_and(|t| t.kill))
+}
+
+/// The running thread switched address space (process exit).
+pub fn set_current_cr3(cr3: u64) {
+    with(|s| {
+        let cur = s.current;
+        s.threads.get_mut(&cur).unwrap().cr3 = cr3;
+    });
+}
+
+/// Per-thread snapshot for diagnostics.
+pub struct ThreadInfo {
+    pub tid: Tid,
+    pub pid: u64,
+    pub name: &'static str,
+    pub state: State,
+    pub ticks: u64,
+}
+
+pub fn threads() -> Vec<ThreadInfo> {
+    with(|s| {
+        s.threads
+            .iter()
+            .map(|(&tid, t)| ThreadInfo { tid, pid: t.pid, name: t.name, state: t.state, ticks: t.ticks })
+            .collect()
+    })
+}
+
+pub fn thread_state(tid: Tid) -> Option<(State, u64)> {
+    with(|s| s.threads.get(&tid).map(|t| (t.state, t.ticks)))
+}
+
+/// (total ticks, idle ticks) since the scheduler started.
+pub fn tick_totals() -> (u64, u64) {
+    with(|s| (s.total_ticks, s.idle_ticks))
+}
+
+/// Ticks consumed by kernel threads other than idle.
+pub fn kernel_ticks() -> u64 {
+    with(|s| {
+        let idle = s.idle;
+        s.threads.iter().filter(|(t, th)| th.pid == 0 && **t != idle).map(|(_, th)| th.ticks).sum()
+    })
 }

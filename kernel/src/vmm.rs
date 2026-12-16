@@ -8,7 +8,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Mutex;
+use crate::sync::IrqMutex;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{
@@ -20,7 +20,7 @@ use x86_64::{PhysAddr, VirtAddr};
 use crate::pmm;
 
 static HHDM: AtomicU64 = AtomicU64::new(0);
-static MAPPER: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None);
+static MAPPER: IrqMutex<Option<OffsetPageTable<'static>>> = IrqMutex::new(None);
 
 /// Next free virtual address for MMIO mappings (grows upward).
 static MMIO_NEXT: AtomicU64 = AtomicU64::new(0xffff_a000_0000_0000);
@@ -42,10 +42,44 @@ unsafe impl FrameAllocator<Size4KiB> for PmmFrameAllocator {
     }
 }
 
+/// Physical address of the kernel's own PML4 (the boot address space).
+static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
+
+pub fn kernel_pml4() -> u64 {
+    KERNEL_PML4.load(Ordering::Relaxed)
+}
+
+/// Give every kernel-half PML4 slot (256..512) a level-3 table now.
+///
+/// User address spaces copy these 256 entries when they are created. If the
+/// kernel later created a brand-new top-level entry, existing processes would
+/// not see it. Pre-populating every slot means all address spaces share the
+/// same kernel L3 tables forever, so kernel mappings made at any time are
+/// visible everywhere. Costs at most 256 frames (1 MiB).
+pub fn prepare_shared_kernel_half() -> usize {
+    let l4 = phys_to_virt(kernel_pml4()) as *mut u64;
+    let mut added = 0;
+    for i in 256..512 {
+        let e = unsafe { l4.add(i).read() };
+        if e & 1 != 0 {
+            continue;
+        }
+        let frame = pmm::alloc_frame().expect("no frame for kernel L3 table");
+        unsafe {
+            core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, 4096);
+            // present | writable; never user-accessible
+            l4.add(i).write(frame | 0b11);
+        }
+        added += 1;
+    }
+    added
+}
+
 /// Initialize the VMM from the current CR3 and the HHDM offset.
 pub fn init(hhdm: u64) {
     HHDM.store(hhdm, Ordering::Relaxed);
     let (l4_frame, _) = Cr3::read();
+    KERNEL_PML4.store(l4_frame.start_address().as_u64(), Ordering::Relaxed);
     let l4_virt = hhdm + l4_frame.start_address().as_u64();
     // SAFETY: the level-4 table is mapped through the HHDM and lives for the
     // lifetime of the kernel.

@@ -2,13 +2,30 @@
 # Build the bootloader + kernel and assemble a bootable ESP directory.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "${QUARTZ_REPO:-$(dirname "$0")/..}"
 # shellcheck disable=SC1090
 source "$HOME/.cargo/env" 2>/dev/null || true
 
 PROFILE="${PROFILE:-release}"
 CARGO_FLAGS=()
 [ "$PROFILE" = "release" ] && CARGO_FLAGS+=(--release)
+
+echo "[build] user programs (user/)"
+( cd user && cargo build --release )
+USER_BIN="user/target/x86_64-unknown-none/release"
+USER_PROGRAMS=(shell hello selftest fault spin echod ping)
+
+# Boot image: bin/<program> plus the files in rootfs/, as a POSIX ustar
+# archive. The kernel embeds it (kernel/build.rs) and serves it read-only.
+echo "[build] boot image build/initrd.tar"
+rm -rf build/initrd && mkdir -p build/initrd/bin
+for p in "${USER_PROGRAMS[@]}"; do
+    cp "$USER_BIN/$p" "build/initrd/bin/$p"
+    strip --strip-debug "build/initrd/bin/$p" 2>/dev/null || true
+done
+cp -r rootfs/. build/initrd/
+( cd build/initrd && tar --format=ustar --owner=0 --group=0 --sort=name -cf ../initrd.tar . )
+tar -tvf build/initrd.tar | awk '{print "        " $3 "\t" $6}'
 
 echo "[build] kernel (x86_64-unknown-none)"
 ( cd kernel && cargo build "${CARGO_FLAGS[@]}" )

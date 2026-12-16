@@ -1,0 +1,17 @@
+{enter}
+{wait:2}
+mem
+{enter}
+test
+{enter}
+{wait:16}
+test
+{enter}
+{wait:16}
+test
+{enter}
+{wait:16}
+mem
+{enter}
+ps
+{enter}

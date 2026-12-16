@@ -2,7 +2,7 @@
 //!
 //! We use the xAPIC MMIO interface (always present under QEMU), mapped uncached
 //! through the VMM. The Local APIC timer is calibrated against the legacy PIT
-//! and driven periodically at 100 Hz (vector 0x20). The keyboard IRQ is routed
+//! and driven periodically at sched::TICK_HZ (vector 0x20). The keyboard IRQ is routed
 //! through the I/O APIC to vector 0x21. A monotonic millisecond clock is derived
 //! from the TSC, also calibrated against the PIT, and used to pace animation.
 
@@ -83,7 +83,7 @@ pub fn now_ms() -> u64 {
     (rdtsc() - BOOT_TSC.load(Ordering::Relaxed)) / per_ms
 }
 
-/// Timer ticks since boot (100 Hz).
+/// Timer ticks since boot (sched::TICK_HZ per second).
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
@@ -117,10 +117,11 @@ pub fn init(madt: &Madt) -> (u64, u32) {
     TSC_PER_MS.store(tsc_per_ms, Ordering::Relaxed);
     BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
 
-    // Start the periodic 100 Hz timer.
+    // Start the periodic scheduler timer (sched::TICK_HZ).
     lapic_write(LAPIC_TIMER_DIV, TIMER_DIV_16);
     lapic_write(LAPIC_LVT_TIMER, TIMER_VECTOR as u32 | TIMER_PERIODIC);
-    lapic_write(LAPIC_TIMER_INIT, (lapic_per_ms * 10).max(1));
+    let period = (lapic_per_ms as u64 * 1000 / crate::sched::TICK_HZ as u64).max(1) as u32;
+    lapic_write(LAPIC_TIMER_INIT, period);
 
     // Route the keyboard and mouse to the BSP.
     if IOAPIC_VIRT.load(Ordering::Relaxed) != 0 {

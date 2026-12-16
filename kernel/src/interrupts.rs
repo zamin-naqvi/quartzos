@@ -1,29 +1,45 @@
-//! Interrupt Descriptor Table and CPU exception handlers.
+//! Interrupt Descriptor Table, CPU exception handlers, and hardware IRQs.
 //!
-//! Phase 2 scope: install handlers for the CPU exceptions so faults are caught
-//! and reported cleanly instead of escalating to a triple fault and reboot.
-//! Breakpoints (`#BP`) are recoverable (we log and return); the serious faults
-//! print a diagnostic and halt. Hardware IRQs (timer/keyboard via the APIC) land
-//! later in this phase.
+//! Exceptions are routed by where they happened:
+//! * **User mode (ring 3):** the faulting process is terminated with an
+//!   `ExitStatus` of kind FAULT (vector + address) and the CPU moves on to the
+//!   next thread. The kernel and every other process keep running.
+//! * **Kernel mode:** a kernel bug. Report the state on serial and halt.
+//!
+//! All IDT gates have DPL 0, so a user `int n` instruction raises #GP and the
+//! process is terminated rather than reaching a handler directly.
 
 use spin::Lazy;
 use x86_64::instructions::port::Port;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::PrivilegeLevel;
 
+use crate::process::{self, Exit};
 use crate::serial_println;
-use crate::{apic, gdt};
+use crate::{apic, gdt, sched};
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
-    idt.breakpoint.set_handler_fn(breakpoint_handler);
-    idt.divide_error.set_handler_fn(divide_error_handler);
-    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-    idt.general_protection_fault
-        .set_handler_fn(general_protection_handler);
-    idt.page_fault.set_handler_fn(page_fault_handler);
+    idt.divide_error.set_handler_fn(divide_error);
+    idt.debug.set_handler_fn(debug);
+    idt.non_maskable_interrupt.set_handler_fn(nmi);
+    idt.breakpoint.set_handler_fn(breakpoint);
+    idt.overflow.set_handler_fn(overflow);
+    idt.bound_range_exceeded.set_handler_fn(bound_range);
+    idt.invalid_opcode.set_handler_fn(invalid_opcode);
+    idt.device_not_available.set_handler_fn(device_not_available);
+    idt.invalid_tss.set_handler_fn(invalid_tss);
+    idt.segment_not_present.set_handler_fn(segment_not_present);
+    idt.stack_segment_fault.set_handler_fn(stack_segment);
+    idt.general_protection_fault.set_handler_fn(general_protection);
+    idt.page_fault.set_handler_fn(page_fault);
+    idt.x87_floating_point.set_handler_fn(x87_fp);
+    idt.alignment_check.set_handler_fn(alignment_check);
+    idt.machine_check.set_handler_fn(machine_check);
+    idt.simd_floating_point.set_handler_fn(simd_fp);
     unsafe {
         idt.double_fault
-            .set_handler_fn(double_fault_handler)
+            .set_handler_fn(double_fault)
             .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
     }
     // Hardware IRQs routed through the APIC.
@@ -39,6 +55,10 @@ pub fn init() {
     IDT.load();
 }
 
+fn from_user(frame: &InterruptStackFrame) -> bool {
+    frame.code_segment.rpl() == PrivilegeLevel::Ring3
+}
+
 fn report(kind: &str, frame: &InterruptStackFrame) {
     serial_println!("");
     serial_println!("*** CPU EXCEPTION: {} ***", kind);
@@ -51,50 +71,111 @@ fn report(kind: &str, frame: &InterruptStackFrame) {
 
 fn halt() -> ! {
     loop {
+        x86_64::instructions::interrupts::disable();
         x86_64::instructions::hlt();
     }
 }
 
-extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
-    // Recoverable: log and return to the instruction after INT3.
-    serial_println!(
-        "[#BP] breakpoint at {:#018x} - caught, continuing",
-        frame.instruction_pointer.as_u64()
-    );
-}
-
-extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
-    report("#DE divide error", &frame);
+/// Common path for an exception: terminate the process if it came from user
+/// mode, otherwise report and halt.
+fn fault(kind: &str, vector: u8, frame: &InterruptStackFrame, addr: Option<u64>) {
+    if from_user(frame) {
+        let a = addr.unwrap_or(frame.instruction_pointer.as_u64());
+        serial_println!(
+            "proc: pid {} {} at rip {:#x} (addr {:#x})",
+            sched::current_pid(),
+            kind,
+            frame.instruction_pointer.as_u64(),
+            a
+        );
+        process::exit_current(Exit::Fault { vector, addr: a });
+    }
+    report(kind, frame);
+    if let Some(a) = addr {
+        serial_println!("  addr   : {:#018x}", a);
+    }
     halt();
 }
 
-extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
-    report("#UD invalid opcode", &frame);
-    halt();
+extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
+    if from_user(&frame) {
+        fault("#BP breakpoint", 3, &frame, None);
+    }
+    // Kernel: recoverable; log and return to the instruction after INT3.
+    serial_println!("[#BP] breakpoint at {:#018x} - caught, continuing", frame.instruction_pointer.as_u64());
 }
 
-extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, code: u64) {
-    report("#GP general protection fault", &frame);
-    serial_println!("  error  : {:#x}", code);
+extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
+    fault("#DE divide error", 0, &frame, None);
+}
+extern "x86-interrupt" fn debug(frame: InterruptStackFrame) {
+    fault("#DB debug", 1, &frame, None);
+}
+extern "x86-interrupt" fn nmi(frame: InterruptStackFrame) {
+    serial_println!("NMI at {:#x}", frame.instruction_pointer.as_u64());
+}
+extern "x86-interrupt" fn overflow(frame: InterruptStackFrame) {
+    fault("#OF overflow", 4, &frame, None);
+}
+extern "x86-interrupt" fn bound_range(frame: InterruptStackFrame) {
+    fault("#BR bound range", 5, &frame, None);
+}
+extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
+    fault("#UD invalid opcode", 6, &frame, None);
+}
+extern "x86-interrupt" fn device_not_available(frame: InterruptStackFrame) {
+    fault("#NM device not available", 7, &frame, None);
+}
+extern "x86-interrupt" fn invalid_tss(frame: InterruptStackFrame, code: u64) {
+    fault("#TS invalid TSS", 10, &frame, Some(code));
+}
+extern "x86-interrupt" fn segment_not_present(frame: InterruptStackFrame, code: u64) {
+    fault("#NP segment not present", 11, &frame, Some(code));
+}
+extern "x86-interrupt" fn stack_segment(frame: InterruptStackFrame, code: u64) {
+    fault("#SS stack segment", 12, &frame, Some(code));
+}
+extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u64) {
+    if !from_user(&frame) {
+        serial_println!("  #GP error code: {:#x}", code);
+    }
+    fault("#GP general protection", 13, &frame, None);
+}
+extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
+    let addr = x86_64::registers::control::Cr2::read_raw();
+    if !from_user(&frame) {
+        serial_println!("  #PF code: {:?}", code);
+    }
+    fault("#PF page fault", 14, &frame, Some(addr));
+}
+extern "x86-interrupt" fn x87_fp(frame: InterruptStackFrame) {
+    fault("#MF x87 floating point", 16, &frame, None);
+}
+extern "x86-interrupt" fn alignment_check(frame: InterruptStackFrame, _code: u64) {
+    fault("#AC alignment check", 17, &frame, None);
+}
+extern "x86-interrupt" fn machine_check(frame: InterruptStackFrame) -> ! {
+    report("#MC MACHINE CHECK", &frame);
     halt();
 }
-
-extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: PageFaultErrorCode) {
-    report("#PF page fault", &frame);
-    serial_println!("  addr   : {:#018x}", x86_64::registers::control::Cr2::read_raw());
-    serial_println!("  code   : {:?}", code);
-    halt();
+extern "x86-interrupt" fn simd_fp(frame: InterruptStackFrame) {
+    fault("#XM SIMD floating point", 19, &frame, None);
 }
 
-extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {
+extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -> ! {
     report("#DF DOUBLE FAULT", &frame);
     halt();
 }
 
-extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_handler(frame: InterruptStackFrame) {
     apic::on_tick();
     apic::eoi();
-    crate::sched::tick(); // may context-switch to another thread
+    sched::tick(); // may context-switch to another thread
+    // Back on this thread, about to return to user mode: a safe point to
+    // honour a pending kill.
+    if from_user(&frame) && sched::kill_pending() {
+        process::exit_current(Exit::Killed);
+    }
 }
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {

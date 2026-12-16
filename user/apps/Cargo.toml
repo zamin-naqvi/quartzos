@@ -1,0 +1,52 @@
+[package]
+name = "apps"
+description = "Programs shipped in the QuartzOS boot image."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+autobins = false
+
+[dependencies]
+libquartz = { path = "../libquartz" }
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest"
+path = "src/bin/selftest.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fault"
+path = "src/bin/fault.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+path = "src/bin/spin.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "echod"
+path = "src/bin/echod.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+test = false
+bench = false

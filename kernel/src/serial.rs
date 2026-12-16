@@ -6,8 +6,9 @@
 
 use core::fmt::{self, Write};
 
-use spin::Mutex;
 use x86_64::instructions::port::Port;
+
+use crate::sync::IrqMutex;
 
 const COM1: u16 = 0x3F8;
 
@@ -64,8 +65,9 @@ impl Write for SerialPort {
     }
 }
 
-/// The global COM1 instance guarded by a spinlock.
-pub static COM1_PORT: Mutex<SerialPort> = Mutex::new(SerialPort::new(COM1));
+/// The global COM1 instance. Interrupt-safe: fault handlers and syscalls log
+/// through it too.
+pub static COM1_PORT: IrqMutex<SerialPort> = IrqMutex::new(SerialPort::new(COM1));
 
 /// Initialize COM1. Call once early in `_start`.
 pub fn init() {

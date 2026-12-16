@@ -70,23 +70,66 @@ interrupts, and all cores come online.
 
 ## 🚧 Phase 6 — Scheduler and multitasking
 
-- ✅ Thread representation (heap-allocated kernel stacks).
-- ✅ Context switching (callee-saved regs + RSP, naked `context_switch`).
-- ✅ Round-robin scheduling with APIC-timer preemption (verified: three CPU-bound
-  worker threads all make progress and interleave).
-- ✅ Timers (APIC timer, from Phase 2).
-- ⬜ Thread synchronization primitives (mutex/condvar/semaphore).
-- ⬜ Multicore scheduling (APs are up but park; per-core run queues to come).
+- ✅ Threads with guard-paged kernel stacks and per-thread FPU/SSE state.
+- ✅ Context switching (callee-saved regs, RFLAGS, RSP, CR3; FXSAVE/FXRSTOR).
+- ✅ Preemptive round-robin at 250 Hz over kernel and user threads; wake-up
+  boost for threads returning from a block or sleep.
+- ✅ Blocking, sleeping, an idle thread that halts, per-thread CPU accounting.
+- ✅ Interrupt-safe locks (`IrqMutex`) for everything shared with interrupt
+  context; IPC wait queues.
+- ⬜ General-purpose mutex/condvar/semaphore for user programs (needs threads).
+- ⬜ Multicore scheduling (APs are online but idle; needs per-CPU data,
+  per-core run queues, TLB shootdown IPIs).
 
-**Deliverable (core) met:** stable preemptive concurrent execution on the BSP.
+**Deliverable (core) met:** stable preemptive multitasking on the BSP.
 
-## ⬜ Phase 7 — Processes and system calls
+## 🚧 Phase 7 — Processes and system calls
 
-- Process management and user mode.
-- System-call interface and process isolation.
-- Executable loading and IPC.
+Implemented and tested (see [TESTING.md](TESTING.md)):
 
-**Deliverable:** independent user processes.
+- ✅ Ring 3 user mode; `SYSCALL`/`SYSRET` with a GDT laid out for them.
+- ✅ One address space per process; shared kernel half without the USER bit;
+  W^X on every user page; per-process memory cap; full tear-down on exit.
+- ✅ Exceptions in user mode kill only that process (11 fault kinds tested).
+- ✅ Stable, versioned syscall ABI v1 (23 calls) in the `quartz_abi` crate,
+  specified in [ABI.md](ABI.md). All user pointers validated and copied.
+- ✅ Validating ELF64 loader (W^X, bounds, overlap and entry checks).
+- ✅ Process lifecycle: spawn with argv + bootstrap handle, exit codes, fault
+  reports, wait/reap, ancestor-only kill at safe points, orphan re-parenting.
+- ✅ IPC: channels with handle transfer, named service ports, shared memory.
+- ✅ Read-only boot filesystem (ustar initrd) holding the programs.
+- ✅ Rust SDK (`user/libquartz`): entry macro, growable heap, typed syscalls,
+  IPC types, console I/O.
+- ✅ First applications: `shell` (line editing, history, background jobs,
+  Ctrl-C, foreground relay), `hello`, `spin`, `echod`/`ping`, `fault`,
+  `selftest` (56 checks). The desktop Terminal runs the shell as a process.
+- ✅ Desktop Monitor shows real processes and measured CPU share; Files browses
+  the boot image.
+
+Not done yet:
+
+- ⬜ Threads inside a process (one thread per process today).
+- ⬜ Processes on more than one core.
+- ⬜ Demand paging, copy-on-write, memory-mapped files.
+- ⬜ Waiting on several objects at once (the shell polls its jobs).
+- ⬜ C/C++ SDK and libc.
+- ⬜ SMEP/SMAP hardware enforcement of the user/kernel boundary.
+- ⬜ User accounts and per-service permissions on ports.
+
+**Deliverable met:** independent, isolated user processes that communicate.
+
+### Next, in order
+
+1. **Wait on multiple objects** (`object_wait` over channels, ports, process
+   exit), so servers and the shell block instead of polling.
+2. **Threads** within a process, plus futex-style user synchronization.
+3. **Userspace compositor service**: a `compositor` port; apps send a
+   shared-memory window buffer and damage rectangles; move the desktop out of
+   the kernel piece by piece, starting with the Terminal.
+4. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs).
+5. **C SDK**: header generated from `quartz_abi`, syscall stubs, a small libc.
+6. Then Phase 8 drivers (PCI, xHCI/USB HID for real hardware, AHCI/NVMe) and
+   Phase 9 storage/VFS.
 
 ## ⬜ Phase 8 — Hardware abstraction and drivers
 

@@ -12,6 +12,7 @@ bench = false
 
 [dependencies]
 boot_protocol = { path = "../boot_protocol" }
+quartz_abi = { path = "../abi" }
 x86_64 = "0.15.5"
 spin = "0.9"
 noto-sans-mono-bitmap = { version = "0.4", features = ["size_16", "size_20", "size_24", "size_32", "bold"] }

@@ -1,0 +1,500 @@
+//! shell: the QuartzOS command shell, an ordinary user process.
+//!
+//! The desktop terminal starts it with a console channel as its bootstrap
+//! handle. Everything it shows comes from system calls; it has no access to
+//! kernel memory.
+//!
+//! Running programs: a foreground program gets a fresh channel as its console.
+//! The shell relays the program's output to the terminal and the terminal's
+//! keystrokes to the program, except Ctrl-C, which kills it. `cmd &` starts a
+//! background job that shares the terminal for output (it must not read
+//! input); `jobs` lists them and finished jobs are reported at the next prompt.
+
+#![no_std]
+#![no_main]
+
+use alloc::collections::VecDeque;
+use libquartz::abi::{pstate, Error, MAX_MESSAGE};
+use libquartz::io::ConsoleRef;
+use libquartz::prelude::*;
+use libquartz::{fs, io};
+
+extern crate alloc;
+
+libquartz::entry!(main);
+
+const HISTORY_MAX: usize = 50;
+
+struct Shell {
+    con: ConsoleRef,
+    history: Vec<String>,
+    jobs: Vec<(u64, String)>,
+    last_status: i32,
+    /// Keystrokes received but not yet consumed (type-ahead). One console
+    /// message can hold the end of one line and the start of the next.
+    pending: VecDeque<u8>,
+}
+
+fn main(_args: Args) -> i32 {
+    let Some(con) = io::console() else {
+        process::debug_log("shell: no console handle; nothing to do\n");
+        return 1;
+    };
+    let mut sh = Shell { con, history: Vec::new(), jobs: Vec::new(), last_status: 0, pending: VecDeque::new() };
+    sh.banner();
+    loop {
+        sh.reap_jobs();
+        sh.prompt();
+        let Some(line) = sh.read_line() else {
+            return 0; // terminal closed
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if sh.history.last().map(String::as_str) != Some(line) {
+            sh.history.push(line.to_string());
+            if sh.history.len() > HISTORY_MAX {
+                sh.history.remove(0);
+            }
+        }
+        if let Some(code) = sh.execute(line) {
+            return code;
+        }
+    }
+}
+
+fn split_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(core::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+impl Shell {
+    fn out(&self, s: &str) {
+        let _ = self.con.write(s.as_bytes());
+    }
+
+    fn banner(&self) {
+        let info = process::sys_info();
+        self.out(&format!(
+            "\x1b[1mQuartzOS shell\x1b[0m \x1b[2m- user process, pid {}, ABI v{}\x1b[0m\n\
+             \x1b[2mtype \x1b[0mhelp\x1b[2m for commands, \x1b[0mls bin\x1b[2m for programs, \x1b[0mtest\x1b[2m to run the self-tests\x1b[0m\n\n",
+            process::getpid(),
+            info.abi_version
+        ));
+    }
+
+    fn prompt(&self) {
+        let mark = if self.last_status == 0 { "\x1b[32m" } else { "\x1b[31m" };
+        self.out(&format!("\x1b[1;34mquartz\x1b[0m {mark}>\x1b[0m "));
+    }
+
+    /// Line editor: printable input, Backspace, Ctrl-C (cancel), Ctrl-L
+    /// (clear), Up/Down (history).
+    /// Next keystroke, blocking for more input when none is buffered.
+    fn next_byte(&mut self) -> Option<u8> {
+        if self.pending.is_empty() {
+            let mut buf = [0u8; 256];
+            let n = self.con.read(&mut buf).ok()?;
+            self.pending.extend(&buf[..n]);
+        }
+        self.pending.pop_front()
+    }
+
+    fn read_line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        let mut hist = self.history.len();
+        let mut esc = 0u8; // 0 none, 1 saw ESC, 2 saw ESC [
+        loop {
+            let b = self.next_byte()?;
+            {
+                if esc == 1 {
+                    esc = if b == b'[' { 2 } else { 0 };
+                    continue;
+                }
+                if esc == 2 {
+                    esc = 0;
+                    let target = match b {
+                        b'A' if hist > 0 => Some(hist - 1),
+                        b'B' if hist < self.history.len() => Some(hist + 1),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        hist = t;
+                        let new = self.history.get(hist).cloned().unwrap_or_default();
+                        let mut s = String::new();
+                        for _ in 0..line.chars().count() {
+                            s.push_str("\x08 \x08");
+                        }
+                        s.push_str(&new);
+                        self.out(&s);
+                        line = new;
+                    }
+                    continue;
+                }
+                match b {
+                    0x1b => esc = 1,
+                    b'\n' => {
+                        self.out("\n");
+                        return Some(line);
+                    }
+                    0x08 | 0x7f => {
+                        if line.pop().is_some() {
+                            self.out("\x08 \x08");
+                        }
+                    }
+                    0x03 => {
+                        self.out("^C\n");
+                        self.last_status = 130;
+                        return Some(String::new());
+                    }
+                    0x0c => {
+                        self.out("\x1b[2J\x1b[H");
+                        self.prompt();
+                        self.out(&line);
+                    }
+                    0x20..=0x7e => {
+                        line.push(b as char);
+                        let _ = self.con.write(&[b]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Run one command line. `Some(code)` means the shell should exit.
+    fn execute(&mut self, line: &str) -> Option<i32> {
+        let mut argv = split_args(line);
+        let background = argv.last().is_some_and(|a| a == "&")
+            || argv.last().is_some_and(|a| a.ends_with('&') && a.len() > 1);
+        if background {
+            if argv.last().unwrap() == "&" {
+                argv.pop();
+            } else if let Some(last) = argv.last_mut() {
+                last.pop();
+            }
+        }
+        if argv.is_empty() {
+            return None;
+        }
+        let cmd = argv[0].as_str();
+        let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        self.last_status = 0;
+        match cmd {
+            "help" => self.help(),
+            "clear" => self.out("\x1b[2J\x1b[H"),
+            "echo" => self.out(&format!("{}\n", rest.join(" "))),
+            "ver" | "about" => self.about(),
+            "mem" => self.mem(),
+            "cpu" => self.cpu(),
+            "uptime" => {
+                let s = process::sys_info().uptime_ms / 1000;
+                self.out(&format!("up {:02}:{:02}:{:02}\n", s / 3600, (s / 60) % 60, s % 60));
+            }
+            "ps" | "threads" => self.ps(),
+            "kill" => self.kill(&rest),
+            "ls" => self.ls(rest.first().copied()),
+            "cat" => self.cat(&rest),
+            "jobs" => self.list_jobs(),
+            "history" => {
+                for (i, h) in self.history.iter().enumerate() {
+                    self.out(&format!("{:4}  {h}\n", i + 1));
+                }
+            }
+            "test" => {
+                let args: Vec<&str> = rest.clone();
+                self.run("selftest", &args, false);
+            }
+            "exit" => return Some(rest.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
+            _ => self.run(cmd, &rest, background),
+        }
+        None
+    }
+
+    fn help(&self) {
+        self.out(
+            "\x1b[1mbuilt-in commands\x1b[0m\n\
+             \x20 help              this list\n\
+             \x20 clear             clear the screen (also Ctrl-L)\n\
+             \x20 echo <text>       print text\n\
+             \x20 ver | about       version and ABI\n\
+             \x20 mem               physical memory and kernel heap\n\
+             \x20 cpu               processor information\n\
+             \x20 uptime            time since boot\n\
+             \x20 ps                running processes\n\
+             \x20 kill <pid>        terminate a process you started\n\
+             \x20 ls [prefix]       list boot-image files (ls bin = programs)\n\
+             \x20 cat <file>        print a file\n\
+             \x20 jobs              background jobs\n\
+             \x20 history           previous commands (Up/Down to recall)\n\
+             \x20 test              run the system self-tests\n\
+             \x20 exit [code]       quit the shell\n\
+             \x1b[1mprograms\x1b[0m (run by name, add & for background, Ctrl-C to stop)\n\
+             \x20 hello [args]      print pid and arguments\n\
+             \x20 spin [ms]         burn CPU (scheduling demo)\n\
+             \x20 echod & / ping N  IPC service and client\n\
+             \x20 fault <mode>      trigger a crash to see isolation (fault without args lists modes)\n\
+             \x20 selftest          the full test suite\n",
+        );
+    }
+
+    fn about(&self) {
+        let i = process::sys_info();
+        self.out(&format!(
+            "QuartzOS 0.2 - x86-64, kernel in Rust\n\
+             ABI v{}  |  {} core(s), processes run on the boot CPU  |  timer {} Hz\n\
+             this shell runs in ring 3 in its own address space\n",
+            i.abi_version, i.cores, i.tick_hz
+        ));
+    }
+
+    fn mem(&self) {
+        let i = process::sys_info();
+        let mib = |b: u64| b / (1024 * 1024);
+        self.out(&format!(
+            "memory: {} MiB used / {} MiB total ({} MiB free)\nkernel heap: {} / {} KiB used\n",
+            mib(i.mem_total - i.mem_free),
+            mib(i.mem_total),
+            mib(i.mem_free),
+            i.kernel_heap_used / 1024,
+            i.kernel_heap_total / 1024
+        ));
+    }
+
+    fn cpu(&self) {
+        let i = process::sys_info();
+        let vendor = core::str::from_utf8(&i.cpu_vendor).unwrap_or("?");
+        let f = i.cpu_features;
+        self.out(&format!(
+            "vendor: {vendor}\ncores : {}\nfeatures: apic={} x2apic={} tsc={} sse2={}\n",
+            i.cores,
+            f & 1 != 0,
+            f & 2 != 0,
+            f & 4 != 0,
+            f & 8 != 0
+        ));
+    }
+
+    fn ps(&self) {
+        let hz = process::sys_info().tick_hz.max(1) as u64;
+        let list = process::proc_list();
+        self.out("\x1b[1m  PID  PPID  STATE     CPU(ms)   MEM(KiB)  NAME\x1b[0m\n");
+        for p in &list {
+            let st = match p.state {
+                pstate::RUNNING => "running",
+                pstate::READY => "ready",
+                pstate::BLOCKED => "waiting",
+                pstate::SLEEPING => "sleeping",
+                _ => "exited",
+            };
+            self.out(&format!(
+                "{:5} {:5}  {:8} {:8} {:10}  {}\n",
+                p.pid,
+                p.ppid,
+                st,
+                p.cpu_ticks * 1000 / hz,
+                p.mem_pages * 4,
+                p.name_str()
+            ));
+        }
+    }
+
+    fn kill(&mut self, rest: &[&str]) {
+        let Some(pid) = rest.first().and_then(|s| s.parse::<u64>().ok()) else {
+            self.out("usage: kill <pid>\n");
+            self.last_status = 2;
+            return;
+        };
+        match process::kill(pid) {
+            Ok(()) => self.out(&format!("sent kill to {pid}\n")),
+            Err(e) => {
+                self.out(&format!("kill: {pid}: {}\n", e.name()));
+                self.last_status = 1;
+            }
+        }
+    }
+
+    fn ls(&self, prefix: Option<&str>) {
+        let p = prefix.map(|s| s.trim_start_matches('/').trim_end_matches('/')).unwrap_or("");
+        for name in fs::list() {
+            if p.is_empty() || name == p || name.starts_with(&format!("{p}/")) {
+                let size = fs::size(&name).unwrap_or(0);
+                let colored = if name.starts_with("bin/") { format!("\x1b[32m{name}\x1b[0m") } else { name.clone() };
+                self.out(&format!("{:>8}  {colored}\n", size));
+            }
+        }
+    }
+
+    fn cat(&mut self, rest: &[&str]) {
+        let Some(path) = rest.first() else {
+            self.out("usage: cat <file>\n");
+            self.last_status = 2;
+            return;
+        };
+        match fs::read(path) {
+            Ok(data) if path.starts_with("bin/") || data.contains(&0) => {
+                self.out(&format!("cat: {path}: binary file ({} bytes)\n", data.len()));
+            }
+            Ok(data) => {
+                let _ = self.con.write(&data);
+                if !data.ends_with(b"\n") {
+                    self.out("\n");
+                }
+            }
+            Err(e) => {
+                self.out(&format!("cat: {path}: {}\n", e.name()));
+                self.last_status = 1;
+            }
+        }
+    }
+
+    fn list_jobs(&self) {
+        if self.jobs.is_empty() {
+            self.out("no background jobs\n");
+        }
+        for (pid, name) in &self.jobs {
+            self.out(&format!("[{pid}] running  {name}\n"));
+        }
+    }
+
+    fn reap_jobs(&mut self) {
+        let mut i = 0;
+        while i < self.jobs.len() {
+            let (pid, ref name) = self.jobs[i];
+            match process::try_wait(pid) {
+                Ok(st) => {
+                    self.out(&format!("[{pid}] {name}: {}\n", process::describe(&st)));
+                    self.jobs.remove(i);
+                }
+                Err(Error::WouldBlock) => i += 1,
+                Err(_) => {
+                    self.jobs.remove(i);
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, cmd: &str, args: &[&str], background: bool) {
+        if background {
+            let console = match self.con.dup() {
+                Ok(h) => h,
+                Err(e) => {
+                    self.out(&format!("{cmd}: {}\n", e.name()));
+                    return;
+                }
+            };
+            match process::spawn(cmd, args, Some(console)) {
+                Ok(pid) => {
+                    self.out(&format!("[{pid}] started {cmd}\n"));
+                    self.jobs.push((pid, cmd.to_string()));
+                }
+                Err(e) => self.spawn_error(cmd, e),
+            }
+            return;
+        }
+
+        let (mine, theirs) = match Channel::pair() {
+            Ok(p) => p,
+            Err(e) => {
+                self.out(&format!("{cmd}: {}\n", e.name()));
+                return;
+            }
+        };
+        let pid = match process::spawn(cmd, args, Some(theirs.0)) {
+            Ok(pid) => pid,
+            Err(e) => return self.spawn_error(cmd, e),
+        };
+
+        let mut obuf = vec![0u8; MAX_MESSAGE];
+        let mut ibuf = [0u8; 256];
+        // Type-ahead belongs to the program now, like a TTY's input queue.
+        let ahead: Vec<u8> = self.pending.drain(..).collect();
+        if ahead.contains(&0x03) {
+            let _ = process::kill(pid);
+        } else if !ahead.is_empty() {
+            let _ = mine.send(&ahead);
+        }
+        let status = loop {
+            let mut idle = true;
+            while let Ok(r) = mine.try_recv(&mut obuf) {
+                let _ = self.con.write(&obuf[..r.len]);
+                idle = false;
+            }
+            if let Ok(n) = self.con.try_read(&mut ibuf) {
+                idle = false;
+                if ibuf[..n].contains(&0x03) {
+                    self.out("^C\n");
+                    let _ = process::kill(pid);
+                } else {
+                    let _ = mine.send(&ibuf[..n]);
+                }
+            }
+            match process::try_wait(pid) {
+                Ok(st) => break st,
+                Err(Error::WouldBlock) => {}
+                Err(e) => {
+                    self.out(&format!("{cmd}: wait failed: {}\n", e.name()));
+                    return;
+                }
+            }
+            if idle {
+                process::sleep_ms(2);
+            }
+        };
+        // Output written just before exit is still queued.
+        while let Ok(r) = mine.try_recv(&mut obuf) {
+            let _ = self.con.write(&obuf[..r.len]);
+        }
+        use libquartz::abi::exit_kind;
+        match status.kind {
+            exit_kind::EXITED => {
+                self.last_status = status.code;
+                if status.code != 0 {
+                    self.out(&format!("\x1b[2m[{cmd} exited with code {}]\x1b[0m\n", status.code));
+                }
+            }
+            exit_kind::FAULT => {
+                self.last_status = 128 + status.code;
+                self.out(&format!("\x1b[31m[{cmd}: {}]\x1b[0m\n", process::describe(&status)));
+            }
+            _ => {
+                self.last_status = 130;
+                self.out(&format!("\x1b[2m[{cmd} killed]\x1b[0m\n"));
+            }
+        }
+    }
+
+    fn spawn_error(&mut self, cmd: &str, e: Error) {
+        self.last_status = 127;
+        match e {
+            Error::NotFound => self.out(&format!("{cmd}: command not found (try 'help' or 'ls bin')\n")),
+            Error::NotExecutable => self.out(&format!("{cmd}: not an executable\n")),
+            e => self.out(&format!("{cmd}: cannot start: {}\n", e.name())),
+        }
+    }
+}

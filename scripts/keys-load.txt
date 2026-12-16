@@ -1,0 +1,9 @@
+{enter}
+{wait:2}
+spin 9000 &
+{enter}
+spin 9000 &
+{enter}
+spin 9000 &
+{enter}
+{wait:9}

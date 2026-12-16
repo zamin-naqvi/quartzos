@@ -1,0 +1,214 @@
+# QuartzOS Application Binary Interface — version 1
+
+This is the contract between the kernel and user programs. The Rust
+definitions live in [`abi/src/lib.rs`](../abi/src/lib.rs) (crate `quartz_abi`),
+which both the kernel and the SDKs compile against. If this document and that
+crate ever disagree, the crate is the truth and this document has a bug.
+
+## Stability rules
+
+1. Syscall numbers, error codes, flag bits, and struct layouts in a released
+   ABI version are **frozen**. They are never renumbered, repurposed, or reused.
+2. New functionality gets **new syscall numbers**. Structs only ever grow by
+   **appending** fields; the kernel never writes more bytes than the documented
+   size of the version a program was built for.
+3. `ABI_VERSION` (currently **1**) increases with every addition. Programs can
+   read it from `SYS_INFO` and refuse to run on an older kernel.
+4. Every program runs under the same rules; there is no private syscall that
+   only "system" programs may use. Privilege comes from **handles** (see IPC).
+
+## Executable format
+
+- ELF64, little-endian, `EM_X86_64`, type `ET_EXEC` (statically linked,
+  non-PIE). No dynamic linking or relocations in v1.
+- Loadable segments must lie in `[0x10000, 0x80_0000_0000)`, must not overlap
+  at page granularity, and must satisfy `vaddr % 4096 == offset % 4096`.
+- **W^X is mandatory**: a segment flagged both writable and executable is
+  rejected. Pages are mapped R, RW (non-executable) or RX.
+- The entry point must lie inside an executable segment.
+- The SDK links programs at `0x400000` with [`user/linker.ld`](../user/linker.ld).
+
+Anything that fails these checks makes `SPAWN` return `NotExecutable`; nothing
+is mapped.
+
+## Process entry
+
+The kernel starts the program at its ELF entry point in ring 3 with:
+
+| register | value |
+|----------|-------|
+| `rdi` | `argc` |
+| `rsi` | `argv`: array of `argc` pointers to NUL-terminated UTF-8 strings, then a null pointer. `argv[0]` is the resolved program path (e.g. `bin/hello`). |
+| `rdx` | bootstrap handle, or `0` |
+| `rsp` | 16-byte aligned, inside a 256 KiB stack below `0x7fff_fff0_0000` |
+| `rflags` | `IF=1`, everything else clear |
+| others | zero |
+
+There is no return address: the entry point must end with `EXIT`. (The SDK's
+`entry!` macro handles alignment and calls `EXIT` with `main`'s return value.)
+
+## Address-space layout (user half)
+
+| range | use |
+|-------|-----|
+| `0x0 – 0xffff` | never mapped (null-pointer guard) |
+| `0x40_0000 –` | program image |
+| `0x100_0000_0000 – 0x1000_0000_0000` | heap region (SDK maps it with `VM_MAP` + address hint) |
+| `0x2000_0000_0000 – 0x7000_0000_0000` | kernel-placed `VM_MAP` / `SHM_MAP` mappings |
+| `0x7fff_ffec_0000 – 0x7fff_fff0_0000` | initial stack, 256 KiB; the page below it (`0x7fff_ffeb_f000`) stays unmapped as a guard |
+| `≥ 0x7fff_ffff_f000` | never mapped |
+
+The upper half of every address space holds the kernel, mapped without the
+user bit: any access from ring 3 faults.
+
+## Calling convention
+
+- Instruction: `syscall`.
+- `rax` = syscall number. Arguments in `rdi, rsi, rdx, r10, r8, r9` (note
+  `r10`, not `rcx`, which the CPU overwrites).
+- Result in `rax`. Values in `-4095..=-1` are errors (`-code`, see below);
+  everything else is success.
+- `rcx` and `r11` are clobbered by the CPU. All other registers, including the
+  stack pointer, are preserved.
+- Pointers must point into the caller's own mapped user memory; output buffers
+  must be writable. Otherwise the call fails with `BadAddress` — the kernel
+  never faults on a bad user pointer. The kernel copies arguments in before
+  acting on them, so changing a buffer during a call cannot affect its result.
+
+## Error codes
+
+| code | name | meaning |
+|-----:|------|---------|
+| 1 | `InvalidArgument` | malformed or out-of-range argument |
+| 2 | `BadAddress` | pointer not valid user memory (or not writable for outputs) |
+| 3 | `NoMemory` | out of physical memory or address space |
+| 4 | `NotFound` | no such file, program, or service |
+| 5 | `BadHandle` | handle not open in this process |
+| 6 | `WouldBlock` | non-blocking call found nothing to do |
+| 7 | `PeerClosed` | the other end of a channel is closed (and its queue drained) |
+| 8 | `QueueFull` | receiver's queue holds `CHANNEL_QUEUE_DEPTH` messages |
+| 9 | `BufferTooSmall` | message longer than the buffer; it stays queued |
+| 10 | `AlreadyExists` | name taken, or address already mapped |
+| 11 | `NotExecutable` | file is not a valid ABI v1 executable |
+| 12 | `NoSuchProcess` | no live process with that pid |
+| 13 | `PermissionDenied` | e.g. killing a process that is not your descendant |
+| 14 | `UnknownSyscall` | syscall number not defined |
+| 15 | `LimitReached` | per-process limit (handles, memory, processes) |
+| 16 | `WrongHandleType` | handle refers to a different kind of object |
+| 17 | `Interrupted` | a blocking call was cut short because the process is being killed |
+| 18 | `TooLarge` | message or argument above its maximum size |
+
+## System calls
+
+`NONBLOCK = 1` is the only flag bit for the calls that take `flags`.
+
+### Process and time
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 0 | `DEBUG_LOG` | `ptr, len` (≤ 64 KiB) | 0. Writes to the kernel log (serial port), prefixed with the pid. |
+| 1 | `EXIT` | `code: i32` | does not return |
+| 2 | `YIELD` | — | 0 |
+| 3 | `SLEEP_MS` | `ms` | 0. Sleeps at least `ms`, rounded up to timer ticks (4 ms). |
+| 4 | `CLOCK_MS` | — | monotonic milliseconds since boot |
+| 5 | `GETPID` | — | pid |
+| 6 | `SPAWN` | `path_ptr, path_len, args_ptr, args_len, handle` | child pid. `path` is a boot-image path or a bare name looked up in `bin/`. `args` are NUL-separated (argv[1..]). `handle` (0 = none) is **moved** into the child as its bootstrap handle: closed in the caller on success, untouched on failure. |
+| 7 | `WAIT` | `pid, status_ptr (0 = ignore), flags` | 0 and fills `ExitStatus`; reaps the child. Only the parent may wait. `NONBLOCK` returns `WouldBlock` while it runs. |
+| 8 | `KILL` | `pid` | 0. Only for descendants, never yourself. The target ends at its next safe point (return to user mode); blocked calls return `Interrupted`. |
+| 9 | `PROC_LIST` | `buf_ptr, cap` | total process count; fills up to `cap` `ProcInfo` records |
+| 10 | `SYS_INFO` | `info_ptr` | 0 and fills `SysInfo` |
+
+### Memory
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 11 | `VM_MAP` | `addr_hint, size, flags` | address of zeroed memory, size rounded up to 4 KiB. `flags`: bit 0 `VM_WRITE`. Never executable. With a non-zero hint the mapping is placed exactly there (`AlreadyExists` if occupied; hints must be ≥ the heap base). Max 256 MiB per call. |
+| 12 | `VM_UNMAP` | `addr, size` | pages removed. Only regions from `VM_MAP`/`SHM_MAP`; a shared-memory mapping must be removed whole. |
+
+A process may hold at most 32768 user pages (128 MiB) including image and stack.
+
+### Handles and IPC
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 20 | `CHANNEL_CREATE` | `out_ptr: *mut [u64; 2]` | 0; both ends' handles written to `out` |
+| 21 | `CHANNEL_SEND` | `h, ptr, len, handle` | 0. `len ≤ MAX_MESSAGE` (4096). `handle` (0 = none) is moved with the message: closed in the sender on success, untouched on failure. An end cannot be sent through its own channel. |
+| 22 | `CHANNEL_RECV` | `h, buf, cap, info_ptr (0 = ignore), flags` | message length; fills `RecvInfo` (`len`, received `handle` or 0). Blocks unless `NONBLOCK`. Queued messages remain readable after the peer closes; then `PeerClosed`. |
+| 23 | `HANDLE_CLOSE` | `h` | 0 |
+| 24 | `HANDLE_DUP` | `h` | new handle to the same object |
+| 25 | `PORT_CREATE` | `name_ptr, name_len` | port handle. Names: 1–64 chars of `[A-Za-z0-9._-]`, unique system-wide while the port is open. |
+| 26 | `PORT_CONNECT` | `name_ptr, name_len` | handle to the client end of a new channel |
+| 27 | `PORT_ACCEPT` | `port_h, flags` | handle to the server end of the next pending connection |
+| 28 | `SHM_CREATE` | `size` (≤ 64 MiB) | shared-memory handle |
+| 29 | `SHM_MAP` | `h, size_out_ptr (0 = ignore)` | address of the whole object, mapped read/write |
+
+Handles are small integers ≥ 1 (`0` is never valid), private to a process; at
+most 256 open at once. A channel end closes when the **last** handle to it
+closes (duplicates share it). Messages queued for a closed end are dropped,
+including any handles they carry.
+
+### Boot filesystem
+
+Until the VFS exists (Phase 9), the only files are those in the boot image.
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 40 | `BOOTFS_LIST` | `buf, cap` | total length of a newline-separated path list; copies up to `cap` bytes |
+| 41 | `BOOTFS_READ` | `path_ptr, path_len, buf, cap, offset` | bytes read (≤ 1 MiB per call); with `cap == 0`, the file size |
+
+## Structures
+
+All `#[repr(C)]`, little-endian.
+
+```rust
+struct SysInfo {            // 80 bytes in v1
+    abi_version: u32, cores: u32, tick_hz: u32, process_count: u32,
+    uptime_ms: u64, mem_total: u64, mem_free: u64,
+    kernel_heap_used: u64, kernel_heap_total: u64,
+    cpu_vendor: [u8; 12], _reserved: u32,
+    cpu_features: u64,      // bit0 APIC, bit1 x2APIC, bit2 TSC, bit3 SSE2
+}
+
+struct ProcInfo {           // 72 bytes
+    pid: u64, ppid: u64,
+    state: u32,             // 0 running, 1 ready, 2 blocked, 3 sleeping, 4 exited
+    _reserved: u32,
+    cpu_ticks: u64,         // timer ticks consumed (SysInfo::tick_hz per second)
+    mem_pages: u64,         // user pages mapped
+    name: [u8; 32],         // NUL-padded
+}
+
+struct ExitStatus {         // 16 bytes
+    kind: u32,              // 0 exited, 1 killed by CPU exception, 2 killed by KILL
+    code: i32,              // exit code, or exception vector
+    fault_addr: u64,        // faulting address (page faults) or instruction pointer
+}
+
+struct RecvInfo { len: u64, handle: u64 }
+```
+
+## Console protocol v1
+
+A terminal gives the program it runs a channel as its bootstrap handle. Both
+directions carry UTF-8 text in messages of up to 4096 bytes.
+
+- **Terminal → program (keystrokes):** printable characters, `\n` (Enter),
+  `0x08` (Backspace), `\t`, `0x03` (Ctrl-C), `0x0C` (Ctrl-L), other Ctrl+letter
+  as `0x01–0x1A`, and `ESC [ A/B/C/D` for the arrow keys. The program does its
+  own echo and line editing.
+- **Program → terminal (output):** text plus `\n`, `\r`, `\t`, `0x08` (cursor
+  left), and the ANSI sequences `ESC[<n>m` (SGR 0, 1, 2, 22, 30–37, 39, 90–97),
+  `ESC[2J` (clear), `ESC[H` (home), `ESC[K` (erase to end of line).
+
+The shell gives each foreground program its own channel and relays between it
+and the terminal, so programs see the same protocol whether they were started
+by the terminal or by the shell.
+
+## SDKs
+
+- **Rust:** [`user/libquartz`](../user/libquartz) — entry macro, heap, typed
+  wrappers for every call above, `Channel`/`Port`/`Shm`, console I/O,
+  `print!`/`println!`.
+- **C/C++:** not yet. It will be a header generated from `quartz_abi` plus a
+  small libc; the calling convention above was chosen so a C stub is a few
+  lines of assembly per arity.

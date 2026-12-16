@@ -63,8 +63,17 @@ Virtual address space the bootloader establishes before the jump:
 - **W^X**: segments are mapped from their ELF flags — `.text` R-X, `.rodata` R--,
   `.data`/`.bss` RW- (NX). `EFER.NXE` is enabled before the jump so NX is honored.
 
-Privilege: everything currently runs in ring 0. User mode, per-process address
-spaces, and the syscall boundary arrive in Phase 7.
+Privilege: the kernel runs in ring 0, programs in ring 3, each in its own
+address space (see "Processes and system calls" below). The kernel adds these
+regions at boot:
+
+| Region            | Virtual base              | Contents                                   |
+|-------------------|---------------------------|--------------------------------------------|
+| Framebuffer (WC)  | `0xffff900000000000`      | linear framebuffer, write-combining        |
+| MMIO              | `0xffffa00000000000`      | APIC registers, uncached                   |
+| Kernel heap       | `0xffffc00000000000`      | 32 MiB                                     |
+| Kernel stacks     | `0xffffd00000000000`      | 64 KiB per thread + unmapped guard page    |
+| User half         | `0x0 – 0x7fffffffffff`    | per process; see [ABI.md](ABI.md)          |
 
 ## Toolchain
 
@@ -72,8 +81,10 @@ spaces, and the syscall boundary arrive in Phase 7.
   the `x86_64` crate uses the unstable `abi_x86_interrupt` feature (for
   `extern "x86-interrupt"` handlers we need when we build the IDT in Phase 2).
 - Targets: `x86_64-unknown-uefi` (bootloader) and `x86_64-unknown-none`
-  (kernel). The kernel target disables SSE and the red zone and uses soft-float,
-  which is correct for kernel code that runs before FPU/SSE state is managed.
+  (kernel and user programs). This target disables SSE and the red zone and
+  uses soft-float. The kernel never touches vector registers, so saving them
+  only matters for user code (see `cpu.rs`). Soft-float makes floating-point
+  slow, so kernel hot paths (the compositor) use integer math.
 - `panic = "abort"` everywhere; neither environment can unwind.
 - Each binary crate selects its target via its own `.cargo/config.toml`, so the
   workspace builds two architectures cleanly. The kernel's linker script is wired
@@ -92,16 +103,16 @@ spaces, and the syscall boundary arrive in Phase 7.
 
 ## Processor tables (Phase 2)
 
-- **GDT**: null, kernel code, kernel data, and a TSS descriptor. We reload all
-  segment registers and `ltr` the TSS.
+- **GDT**: null, kernel code, kernel data, user data, user code, and a TSS
+  descriptor, in the order `SYSCALL`/`SYSRET` require. We reload all segment
+  registers and `ltr` the TSS.
 - **TSS + IST**: the double-fault handler runs on a dedicated Interrupt Stack
   Table stack, so a corrupt or overflowed kernel stack still yields a clean fault
   report instead of a triple-fault reboot.
-- **IDT**: handlers for breakpoint, divide error, invalid opcode, general
-  protection fault, page fault, and double fault. `#BP` is recoverable (log and
-  return); serious faults print a register/fault dump and halt. Handlers use the
+- **IDT**: handlers for every architectural exception. In the kernel, `#BP` is
+  recoverable and other faults print a register dump and halt; in user mode any
+  exception terminates only the faulting process. Handlers use the
   `x86-interrupt` calling convention (the reason the toolchain is nightly).
-- Hardware IRQs (APIC timer/keyboard) and SMP are the remaining Phase 2 work.
 
 ## Display and the boot splash
 
@@ -141,7 +152,8 @@ spaces, and the syscall boundary arrive in Phase 7.
   Local APIC base, the I/O APIC base/GSI, the CPU APIC-ID list, and the keyboard
   GSI.
 - **APIC**: the Local APIC (xAPIC MMIO, mapped uncached) is software-enabled;
-  the Local APIC timer runs periodically at 100 Hz (vector 0x20). The keyboard
+  the Local APIC timer runs periodically at 250 Hz (vector 0x20), one tick per
+  scheduling quantum. The keyboard
   is routed through the I/O APIC to vector 0x21; the legacy PICs are masked.
 - **Clock**: the TSC and APIC timer are calibrated against a one-shot of the
   legacy PIT, giving a monotonic millisecond clock that paces the boot animation.
@@ -156,6 +168,74 @@ page. The trampoline walks 16 → 32 → 64-bit on the kernel's `CR3`, then call
 Rust AP entry that loads the shared GDT (no TSS — the shared TSS is busy on the
 BSP) and IDT, enables its Local APIC, records itself, and parks. Bring-up is
 serial with a per-AP timeout, so the BSP never blocks.
+
+## Processes and system calls (Phase 7)
+
+The pieces, and where they live in `kernel/src/`:
+
+| Module | Responsibility |
+|--------|----------------|
+| `sync.rs` | `IrqMutex`: spinlock that masks interrupts while held. Used for every lock reachable from interrupt context (scheduler, allocators, page tables, IPC, serial, input). Prevents the classic single-CPU deadlock where the timer interrupt spins on a lock its own CPU holds. |
+| `kstack.rs` | Kernel stacks: 64 KiB per thread in a dedicated region, with an unmapped guard page, so overflows fault instead of corrupting memory. |
+| `cpu.rs` | Enables SSE for user code; per-thread 512-byte FXSAVE areas, saved/restored on every switch so vector registers never leak between processes. |
+| `gdt.rs` | GDT laid out for `SYSCALL`/`SYSRET`; TSS `RSP0` updated per switch. |
+| `aspace.rs` | Per-process page tables. The kernel half is shared (all 256 kernel PML4 slots are pre-populated at boot, so a kernel mapping made at any time is visible in every address space). User pages are always 4 KiB, USER-flagged and W^X. Tear-down frees every user frame and page table. |
+| `elf.rs` | Validating ELF64 loader (see ABI.md). Boot self-test feeds it five malformed images. |
+| `bootfs.rs` | Read-only boot image: a ustar archive (`build/initrd.tar`) embedded in the kernel, holding `bin/*` and the files in `rootfs/`. |
+| `sched.rs` | Preemptive round-robin at 250 Hz over kernel and user threads. States Running/Ready/Blocked/Sleeping/Dead, an idle thread that `hlt`s, real sleeping, per-thread CPU accounting. Threads that wake from a block or sleep go to the front of the run queue, so interactive work preempts CPU-bound work quickly. |
+| `syscall.rs` | `SYSCALL` entry stub and dispatcher. Every user pointer is checked against the current page tables and copied before use. |
+| `process.rs` | Process table, handle tables, spawn/exit/wait/kill, memory mapping calls, process listing. |
+| `ipc.rs` | Channels, named ports, shared memory (see below). |
+| `interrupts.rs` | An exception in ring 3 terminates that process (recorded as `ExitStatus { kind: FAULT }`); an exception in ring 0 is still a kernel bug that halts. |
+| `terminal.rs` | The desktop terminal window: a VT-style emulator that runs `bin/shell` and talks to it over a channel. |
+
+**Life of a process.** `SPAWN` resolves a boot-image path, validates the ELF,
+builds a fresh address space, maps each segment with its own permissions,
+writes `argc/argv` onto a 256 KiB stack, and starts one thread that enters ring
+3 with `iretq`. The process ends via `EXIT`, a CPU exception, or `KILL` from an
+ancestor; its handles are closed, its address space is freed, and it waits as a
+zombie (just an `ExitStatus`) until its parent calls `WAIT`. Orphans are
+re-parented to the kernel and reaped automatically.
+
+**Kill safety.** `KILL` only sets a flag and wakes the target. The target
+terminates itself at a safe point: on its way back to ring 3 from a syscall or
+a timer interrupt, or when a blocking call notices the flag. A process is never
+torn down while it is half-way through kernel code.
+
+**IPC.** Handles are the capability system: a process can only reach kernel
+objects it holds a handle to.
+
+- *Channels* are bidirectional, message-based (≤ 4096 bytes, 64 queued per
+  direction), and can carry one handle per message, which is how capabilities
+  move between processes. Closing the last handle to an end makes the other end
+  see `PeerClosed` once its queue drains.
+- *Ports* give a channel a system-wide name: a server registers `"name"`,
+  clients `connect` and each gets a private channel to the server.
+- *Shared memory* objects are frames that several processes map at once. Their
+  pages are marked in the page tables so address-space tear-down leaves them to
+  the object, which frees them when its last handle and mapping are gone.
+
+**Why this shape.** It is the foundation the next layers need:
+
+- A *userspace compositor* becomes a server on a port; each app connects,
+  creates a shared-memory window buffer, sends its handle over the channel, and
+  posts damage rectangles as messages.
+- *Drivers* can move out of the kernel into processes that receive device
+  handles.
+- A *C/C++ SDK* only needs the documented register convention.
+- *GPU work* later fits the same model: command buffers in shared memory,
+  submission over a channel.
+
+**Current limits** (each is a planned extension, not a hidden shortcut):
+
+- One thread per process.
+- Processes run only on the boot CPU; the other cores are online but idle.
+  Going multicore needs per-CPU data (`swapgs`), per-CPU run queues and IPIs.
+- No demand paging: all memory is mapped eagerly.
+- Programs come only from the read-only boot image (no disk, no VFS yet).
+- The desktop shell and its built-in apps still run in the kernel.
+- No users or permissions beyond the handle model and ancestor-only `KILL`.
+- SMEP/SMAP are not enabled yet; user pointers are validated in software.
 
 ## Coding standards
 

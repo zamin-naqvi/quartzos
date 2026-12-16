@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["boot", "kernel", "boot_protocol"]
+members = ["boot", "kernel", "boot_protocol", "abi"]
+# User programs are a separate workspace (own target, linker script, profile).
+exclude = ["user"]
 
 [workspace.package]
 edition = "2021"

@@ -10,10 +10,12 @@
 //! free them here.
 
 use boot_protocol::{BootInfo, MemoryKind};
-use spin::Mutex;
+use crate::sync::IrqMutex;
 
 /// Physical frame size (4 KiB).
 pub const FRAME_SIZE: u64 = 4096;
+/// Highest physical address reachable through the HHDM (see boot/src/paging.rs).
+const HHDM_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 
 struct Bitmap {
     /// Backing store: one bit per frame, reached via the HHDM.
@@ -88,7 +90,7 @@ impl Bitmap {
     }
 }
 
-static PMM: Mutex<Option<Bitmap>> = Mutex::new(None);
+static PMM: IrqMutex<Option<Bitmap>> = IrqMutex::new(None);
 
 /// Initialize the allocator from the boot memory map.
 pub fn init(boot_info: &BootInfo) {
@@ -102,6 +104,9 @@ pub fn init(boot_info: &BootInfo) {
             max_addr = max_addr.max(r.start + r.len);
         }
     }
+    // The bootloader's HHDM only covers the low 4 GiB, and the kernel reaches
+    // every frame it hands out through the HHDM. Never manage frames above it.
+    let max_addr = max_addr.min(HHDM_LIMIT);
     let total_frames = (max_addr / FRAME_SIZE) as usize;
     let words_needed = total_frames.div_ceil(64);
     let bitmap_bytes = (words_needed * 8) as u64;
@@ -136,7 +141,7 @@ pub fn init(boot_info: &BootInfo) {
             continue;
         }
         let first = r.start.div_ceil(FRAME_SIZE);
-        let last = (r.start + r.len) / FRAME_SIZE; // exclusive
+        let last = ((r.start + r.len).min(max_addr)) / FRAME_SIZE; // exclusive
         for i in first..last {
             let i = i as usize;
             if i < total_frames && bitmap.test(i) {

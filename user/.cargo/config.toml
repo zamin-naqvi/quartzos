@@ -1,0 +1,7 @@
+# User programs: freestanding x86-64, statically linked at a fixed address
+# (see user/linker.ld and quartz_abi::layout).
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=static"]

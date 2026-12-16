@@ -13,9 +13,12 @@ extern crate alloc;
 
 mod acpi;
 mod apic;
+mod aspace;
 mod assets;
+mod bootfs;
 mod cpu;
 mod desktop;
+mod elf;
 mod font;
 mod framebuffer;
 mod gdt;
@@ -23,14 +26,19 @@ mod gfx;
 mod heap;
 mod icon;
 mod interrupts;
+mod ipc;
 mod kbd;
+mod kstack;
 mod mouse;
 mod pmm;
+mod process;
 mod rtc;
 mod sched;
 mod serial;
 mod smp;
 mod splash;
+mod sync;
+mod syscall;
 mod terminal;
 mod text;
 mod vmm;
@@ -83,6 +91,13 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     heap::init();
     test_heap();
 
+    // Phase 7 foundations: per-thread FPU state, a kernel half shared by every
+    // address space, and the SYSCALL entry point.
+    cpu::init_fpu();
+    let l3 = vmm::prepare_shared_kernel_half();
+    syscall::init();
+    serial_println!("cpu : FPU/SSE enabled for user code; kernel half shared ({} new L3 tables); SYSCALL armed", l3);
+
     // Phase 2 (cont.): CPU features, ACPI, APIC, timer, keyboard.
     let feats = cpu::detect();
     serial_println!(
@@ -109,15 +124,16 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         );
         let (tsc_per_ms, lapic_per_ms) = apic::init(&madt);
         serial_println!(
-            "apic: tsc {}/ms, lapic {}/ms; 100 Hz timer armed, keyboard routed",
+            "apic: tsc {}/ms, lapic {}/ms; {} Hz timer armed, keyboard routed",
             tsc_per_ms,
-            lapic_per_ms
+            lapic_per_ms,
+            sched::TICK_HZ
         );
         kbd::init();
         mouse::init();
         x86_64::instructions::interrupts::enable();
 
-        // Confirm timer interrupts fire: ~10 ticks should elapse over 100 ms.
+        // Confirm timer interrupts fire: ~TICK_HZ/10 ticks should elapse over 100 ms.
         let (t0, ms0) = (apic::ticks(), apic::now_ms());
         while apic::now_ms() < ms0 + 100 {
             core::hint::spin_loop();
@@ -129,6 +145,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         );
 
         // SMP: bring the application processors online.
+        process::set_cores(madt.cpu_count);
         let aps = smp::bring_up(&madt, boot_info.hhdm_offset);
         serial_println!(
             "smp : {}/{} application processors online",
@@ -169,6 +186,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     serial_println!("self-test: survived the breakpoint, exceptions work");
 
     report_memory(boot_info);
+    self_test_processes();
 
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
@@ -177,9 +195,6 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         let (_free, _used, total) = pmm::stats();
         let total_mib = (total as u64) * 4096 / (1024 * 1024);
         sched::init();
-        sched::spawn(worker_one);
-        sched::spawn(worker_two);
-        sched::spawn(worker_three);
         sched::start();
         desktop::run(&boot_info.framebuffer, cores, total_mib);
     }
@@ -188,25 +203,29 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     halt();
 }
 
-/// Background demo workers: do a small batch of work, then yield the CPU so the
-/// desktop thread stays responsive (they used to spin for a whole 10 ms slice
-/// each, starving the UI for ~30 ms out of every 40 ms).
-fn worker_loop(slot: usize) -> ! {
-    loop {
-        for _ in 0..2000 {
-            sched::WORKER_COUNTERS[slot].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-        sched::yield_now();
+/// Boot self-tests for the process foundation. Any failure is a kernel bug,
+/// so it panics with the reason.
+fn self_test_processes() {
+    let n = bootfs::init();
+    serial_println!("bootfs: {} files in the boot image", n);
+    for e in bootfs::entries() {
+        serial_println!("bootfs:   {:<24} {:>7} bytes", e.path, e.data.len());
     }
-}
-fn worker_one() {
-    worker_loop(0)
-}
-fn worker_two() {
-    worker_loop(1)
-}
-fn worker_three() {
-    worker_loop(2)
+    match elf::self_test(bootfs::get("bin/hello")) {
+        Ok(()) => serial_println!("elf : loader accepts valid images, rejects 5 malformed ones"),
+        Err(e) => panic!("elf self-test failed: {e}"),
+    }
+    if bootfs::get("bin/hello").is_none() {
+        serial_println!("elf : WARNING bin/hello missing; valid-image checks skipped");
+    }
+    match ipc::self_test() {
+        Ok(()) => serial_println!("ipc : channel/port/shm semantics OK"),
+        Err(e) => panic!("ipc self-test failed: {e}"),
+    }
+    match process::self_test() {
+        Ok(()) => serial_println!("aspace: create/map/W^X/unmap/destroy OK, no frame leak"),
+        Err(e) => panic!("address-space self-test failed: {e}"),
+    }
 }
 
 /// Summarize the memory map and tally usable RAM.

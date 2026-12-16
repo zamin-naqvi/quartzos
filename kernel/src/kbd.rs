@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use spin::Mutex;
+use crate::sync::IrqMutex;
 use x86_64::instructions::port::Port;
 
 const DATA: u16 = 0x60;
@@ -108,7 +108,7 @@ impl Ring {
     }
 }
 
-static INPUT: Mutex<Ring> = Mutex::new(Ring { buf: [0; 256], head: 0, tail: 0 });
+static INPUT: IrqMutex<Ring> = IrqMutex::new(Ring { buf: [0; 256], head: 0, tail: 0 });
 
 /// Translate a set-1 make code to an ASCII byte (0 = none). Enter -> '\n',
 /// Backspace -> 0x08, Tab -> '\t'.
@@ -150,16 +150,56 @@ fn translate(code: u8, shift: bool) -> u8 {
     }
 }
 
+static CTRL: AtomicBool = AtomicBool::new(false);
+/// The previous byte was the 0xE0 extended-key prefix.
+static EXTENDED: AtomicBool = AtomicBool::new(false);
+
 /// Feed a raw scancode (called from the IRQ 1 handler).
+///
+/// Produces the byte stream of console protocol v1 (see `quartz_abi::console`):
+/// ASCII, Ctrl+letter as control codes (Ctrl-C = 0x03), and `ESC [ A..D` for
+/// the arrow keys.
 pub fn on_scancode(code: u8) {
+    if code == 0xE0 {
+        EXTENDED.store(true, Ordering::Relaxed);
+        return;
+    }
+    if EXTENDED.swap(false, Ordering::Relaxed) {
+        match code {
+            0x1D => CTRL.store(true, Ordering::Relaxed),  // right Ctrl down
+            0x9D => CTRL.store(false, Ordering::Relaxed), // right Ctrl up
+            0x48 | 0x50 | 0x4D | 0x4B => {
+                let dir = match code {
+                    0x48 => b'A',
+                    0x50 => b'B',
+                    0x4D => b'C',
+                    _ => b'D',
+                };
+                let mut q = INPUT.lock();
+                q.push(0x1B);
+                q.push(b'[');
+                q.push(dir);
+            }
+            _ => {}
+        }
+        return;
+    }
     match code {
         0x2A | 0x36 => SHIFT.store(true, Ordering::Relaxed),
         0xAA | 0xB6 => SHIFT.store(false, Ordering::Relaxed),
+        0x1D => CTRL.store(true, Ordering::Relaxed),
+        0x9D => CTRL.store(false, Ordering::Relaxed),
         _ if code & 0x80 == 0 => {
             let ch = translate(code, SHIFT.load(Ordering::Relaxed));
-            if ch != 0 {
-                INPUT.lock().push(ch);
+            if ch == 0 {
+                return;
             }
+            let ch = if CTRL.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {
+                ch.to_ascii_lowercase() - b'a' + 1 // Ctrl-A = 0x01 ... Ctrl-Z = 0x1A
+            } else {
+                ch
+            };
+            INPUT.lock().push(ch);
         }
         _ => {}
     }

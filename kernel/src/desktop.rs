@@ -9,7 +9,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+
 
 use boot_protocol::Framebuffer;
 
@@ -73,12 +73,12 @@ fn app_icon(app: usize) -> Option<usize> {
 const DOCK: [usize; 6] = [0, 1, 5, 6, 2, 3];
 
 const SETTINGS_CATS: [&str; 6] = ["Appearance", "Display", "Sound", "Network", "System", "About"];
-const FAVORITES: [&str; 5] = ["Recents", "Applications", "Desktop", "Documents", "Downloads"];
+const FILE_VIEWS: [&str; 3] = ["All files", "Programs", "Documents"];
 const CALC_KEYS: [&str; 20] = [
     "C", "+/-", "%", "/", "7", "8", "9", "x", "4", "5", "6", "-", "1", "2", "3", "+", "0", ".", "=", "",
 ];
 
-static MON_LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 
 #[derive(Clone, Copy)]
 struct Win {
@@ -140,6 +140,8 @@ struct Shell {
     lib_pos: f32,
     accent: Rgb,
     set_cat: usize,
+    files_view: usize,
+    mon_refresh: u64,
     animations: bool,
     wifi: bool,
     bt: bool,
@@ -219,7 +221,9 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             shell.cursor_prev = None;
         }
         shell.present_cursor(&mut cv);
-        apic::delay_ms(6);
+        // Sleep until the next timer tick (4 ms). The CPU goes to user
+        // processes in the meantime, or halts in the idle thread.
+        sched::sleep_ms(4);
     }
 }
 
@@ -259,6 +263,8 @@ impl Shell {
             lib_pos: 0.0,
             accent: SWATCHES[0],
             set_cat: 0,
+            files_view: 0,
+            mon_refresh: 0,
             animations: true,
             wifi: true,
             bt: true,
@@ -423,9 +429,13 @@ impl Shell {
         let term_focused = self.z.last() == Some(&0) && !self.lib_open && !self.wins[0].min;
         while let Some(c) = kbd::pop_char() {
             if term_focused {
-                self.term.feed(c, self.sys);
+                self.term.feed(c);
                 self.dirty = true;
             }
+        }
+        // exchange keystrokes/output with the shell process
+        if self.term.poll() && self.wins[0].open {
+            self.dirty = true;
         }
         // terminal cursor blink
         if term_focused {
@@ -470,8 +480,9 @@ impl Shell {
             if before || self.springs_moving() || n0 != self.ripples.len() {
                 self.dirty = true;
             }
-            // the system monitor shows live counters; keep it refreshing
-            if self.wins[2].open && !self.wins[2].min && self.z.last() == Some(&2) {
+            // the system monitor's numbers change once per second
+            if self.wins[2].open && !self.wins[2].min && now.wrapping_sub(self.mon_refresh) >= 1000 {
+                self.mon_refresh = now;
                 self.dirty = true;
             }
         }
@@ -729,6 +740,15 @@ impl Shell {
 
     fn app_click(&mut self, app: usize, x: i32, y: i32, ww: i32, _hh: i32, mx: i32, my: i32) {
         match app {
+            1 => {
+                // Files sidebar views
+                for i in 0..FILE_VIEWS.len() {
+                    if inside(mx, my, x + 8, y + TITLE_H + 36 + i as i32 * 34, 160, 30) {
+                        self.files_view = i;
+                        return;
+                    }
+                }
+            }
             3 => {
                 let bx = x + 18;
                 let by = y + TITLE_H + 18;
@@ -1158,60 +1178,96 @@ impl Shell {
         let sb = 176;
         cv.fill_rect(x as usize, y as usize, sb as usize, h as usize, SIDEBAR);
         cv.fill_rect((x + sb) as usize, y as usize, 1, h as usize, BORDER);
-        font::draw(cv, "Favorites", x + 18, y + 14, DIM, F_SMALL, true);
-        let favicons = [Icon::Clock, Icon::Store, Icon::Files, Icon::Notes, Icon::Photos];
-        for (i, name) in FAVORITES.iter().enumerate() {
+        font::draw(cv, "Boot image", x + 18, y + 14, DIM, F_SMALL, true);
+        let favicons = [Icon::Files, Icon::Terminal, Icon::Notes];
+        for (i, name) in FILE_VIEWS.iter().enumerate() {
             let iy = y + 36 + i as i32 * 34;
-            let sel = i == 0;
+            let sel = i == self.files_view;
             if sel {
                 cv.fill_round(x + 8, iy, sb - 16, 30, 8, self.accent, 255);
             }
             icon::draw(cv, favicons[i], x + 14, iy + 5, 20, if sel { WHITE } else { self.accent });
             font::draw(cv, name, x + 42, iy + 7, if sel { WHITE } else { INK }, F_BODY, false);
         }
+        font::draw(cv, "read-only", x + 18, y + h - 30, DIM, F_SMALL, false);
+
         let gx = x + sb + 26;
-        font::draw(cv, "Recents", gx, y + 16, INK, F_HEAD, true);
-        let files = ["readme.txt", "about.txt", "hello.txt", "quartz.cfg", "notes.md", "logo.png"];
+        let entries: Vec<&crate::bootfs::Entry> = crate::bootfs::entries()
+            .iter()
+            .filter(|e| match self.files_view {
+                1 => e.path.starts_with("bin/"),
+                2 => !e.path.starts_with("bin/"),
+                _ => true,
+            })
+            .collect();
+        font::draw(cv, FILE_VIEWS[self.files_view], gx, y + 16, INK, F_HEAD, true);
+        let count = format!("{} items", entries.len());
+        let cw = font::measure(&count, F_SMALL, false);
+        font::draw(cv, &count, x + w - 24 - cw, y + 19, DIM, F_SMALL, false);
         let cols = ((w - sb - 52) / 104).max(1);
-        for (i, name) in files.iter().enumerate() {
+        let max_rows = ((h - 60) / 104).max(1);
+        for (i, e) in entries.iter().take((cols * max_rows) as usize).enumerate() {
             let cxp = gx + (i as i32 % cols) * 104;
             let cyp = y + 50 + (i as i32 / cols) * 104;
-            cv.fill_round(cxp, cyp, 56, 70, 9, WHITE, 255);
-            cv.stroke_round(cxp, cyp, 56, 70, 9, BORDER, 220, 1.0);
-            cv.fill_round(cxp + 40, cyp, 16, 16, 4, SIDEBAR, 255);
-            for r in 0..4 {
-                cv.fill_rect((cxp + 10) as usize, (cyp + 26 + r * 9) as usize, 36, 3, (216, 218, 224));
+            let program = e.path.starts_with("bin/");
+            if program {
+                cv.fill_round(cxp + 4, cyp + 8, 48, 48, 11, (44, 46, 52), 255);
+                icon::draw(cv, Icon::Terminal, cxp + 12, cyp + 16, 32, (120, 255, 170));
+            } else {
+                cv.fill_round(cxp, cyp, 56, 70, 9, WHITE, 255);
+                cv.stroke_round(cxp, cyp, 56, 70, 9, BORDER, 220, 1.0);
+                cv.fill_round(cxp + 40, cyp, 16, 16, 4, SIDEBAR, 255);
+                for r in 0..4 {
+                    cv.fill_rect((cxp + 10) as usize, (cyp + 26 + r * 9) as usize, 36, 3, (216, 218, 224));
+                }
             }
-            font::draw_centered(cv, name, cxp - 24, cyp + 78, 104, INK, F_SMALL, false);
+            let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+            font::draw_centered(cv, name, cxp - 24, cyp + 76, 104, INK, F_SMALL, false);
+            let size = if e.data.len() >= 1024 { format!("{} KB", e.data.len() / 1024) } else { format!("{} B", e.data.len()) };
+            font::draw_centered(cv, &size, cxp - 24, cyp + 92, 104, DIM, F_SMALL, false);
         }
     }
 
     fn render_monitor(&self, cv: &mut Canvas, x: i32, y: i32, w: i32) {
-        font::draw(cv, "CPU threads", x, y, INK, F_HEAD, true);
-        let mut yy = y + 40;
-        let bar_w = (w - 60).max(40) as usize;
-        for i in 0..3 {
-            let c = sched::WORKER_COUNTERS[i].load(Ordering::Relaxed);
-            let delta = c.wrapping_sub(MON_LAST[i].load(Ordering::Relaxed));
-            MON_LAST[i].store(c, Ordering::Relaxed);
-            let fill = (delta.min(3_000_000) as usize * bar_w) / 3_000_000;
-            font::draw(cv, &format!("t{}", i + 1), x, yy, DIM, F_BODY, false);
-            cv.fill_round(x + 40, yy + 2, bar_w as i32, 14, 7, (228, 230, 236), 255);
-            cv.fill_round(x + 40, yy + 2, (fill.max(10)) as i32, 14, 7, SWATCHES[1], 255);
-            yy += 34;
+        let s = monitor_sample();
+        font::draw(cv, "CPU", x, y, INK, F_HEAD, true);
+        let pct = format!("{}% busy", s.busy_pct);
+        let pw = font::measure(&pct, F_BODY, false);
+        font::draw(cv, &pct, x + w - pw, y + 2, DIM, F_BODY, false);
+        let bar_w = w.max(40);
+        cv.fill_round(x, y + 30, bar_w, 12, 6, (228, 230, 236), 255);
+        cv.fill_round(x, y + 30, (bar_w * s.busy_pct as i32 / 100).max(10), 12, 6, SWATCHES[1], 255);
+
+        let mut yy = y + 62;
+        font::draw(cv, "Processes", x, yy, INK, F_HEAD, true);
+        yy += 30;
+        let cols = [0, w * 40 / 100, w * 54 / 100, w * 74 / 100, w * 86 / 100];
+        for (i, head) in ["Name", "PID", "State", "CPU", "Memory"].iter().enumerate() {
+            font::draw(cv, head, x + cols[i], yy, DIM, F_SMALL, true);
         }
-        yy += 16;
-        font::draw(cv, "Memory", x, yy, INK, F_HEAD, true);
-        yy += 38;
+        yy += 22;
+        cv.fill_rect(x as usize, yy as usize - 4, w as usize, 1, BORDER);
+        for row in s.rows.iter().take(9) {
+            font::draw(cv, &row.name, x + cols[0], yy, INK, F_BODY, false);
+            font::draw(cv, &row.pid, x + cols[1], yy, SUBINK, F_BODY, false);
+            font::draw(cv, row.state, x + cols[2], yy, SUBINK, F_BODY, false);
+            font::draw(cv, &format!("{}%", row.cpu_pct), x + cols[3], yy, SUBINK, F_BODY, false);
+            font::draw(cv, &row.mem, x + cols[4], yy, SUBINK, F_BODY, false);
+            yy += 24;
+        }
+
+        yy += 10;
         let (free, _u, total) = pmm::stats();
         let used = total - free;
-        let bw2 = (w - 8).max(40) as usize;
-        let fill = if total > 0 { used * bw2 / total } else { 0 };
-        cv.fill_round(x, yy, bw2 as i32, 16, 8, (228, 230, 236), 255);
-        cv.fill_round(x, yy, (fill.max(10)) as i32, 16, 8, self.accent, 255);
-        yy += 28;
+        font::draw(cv, "Memory", x, yy, INK, F_HEAD, true);
         let used_mib = used as u64 * 4096 / (1024 * 1024);
-        font::draw(cv, &format!("{} / {} MiB used  -  {} cores", used_mib, self.sys.total_mib, self.sys.cores), x, yy, DIM, F_BODY, false);
+        let m = format!("{} / {} MiB  -  {} cores", used_mib, self.sys.total_mib, self.sys.cores);
+        let mw = font::measure(&m, F_BODY, false);
+        font::draw(cv, &m, x + w - mw, yy + 2, DIM, F_BODY, false);
+        yy += 30;
+        let fill = if total > 0 { used as i32 * w / total as i32 } else { 0 };
+        cv.fill_round(x, yy, w, 12, 6, (228, 230, 236), 255);
+        cv.fill_round(x, yy, fill.max(10), 12, 6, self.accent, 255);
     }
 
     fn set_slider(&self, cv: &mut Canvas, x: i32, y: i32, frac: f32) {
@@ -1490,6 +1546,87 @@ impl Shell {
         }
     }
 
+}
+
+// ---------- system monitor sampling ----------
+
+struct MonRow {
+    name: String,
+    pid: String,
+    state: &'static str,
+    cpu_pct: u64,
+    mem: String,
+}
+
+struct MonSnapshot {
+    busy_pct: u64,
+    rows: Vec<MonRow>,
+}
+
+struct MonState {
+    at_ms: u64,
+    total: u64,
+    idle: u64,
+    kernel: u64,
+    per_pid: Vec<(u64, u64)>,
+    cached: Option<MonSnapshot>,
+}
+
+static MON: crate::sync::IrqMutex<MonState> =
+    crate::sync::IrqMutex::new(MonState { at_ms: 0, total: 0, idle: 0, kernel: 0, per_pid: Vec::new(), cached: None });
+
+/// CPU shares measured from scheduler tick counts over ~1 s windows.
+fn monitor_sample() -> MonSnapshot {
+    let now = apic::now_ms();
+    let procs = crate::process::list();
+    let (total, idle) = sched::tick_totals();
+    let kernel = sched::kernel_ticks();
+    let mut m = MON.lock();
+    let fresh = m.cached.is_none() || now.wrapping_sub(m.at_ms) >= 1000;
+    if fresh {
+        let dt = total.saturating_sub(m.total).max(1);
+        let pct = |d: u64| (d * 100 / dt).min(100);
+        let busy_pct = 100u64.saturating_sub(pct(idle.saturating_sub(m.idle)));
+        let mut rows = Vec::new();
+        rows.push(MonRow {
+            name: "kernel (desktop)".to_string(),
+            pid: "0".to_string(),
+            state: "running",
+            cpu_pct: pct(kernel.saturating_sub(m.kernel)),
+            mem: format!("{} MiB", crate::heap::HEAP_SIZE / (1 << 20)),
+        });
+        for p in &procs {
+            let prev = m.per_pid.iter().find(|(pid, _)| *pid == p.pid).map_or(p.cpu_ticks, |&(_, t)| t);
+            rows.push(MonRow {
+                name: p.name_str().to_string(),
+                pid: format!("{}", p.pid),
+                state: match p.state {
+                    quartz_abi::pstate::RUNNING => "running",
+                    quartz_abi::pstate::READY => "ready",
+                    quartz_abi::pstate::BLOCKED => "waiting",
+                    quartz_abi::pstate::SLEEPING => "sleeping",
+                    _ => "exited",
+                },
+                cpu_pct: pct(p.cpu_ticks.saturating_sub(prev)),
+                mem: format!("{} KiB", p.mem_pages * 4),
+            });
+        }
+        m.at_ms = now;
+        m.total = total;
+        m.idle = idle;
+        m.kernel = kernel;
+        m.per_pid = procs.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
+        m.cached = Some(MonSnapshot { busy_pct, rows });
+    }
+    let c = m.cached.as_ref().unwrap();
+    MonSnapshot {
+        busy_pct: c.busy_pct,
+        rows: c
+            .rows
+            .iter()
+            .map(|r| MonRow { name: r.name.clone(), pid: r.pid.clone(), state: r.state, cpu_pct: r.cpu_pct, mem: r.mem.clone() })
+            .collect(),
+    }
 }
 
 // ---------- helpers ----------

@@ -1,0 +1,7 @@
+{enter}
+{wait:2}
+test
+{enter}
+{wait:20}
+ps
+{enter}

@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-znoexecstack");
     println!("cargo:rerun-if-changed=linker.ld");
 
+    embed_initrd(&dir);
     embed_logo(&dir);
     embed_wallpaper(&dir);
     embed_app_icons(&dir);
@@ -84,6 +85,23 @@ fn embed_app_icons(manifest_dir: &str) {
     let mut existing = std::fs::read_to_string(out.join("assets_gen.rs")).unwrap_or_default();
     existing.push_str(&arr);
     std::fs::write(out.join("assets_gen.rs"), existing).unwrap();
+}
+
+/// Embed the boot image (`build/initrd.tar`, a ustar archive of user programs
+/// and files that scripts/build.sh assembles before building the kernel).
+/// If it does not exist yet, embed an empty archive and warn: the kernel still
+/// boots, and the terminal falls back to its built-in console.
+fn embed_initrd(manifest_dir: &str) {
+    let src = format!("{manifest_dir}/../build/initrd.tar");
+    println!("cargo:rerun-if-changed={src}");
+    let dst = out_dir().join("initrd.tar");
+    match std::fs::read(&src) {
+        Ok(data) => std::fs::write(&dst, data).unwrap(),
+        Err(_) => {
+            println!("cargo:warning=build/initrd.tar not found; embedding an empty boot image (run scripts/build.sh)");
+            std::fs::write(&dst, vec![0u8; 1024]).unwrap();
+        }
+    }
 }
 
 fn out_dir() -> PathBuf {

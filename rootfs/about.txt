@@ -1,0 +1,4 @@
+QuartzOS 0.2
+Own UEFI bootloader, kernel, memory managers, heap, preemptive scheduler,
+user processes with isolated address spaces, system calls (ABI v1), an ELF
+loader, IPC (channels, named ports, shared memory), and this desktop.

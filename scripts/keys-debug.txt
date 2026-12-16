@@ -1,0 +1,8 @@
+{enter}
+{wait:2}
+mem
+{enter}
+cpu
+{enter}
+uptime
+{enter}

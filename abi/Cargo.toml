@@ -1,0 +1,11 @@
+[package]
+name = "quartz_abi"
+description = "QuartzOS application binary interface: syscall numbers, error codes, shared structures, address-space layout."
+edition = "2021"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false

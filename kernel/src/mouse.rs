@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use spin::Mutex;
+use crate::sync::IrqMutex;
 use x86_64::instructions::port::Port;
 
 const DATA: u16 = 0x60;
@@ -24,7 +24,7 @@ struct PacketState {
     cycle: u8,
     bytes: [u8; 3],
 }
-static STATE: Mutex<PacketState> = Mutex::new(PacketState { cycle: 0, bytes: [0; 3] });
+static STATE: IrqMutex<PacketState> = IrqMutex::new(PacketState { cycle: 0, bytes: [0; 3] });
 
 fn status() -> u8 {
     unsafe { Port::<u8>::new(STATUS_CMD).read() }

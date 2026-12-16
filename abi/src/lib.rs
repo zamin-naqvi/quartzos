@@ -1,0 +1,315 @@
+//! The QuartzOS application binary interface, version 1.
+//!
+//! This crate is the single source of truth shared by the kernel and every
+//! userspace SDK. `docs/ABI.md` is the human-readable specification; the two
+//! must agree.
+//!
+//! # Stability rules
+//! * Syscall numbers, error codes, flag bits and struct layouts below are
+//!   frozen once released in an ABI version. They are never renumbered or
+//!   reused.
+//! * New syscalls get new numbers. New struct fields are only ever appended,
+//!   and the kernel never writes past the size the caller passed.
+//! * [`ABI_VERSION`] increases when anything is added. Apps can read it via
+//!   `SYS_INFO`.
+//!
+//! # Calling convention
+//! `syscall` instruction. `rax` = number; arguments in `rdi, rsi, rdx, r10, r8,
+//! r9`; result in `rax`. `rcx` and `r11` are clobbered by the CPU; every other
+//! register is preserved. A result in `-4095..=-1` is an [`Error`] code
+//! (negated); anything else is success.
+
+#![no_std]
+
+pub const ABI_VERSION: u32 = 1;
+
+/// Syscall numbers.
+pub mod nr {
+    /// `(ptr, len) -> 0` — write bytes to the kernel log (serial).
+    pub const DEBUG_LOG: u64 = 0;
+    /// `(code) -> !` — terminate the calling process.
+    pub const EXIT: u64 = 1;
+    /// `() -> 0` — give up the rest of the time slice.
+    pub const YIELD: u64 = 2;
+    /// `(ms) -> 0` — sleep at least `ms` milliseconds.
+    pub const SLEEP_MS: u64 = 3;
+    /// `() -> ms` — monotonic milliseconds since boot.
+    pub const CLOCK_MS: u64 = 4;
+    /// `() -> pid`
+    pub const GETPID: u64 = 5;
+    /// `(path_ptr, path_len, args_ptr, args_len, handle) -> pid` — start a
+    /// program from the boot image. `args` is NUL-separated. `handle` (0 =
+    /// none) is moved into the child as its bootstrap handle.
+    pub const SPAWN: u64 = 6;
+    /// `(pid, status_ptr, flags) -> 0` — wait for a child to exit and reap it.
+    pub const WAIT: u64 = 7;
+    /// `(pid) -> 0` — terminate a descendant process.
+    pub const KILL: u64 = 8;
+    /// `(buf_ptr, cap) -> count` — fill up to `cap` [`ProcInfo`] records.
+    pub const PROC_LIST: u64 = 9;
+    /// `(info_ptr) -> 0` — fill a [`SysInfo`].
+    pub const SYS_INFO: u64 = 10;
+    /// `(addr_hint, size, flags) -> addr` — map zeroed anonymous memory.
+    pub const VM_MAP: u64 = 11;
+    /// `(addr, size) -> 0` — unmap memory previously mapped by `VM_MAP` or
+    /// `SHM_MAP`.
+    pub const VM_UNMAP: u64 = 12;
+    /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
+    pub const CHANNEL_CREATE: u64 = 20;
+    /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
+    /// handle with it.
+    pub const CHANNEL_SEND: u64 = 21;
+    /// `(h, buf, cap, info_ptr, flags) -> len` — receive a message.
+    pub const CHANNEL_RECV: u64 = 22;
+    /// `(h) -> 0`
+    pub const HANDLE_CLOSE: u64 = 23;
+    /// `(h) -> new_h` — a second handle to the same object.
+    pub const HANDLE_DUP: u64 = 24;
+    /// `(name_ptr, name_len) -> h` — register a named service port.
+    pub const PORT_CREATE: u64 = 25;
+    /// `(name_ptr, name_len) -> h` — connect to a named port; returns the
+    /// client end of a new channel.
+    pub const PORT_CONNECT: u64 = 26;
+    /// `(port_h, flags) -> h` — accept a pending connection (server end).
+    pub const PORT_ACCEPT: u64 = 27;
+    /// `(size) -> h` — create a shared-memory object.
+    pub const SHM_CREATE: u64 = 28;
+    /// `(h, size_out_ptr) -> addr` — map a shared-memory object.
+    pub const SHM_MAP: u64 = 29;
+    /// `(buf, cap) -> total_len` — newline-separated list of boot-image paths.
+    pub const BOOTFS_LIST: u64 = 40;
+    /// `(path_ptr, path_len, buf, cap, offset) -> n` — read a boot-image
+    /// file. With `cap == 0`, returns the file size.
+    pub const BOOTFS_READ: u64 = 41;
+}
+
+/// Error codes. Syscalls return `-(code as i64)`.
+#[repr(i64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidArgument = 1,
+    BadAddress = 2,
+    NoMemory = 3,
+    NotFound = 4,
+    BadHandle = 5,
+    WouldBlock = 6,
+    PeerClosed = 7,
+    QueueFull = 8,
+    BufferTooSmall = 9,
+    AlreadyExists = 10,
+    NotExecutable = 11,
+    NoSuchProcess = 12,
+    PermissionDenied = 13,
+    UnknownSyscall = 14,
+    LimitReached = 15,
+    WrongHandleType = 16,
+    Interrupted = 17,
+    TooLarge = 18,
+}
+
+impl Error {
+    pub const fn as_raw(self) -> u64 {
+        (-(self as i64)) as u64
+    }
+
+    pub fn from_code(code: i64) -> Option<Error> {
+        use Error::*;
+        Some(match code {
+            1 => InvalidArgument,
+            2 => BadAddress,
+            3 => NoMemory,
+            4 => NotFound,
+            5 => BadHandle,
+            6 => WouldBlock,
+            7 => PeerClosed,
+            8 => QueueFull,
+            9 => BufferTooSmall,
+            10 => AlreadyExists,
+            11 => NotExecutable,
+            12 => NoSuchProcess,
+            13 => PermissionDenied,
+            14 => UnknownSyscall,
+            15 => LimitReached,
+            16 => WrongHandleType,
+            17 => Interrupted,
+            18 => TooLarge,
+            _ => return None,
+        })
+    }
+
+    pub const fn name(self) -> &'static str {
+        use Error::*;
+        match self {
+            InvalidArgument => "invalid argument",
+            BadAddress => "bad address",
+            NoMemory => "out of memory",
+            NotFound => "not found",
+            BadHandle => "bad handle",
+            WouldBlock => "would block",
+            PeerClosed => "peer closed",
+            QueueFull => "queue full",
+            BufferTooSmall => "buffer too small",
+            AlreadyExists => "already exists",
+            NotExecutable => "not an executable",
+            NoSuchProcess => "no such process",
+            PermissionDenied => "permission denied",
+            UnknownSyscall => "unknown syscall",
+            LimitReached => "limit reached",
+            WrongHandleType => "wrong handle type",
+            Interrupted => "interrupted",
+            TooLarge => "too large",
+        }
+    }
+}
+
+/// Decode a raw syscall return value.
+pub fn decode(raw: u64) -> Result<u64, Error> {
+    let v = raw as i64;
+    if (-4095..=-1).contains(&v) {
+        Err(Error::from_code(-v).unwrap_or(Error::InvalidArgument))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Flags for `CHANNEL_RECV`, `WAIT` and `PORT_ACCEPT`.
+pub const NONBLOCK: u64 = 1;
+
+/// `VM_MAP` flags. Memory is always readable and never executable for
+/// anonymous mappings in ABI v1.
+pub const VM_WRITE: u64 = 1;
+
+/// Largest message a channel carries.
+pub const MAX_MESSAGE: usize = 4096;
+/// Messages a channel buffers per direction before `CHANNEL_SEND` returns
+/// `QueueFull`.
+pub const CHANNEL_QUEUE_DEPTH: usize = 64;
+/// Most handles one process may hold.
+pub const MAX_HANDLES: usize = 256;
+/// Longest service-port name.
+pub const MAX_PORT_NAME: usize = 64;
+
+/// Address-space layout for ABI v1 user processes. Addresses at or above
+/// [`layout::USER_TOP`] are never mapped for user code.
+pub mod layout {
+    /// Lowest address a program segment may occupy (everything below stays
+    /// unmapped so null-pointer dereferences fault).
+    pub const IMAGE_MIN: u64 = 0x0000_0000_0001_0000;
+    /// Conventional link address of a program image.
+    pub const IMAGE_BASE: u64 = 0x0000_0000_0040_0000;
+    /// Program segments must end below this.
+    pub const IMAGE_MAX: u64 = 0x0000_0080_0000_0000;
+    /// Fixed region the SDK uses for its heap (via `VM_MAP` with a hint).
+    pub const HEAP_BASE: u64 = 0x0000_0100_0000_0000;
+    pub const HEAP_MAX: u64 = 0x0000_1000_0000_0000;
+    /// Where the kernel places `VM_MAP`/`SHM_MAP` mappings without a hint.
+    pub const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
+    pub const MMAP_MAX: u64 = 0x0000_7000_0000_0000;
+    /// Initial stack: grows down from here. One unmapped guard page below.
+    pub const STACK_TOP: u64 = 0x0000_7fff_fff0_0000;
+    pub const STACK_SIZE: u64 = 256 * 1024;
+    /// Exclusive upper bound of user mappings.
+    pub const USER_TOP: u64 = 0x0000_7fff_ffff_f000;
+}
+
+/// `SYS_INFO` result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SysInfo {
+    pub abi_version: u32,
+    pub cores: u32,
+    pub tick_hz: u32,
+    pub process_count: u32,
+    pub uptime_ms: u64,
+    pub mem_total: u64,
+    pub mem_free: u64,
+    pub kernel_heap_used: u64,
+    pub kernel_heap_total: u64,
+    pub cpu_vendor: [u8; 12],
+    pub _reserved: u32,
+    /// bit 0 APIC, 1 x2APIC, 2 TSC, 3 SSE2
+    pub cpu_features: u64,
+}
+
+/// Process states in [`ProcInfo::state`].
+pub mod pstate {
+    pub const RUNNING: u32 = 0;
+    pub const READY: u32 = 1;
+    pub const BLOCKED: u32 = 2;
+    pub const SLEEPING: u32 = 3;
+    pub const EXITED: u32 = 4;
+}
+
+/// `PROC_LIST` record.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProcInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub state: u32,
+    pub _reserved: u32,
+    /// Timer ticks this process has run for (see `SysInfo::tick_hz`).
+    pub cpu_ticks: u64,
+    /// User pages mapped.
+    pub mem_pages: u64,
+    /// NUL-padded program name.
+    pub name: [u8; 32],
+}
+
+impl ProcInfo {
+    pub const fn zeroed() -> Self {
+        Self { pid: 0, ppid: 0, state: 0, _reserved: 0, cpu_ticks: 0, mem_pages: 0, name: [0; 32] }
+    }
+    pub fn name_str(&self) -> &str {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+}
+
+/// How a process ended, in [`ExitStatus::kind`].
+pub mod exit_kind {
+    /// Called `EXIT`; `code` is its argument.
+    pub const EXITED: u32 = 0;
+    /// Killed by a CPU exception; `code` is the vector, `fault_addr` the
+    /// faulting address for page faults (else the instruction pointer).
+    pub const FAULT: u32 = 1;
+    /// Terminated with `KILL`.
+    pub const KILLED: u32 = 2;
+}
+
+/// `WAIT` result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExitStatus {
+    pub kind: u32,
+    pub code: i32,
+    pub fault_addr: u64,
+}
+
+/// `CHANNEL_RECV` side information.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecvInfo {
+    /// Length of the message (also the length needed on `BufferTooSmall`).
+    pub len: u64,
+    /// Handle that arrived with the message, or 0.
+    pub handle: u64,
+}
+
+/// Process entry (ABI v1): the kernel starts the program at its ELF entry
+/// point with `rdi = argc`, `rsi = argv` (array of `argc` pointers to
+/// NUL-terminated strings, followed by a null pointer), `rdx = bootstrap
+/// handle` (0 if none). `rsp` is 16-byte aligned. There is no return address;
+/// the entry point must call `EXIT`.
+pub mod entry {}
+
+/// Console protocol v1, spoken over the bootstrap channel a terminal hands to
+/// the program it runs. Both directions carry UTF-8 text.
+///
+/// * Terminal -> program: keystrokes. Printable characters, `\n` (Enter),
+///   `0x08` (Backspace), `0x03` (Ctrl-C), `0x0C` (Ctrl-L), `\t`, and the
+///   escape sequences `ESC [ A/B/C/D` for the arrow keys.
+/// * Program -> terminal: output. Supports `\n`, `\r`, `\t`, `0x08` (cursor
+///   left), and the ANSI sequences `ESC [ <n> m` (SGR: 0, 1, 2, 30-37, 90-97),
+///   `ESC [ 2 J` (clear), `ESC [ H` (home), `ESC [ K` (erase to end of line).
+pub mod console {}

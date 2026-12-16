@@ -1,0 +1,475 @@
+//! selftest: end-to-end checks of the process, syscall, isolation and IPC
+//! subsystems, run as an ordinary user process.
+//!
+//! Prints one PASS/FAIL line per check and a summary; exits with the number
+//! of failures. Every line is also written to the kernel log so automated
+//! runs can read results from the serial port.
+//!
+//! Helper modes used by the tests themselves:
+//!   selftest child-shm     receive a shared-memory handle, verify, reply
+//!   selftest child-echo    echo messages on the bootstrap channel
+
+#![no_std]
+#![no_main]
+
+use libquartz::abi::{exit_kind, layout, nr, Error, ExitStatus, CHANNEL_QUEUE_DEPTH, MAX_HANDLES, MAX_MESSAGE};
+use libquartz::ipc::Handle;
+use libquartz::prelude::*;
+use libquartz::{bootstrap_raw, fs, mem, sys};
+
+libquartz::entry!(main);
+
+struct T {
+    pass: u32,
+    fail: u32,
+}
+
+impl T {
+    fn check(&mut self, name: &str, ok: bool, detail: &str) {
+        let line = if ok {
+            self.pass += 1;
+            format!("  \x1b[32mPASS\x1b[0m {name}\n")
+        } else {
+            self.fail += 1;
+            format!("  \x1b[31mFAIL\x1b[0m {name}: {detail}\n")
+        };
+        print!("{line}");
+        let log = if ok { format!("selftest: PASS {name}\n") } else { format!("selftest: FAIL {name}: {detail}\n") };
+        process::debug_log(&log);
+    }
+    fn section(&self, s: &str) {
+        println!("\x1b[1m{s}\x1b[0m");
+    }
+}
+
+fn main(args: Args) -> i32 {
+    match args.get(1) {
+        Some("child-shm") => return child_shm(),
+        Some("child-echo") => return child_echo(),
+        _ => {}
+    }
+    let t0 = process::clock_ms();
+    let mut t = T { pass: 0, fail: 0 };
+    println!("\x1b[1mQuartzOS self-test\x1b[0m (pid {})", process::getpid());
+    syscalls(&mut t);
+    memory(&mut t);
+    isolation(&mut t);
+    ipc(&mut t);
+    processes(&mut t);
+    let dt = process::clock_ms() - t0;
+    let summary = format!("{} passed, {} failed ({} ms)", t.pass, t.fail, dt);
+    if t.fail == 0 {
+        println!("\x1b[32m{summary}\x1b[0m");
+    } else {
+        println!("\x1b[31m{summary}\x1b[0m");
+    }
+    process::debug_log(&format!("selftest: SUMMARY {summary}\n"));
+    t.fail as i32
+}
+
+fn raw(n: u64, a: [u64; 5]) -> Result<u64, Error> {
+    sys::check(unsafe { sys::syscall5(n, a[0], a[1], a[2], a[3], a[4]) })
+}
+
+// ------------------------------------------------------------------ syscalls
+
+fn syscalls(t: &mut T) {
+    t.section("system calls");
+    let info = process::sys_info();
+    t.check("SYS_INFO reports ABI v1", info.abi_version == 1, &format!("got {}", info.abi_version));
+    t.check("GETPID returns a pid", process::getpid() > 0, "pid 0");
+
+    let a = process::clock_ms();
+    process::sleep_ms(50);
+    let b = process::clock_ms();
+    t.check("SLEEP_MS sleeps at least the requested time", b - a >= 50, &format!("slept {} ms", b - a));
+    t.check("SLEEP_MS does not oversleep (< 200 ms for 50)", b - a < 200, &format!("slept {} ms", b - a));
+
+    let r = raw(999, [0; 5]);
+    t.check("unknown syscall -> UnknownSyscall", r == Err(Error::UnknownSyscall), &format!("{r:?}"));
+
+    let r = raw(nr::DEBUG_LOG, [0xffff_ffff_8000_0000, 16, 0, 0, 0]);
+    t.check("kernel pointer rejected -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+    let r = raw(nr::DEBUG_LOG, [0, 16, 0, 0, 0]);
+    t.check("null pointer rejected -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+    let r = raw(nr::DEBUG_LOG, [0x0000_7000_0000_0000, 16, 0, 0, 0]);
+    t.check("unmapped pointer rejected -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+    let r = raw(nr::DEBUG_LOG, [u64::MAX - 4, 16, 0, 0, 0]);
+    t.check("overflowing range rejected", r == Err(Error::BadAddress), &format!("{r:?}"));
+
+    // A kernel output into read-only memory (our own code) must be refused.
+    let code = main as *const () as u64;
+    let r = raw(nr::SYS_INFO, [code, 0, 0, 0, 0]);
+    t.check("output to read-only page -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+
+    let r = raw(nr::HANDLE_CLOSE, [9999, 0, 0, 0, 0]);
+    t.check("closing a bogus handle -> BadHandle", r == Err(Error::BadHandle), &format!("{r:?}"));
+    let r = raw(nr::HANDLE_CLOSE, [0, 0, 0, 0, 0]);
+    t.check("handle 0 is never valid", r == Err(Error::BadHandle), &format!("{r:?}"));
+}
+
+// -------------------------------------------------------------------- memory
+
+fn memory(t: &mut T) {
+    t.section("memory");
+    match mem::map(1 << 20) {
+        Ok(m) => {
+            for (i, b) in m.iter_mut().enumerate().step_by(4096) {
+                *b = (i / 4096) as u8;
+            }
+            let ok = m.iter().step_by(4096).enumerate().all(|(i, &b)| b == i as u8) && m[1] == 0;
+            t.check("VM_MAP 1 MiB: zeroed, writable", ok, "pattern mismatch");
+            let r = unsafe { mem::unmap(m.as_mut_ptr(), 1 << 20) };
+            t.check("VM_UNMAP releases it", r.is_ok(), &format!("{r:?}"));
+        }
+        Err(e) => t.check("VM_MAP 1 MiB", false, e.name()),
+    }
+    let r = raw(nr::VM_MAP, [0xffff_8000_0000_0000, 4096, 1, 0, 0]);
+    t.check("VM_MAP into kernel space refused", r == Err(Error::InvalidArgument), &format!("{r:?}"));
+    let r = raw(nr::VM_MAP, [layout::IMAGE_BASE, 4096, 1, 0, 0]);
+    t.check("VM_MAP over the program image refused", r.is_err(), &format!("{r:?}"));
+    let r = raw(nr::VM_UNMAP, [layout::IMAGE_BASE, 4096, 0, 0, 0]);
+    t.check("VM_UNMAP of program code refused", r.is_err(), &format!("{r:?}"));
+
+    // Heap growth past the first chunk.
+    let v: Vec<u64> = (0..1_000_000u64).collect();
+    let sum: u64 = v.iter().sum();
+    t.check("heap grows to 8 MB (Vec of 1M u64)", sum == 999_999 * 1_000_000 / 2, "wrong sum");
+    drop(v);
+
+    let r = raw(nr::VM_MAP, [0, 512 * 1024 * 1024, 1, 0, 0]);
+    t.check("oversized VM_MAP refused", r.is_err(), &format!("{r:?}"));
+}
+
+// ----------------------------------------------------------------- isolation
+
+fn run_quiet(prog: &str, args: &[&str]) -> Result<(ExitStatus, String), Error> {
+    let (mine, theirs) = Channel::pair()?;
+    let pid = process::spawn(prog, args, Some(theirs.0))?;
+    let st = process::wait(pid)?;
+    let mut out = String::new();
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    while let Ok(r) = mine.try_recv(&mut buf) {
+        out.push_str(&String::from_utf8_lossy(&buf[..r.len]));
+    }
+    Ok((st, out))
+}
+
+fn isolation(t: &mut T) {
+    t.section("isolation (each must kill only the faulting process)");
+    let cases: [(&str, i32); 11] = [
+        ("null", 14),
+        ("kread", 14),
+        ("kwrite", 14),
+        ("wx", 14),
+        ("priv", 13),
+        ("cr3", 13),
+        ("int", 13),
+        ("io", 13),
+        ("ud", 6),
+        ("div", 0),
+        ("stack", 14),
+    ];
+    for (mode, vector) in cases {
+        let name = format!("fault {mode} -> exception {vector}");
+        match run_quiet("fault", &[mode]) {
+            Ok((st, _)) => t.check(
+                &name,
+                st.kind == exit_kind::FAULT && st.code == vector,
+                &format!("got {}", process::describe(&st)),
+            ),
+            Err(e) => t.check(&name, false, e.name()),
+        }
+    }
+    let alive = process::sys_info().uptime_ms > 0;
+    t.check("kernel and this process survived all faults", alive, "");
+}
+
+// ----------------------------------------------------------------------- IPC
+
+fn child_shm() -> i32 {
+    // Bootstrap = channel. Receive a message carrying an shm handle.
+    let ch = Channel(unsafe { Handle::from_raw(bootstrap_raw()) });
+    let mut buf = [0u8; 64];
+    let Ok(r) = ch.recv(&mut buf) else { return 10 };
+    let Some(h) = r.handle else { return 11 };
+    let shm = Shm(h);
+    let Ok(mem) = shm.map() else { return 12 };
+    if mem.len() < 8192 || mem[0] != 0xAB || mem[8191] != 0xCD {
+        return 13;
+    }
+    mem[1] = 0x42; // reply through shared memory
+    let _ = ch.send(b"done");
+    let _ = ch.recv(&mut buf); // wait for parent to read
+    0
+}
+
+fn child_echo() -> i32 {
+    let ch = Channel(unsafe { Handle::from_raw(bootstrap_raw()) });
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    loop {
+        match ch.recv(&mut buf) {
+            Ok(r) => {
+                if &buf[..r.len] == b"stop" {
+                    return 0;
+                }
+                if ch.send_all(&buf[..r.len]).is_err() {
+                    return 3;
+                }
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+fn ipc(t: &mut T) {
+    t.section("IPC");
+    // Local channel semantics.
+    match Channel::pair() {
+        Ok((a, b)) => {
+            let ok = a.send(b"hello").is_ok();
+            let mut buf = [0u8; 16];
+            let got = b.try_recv(&mut buf).map(|r| buf[..r.len] == *b"hello").unwrap_or(false);
+            t.check("channel send/recv", ok && got, "mismatch");
+            let r = b.try_recv(&mut buf).err();
+            t.check("empty channel -> WouldBlock", r == Some(Error::WouldBlock), &format!("{r:?}"));
+            let big = vec![0u8; MAX_MESSAGE + 1];
+            let r = a.send(&big).err();
+            t.check("oversized message -> TooLarge", r == Some(Error::TooLarge), &format!("{r:?}"));
+            for _ in 0..CHANNEL_QUEUE_DEPTH {
+                let _ = a.send(b"x");
+            }
+            let r = a.send(b"x").err();
+            t.check("full queue -> QueueFull", r == Some(Error::QueueFull), &format!("{r:?}"));
+            drop(b);
+            let r = a.send(b"x").err();
+            t.check("send after peer closed -> PeerClosed", r == Some(Error::PeerClosed), &format!("{r:?}"));
+        }
+        Err(e) => t.check("channel create", false, e.name()),
+    }
+
+    // Cross-process messaging over a bootstrap channel.
+    match Channel::pair() {
+        Ok((mine, theirs)) => match process::spawn("selftest", &["child-echo"], Some(theirs.0)) {
+            Ok(pid) => {
+                let mut ok = true;
+                let mut buf = vec![0u8; MAX_MESSAGE];
+                let t0 = process::clock_ms();
+                for i in 0..200u32 {
+                    let msg = format!("message {i}");
+                    if mine.send_all(msg.as_bytes()).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    match mine.recv(&mut buf) {
+                        Ok(r) if buf[..r.len] == *msg.as_bytes() => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                let dt = process::clock_ms() - t0;
+                let _ = mine.send(b"stop");
+                let st = process::wait(pid);
+                t.check(
+                    &format!("200 round trips with a child process ({dt} ms)"),
+                    ok && st.map(|s| s.kind == exit_kind::EXITED && s.code == 0).unwrap_or(false),
+                    "echo mismatch or child failed",
+                );
+            }
+            Err(e) => t.check("spawn echo child", false, e.name()),
+        },
+        Err(e) => t.check("channel create", false, e.name()),
+    }
+
+    // Shared memory + handle transfer.
+    let shm_ok = (|| -> Result<bool, Error> {
+        let shm = Shm::create(8192)?;
+        let mem = shm.map()?;
+        mem[0] = 0xAB;
+        mem[8191] = 0xCD;
+        let (mine, theirs) = Channel::pair()?;
+        let pid = process::spawn("selftest", &["child-shm"], Some(theirs.0))?;
+        let dup = shm.0.dup()?;
+        mine.send_with(b"shm", dup)?;
+        let mut buf = [0u8; 16];
+        let r = mine.recv(&mut buf)?;
+        let replied = &buf[..r.len] == b"done" && mem[1] == 0x42;
+        let _ = mine.send(b"ok");
+        let st = process::wait(pid)?;
+        Ok(replied && st.kind == exit_kind::EXITED && st.code == 0)
+    })();
+    t.check(
+        "shared memory handle passed to a child; writes visible both ways",
+        shm_ok == Ok(true),
+        &format!("{shm_ok:?}"),
+    );
+
+    // Named service port, served by a separate program.
+    let svc = format!("selftest-echo-{}", process::getpid());
+    let port_ok = (|| -> Result<bool, Error> {
+        let (_mine, theirs) = Channel::pair()?;
+        let server = process::spawn("echod", &[svc.as_str()], Some(theirs.0))?;
+        let mut ch = None;
+        for _ in 0..200 {
+            match libquartz::ipc::connect(&svc) {
+                Ok(c) => {
+                    ch = Some(c);
+                    break;
+                }
+                Err(_) => process::sleep_ms(5),
+            }
+        }
+        let ch = ch.ok_or(Error::NotFound)?;
+        let mut buf = [0u8; 64];
+        let mut ok = true;
+        for i in 0..50 {
+            let m = format!("svc {i}");
+            ch.send_all(m.as_bytes())?;
+            let r = ch.recv(&mut buf)?;
+            ok &= buf[..r.len] == *m.as_bytes();
+        }
+        ch.send(b"quit")?;
+        let st = process::wait(server)?;
+        Ok(ok && st.kind == exit_kind::EXITED && st.code == 0)
+    })();
+    t.check("named port: connect to echod, 50 requests, clean shutdown", port_ok == Ok(true), &format!("{port_ok:?}"));
+
+    // A failed send must leave the attached handle with the sender.
+    let kept = (|| -> Result<bool, Error> {
+        let shm = Shm::create(4096)?;
+        let (a, b) = Channel::pair()?;
+        drop(b);
+        let r = raw(nr::CHANNEL_SEND, [a.0.raw(), b"x".as_ptr() as u64, 1, shm.0.raw(), 0]);
+        Ok(r == Err(Error::PeerClosed) && shm.map().is_ok())
+    })();
+    t.check("failed send keeps the attached handle", kept == Ok(true), &format!("{kept:?}"));
+
+    let r = libquartz::ipc::connect("no-such-service").err();
+    t.check("connect to unknown port -> NotFound", r == Some(Error::NotFound), &format!("{r:?}"));
+    let r = Port::create("bad name!").err();
+    t.check("invalid port name rejected", r == Some(Error::InvalidArgument), &format!("{r:?}"));
+
+    // Handle-table limit.
+    let mut hs = Vec::new();
+    let mut limit_hit = None;
+    for _ in 0..MAX_HANDLES {
+        match Channel::pair() {
+            Ok(p) => hs.push(p),
+            Err(e) => {
+                limit_hit = Some(e);
+                break;
+            }
+        }
+    }
+    let n = hs.len();
+    drop(hs);
+    t.check(
+        "handle table enforces its limit",
+        limit_hit == Some(Error::LimitReached),
+        &format!("created {n} pairs, then {limit_hit:?}"),
+    );
+    let again = Channel::pair().is_ok();
+    t.check("handles are reusable after closing", again, "create failed after releasing");
+}
+
+// ----------------------------------------------------------------- processes
+
+fn processes(t: &mut T) {
+    t.section("processes and scheduling");
+
+    match run_quiet("hello", &["a", "b c", "--exit", "7"]) {
+        Ok((st, out)) => {
+            t.check("spawn + argv + exit code", st.kind == exit_kind::EXITED && st.code == 7, &process::describe(&st));
+            t.check("child output arrives on its console", out.contains("argv[2] = b c"), &out);
+        }
+        Err(e) => t.check("spawn hello", false, e.name()),
+    }
+    let r = process::spawn("no-such-program", &[], None).err();
+    t.check("spawn missing program -> NotFound", r == Some(Error::NotFound), &format!("{r:?}"));
+    let r = process::spawn("readme.txt", &[], None).err();
+    t.check("spawn a non-ELF file -> NotExecutable", r == Some(Error::NotExecutable), &format!("{r:?}"));
+    t.check("boot image lists bin/shell", fs::list().iter().any(|p| p == "bin/shell"), "missing");
+
+    // Three CPU-bound processes at once must interleave.
+    let mut chans = Vec::new();
+    let mut pids = Vec::new();
+    for _ in 0..3 {
+        if let Ok((mine, theirs)) = Channel::pair() {
+            if let Ok(pid) = process::spawn("spin", &["300"], Some(theirs.0)) {
+                pids.push(pid);
+                chans.push(mine);
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    for (pid, ch) in pids.iter().zip(chans.iter()) {
+        let st = process::wait(*pid);
+        let mut buf = [0u8; 128];
+        if let (Ok(st), Ok(r)) = (st, ch.try_recv(&mut buf)) {
+            let line = String::from_utf8_lossy(&buf[..r.len]).into_owned();
+            let field = |k: &str| {
+                line.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<u64>().ok())
+            };
+            if st.code == 0 {
+                if let (Some(s), Some(e)) = (field("start="), field("end=")) {
+                    spans.push((s, e));
+                }
+            }
+        }
+    }
+    let overlap = spans.len() == 3 && {
+        let latest_start = spans.iter().map(|s| s.0).max().unwrap();
+        let earliest_end = spans.iter().map(|s| s.1).min().unwrap();
+        latest_start < earliest_end
+    };
+    t.check("3 CPU-bound processes run concurrently (time ranges overlap)", overlap, &format!("{spans:?}"));
+
+    // Kill a running child.
+    match process::spawn("spin", &["60000"], None) {
+        Ok(pid) => {
+            process::sleep_ms(30);
+            let k = process::kill(pid);
+            let st = process::wait(pid);
+            t.check(
+                "KILL terminates a running child",
+                k.is_ok() && st.map(|s| s.kind == exit_kind::KILLED).unwrap_or(false),
+                &format!("{k:?}"),
+            );
+        }
+        Err(e) => t.check("spawn spin", false, e.name()),
+    }
+
+    // Permissions: our parent is not our descendant.
+    let me = process::getpid();
+    let ppid = process::proc_list().iter().find(|p| p.pid == me).map(|p| p.ppid).unwrap_or(0);
+    if ppid != 0 {
+        let r = process::kill(ppid).err();
+        t.check("cannot kill a non-descendant -> PermissionDenied", r == Some(Error::PermissionDenied), &format!("{r:?}"));
+        let r = process::wait(ppid).err();
+        t.check("cannot wait for a non-child", r == Some(Error::PermissionDenied), &format!("{r:?}"));
+    }
+    let r = process::kill(me).err();
+    t.check("cannot kill yourself via KILL", r == Some(Error::PermissionDenied), &format!("{r:?}"));
+
+    // Many short-lived processes: everything must be reclaimed. Settle first
+    // so threads from earlier tests have been reaped.
+    process::sleep_ms(20);
+    let free0 = process::sys_info().mem_free;
+    let mut all_ok = true;
+    for _ in 0..20 {
+        match process::spawn("hello", &[], None).and_then(process::wait) {
+            Ok(st) => all_ok &= st.code == 0,
+            Err(_) => all_ok = false,
+        }
+    }
+    process::sleep_ms(20); // let the kernel reap the dead threads' stacks
+    let free1 = process::sys_info().mem_free;
+    t.check("20 spawn/exit cycles succeed", all_ok, "");
+    t.check(
+        "no physical memory leaked across 20 process lifetimes",
+        free1 == free0,
+        &format!("free before {} KiB, after {} KiB", free0 / 1024, free1 / 1024),
+    );
+}

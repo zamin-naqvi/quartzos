@@ -1,0 +1,14 @@
+[package]
+name = "libquartz"
+description = "QuartzOS Rust SDK: syscalls, process entry, heap, IPC, console I/O."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+quartz_abi = { path = "../../abi" }
+linked_list_allocator = { version = "0.10", default-features = false }
