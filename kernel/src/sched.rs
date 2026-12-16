@@ -123,6 +123,21 @@ pub fn start() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
+/// Voluntarily give the CPU to the next thread. Background threads call this
+/// after a small batch of work so the interactive (desktop) thread is never
+/// starved for a whole timer slice.
+pub fn yield_now() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let was = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    schedule();
+    if was {
+        x86_64::instructions::interrupts::enable();
+    }
+}
+
 /// Called from the timer interrupt (interrupts disabled). Rotate to the next
 /// thread if scheduling is enabled.
 pub fn tick() {

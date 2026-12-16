@@ -188,20 +188,25 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     halt();
 }
 
-fn worker_one() {
+/// Background demo workers: do a small batch of work, then yield the CPU so the
+/// desktop thread stays responsive (they used to spin for a whole 10 ms slice
+/// each, starving the UI for ~30 ms out of every 40 ms).
+fn worker_loop(slot: usize) -> ! {
     loop {
-        sched::WORKER_COUNTERS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        for _ in 0..2000 {
+            sched::WORKER_COUNTERS[slot].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        sched::yield_now();
     }
+}
+fn worker_one() {
+    worker_loop(0)
 }
 fn worker_two() {
-    loop {
-        sched::WORKER_COUNTERS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    worker_loop(1)
 }
 fn worker_three() {
-    loop {
-        sched::WORKER_COUNTERS[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    worker_loop(2)
 }
 
 /// Summarize the memory map and tally usable RAM.

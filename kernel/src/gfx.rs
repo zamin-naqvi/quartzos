@@ -64,6 +64,51 @@ fn round_cov(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
 
+/// Integer anti-aliased rounded-rect coverage (0..=255) for pixel (`i`,`j`)
+/// inside a `w`x`h` rect with corner radius `r`. Straight regions and the
+/// solid/empty parts of the corners are decided with integer math; only the
+/// one-pixel ring the arc actually crosses pays for a (soft-float) sqrt. The
+/// kernel target has no FPU, so this matters a lot.
+#[inline]
+fn corner_cov(i: i32, j: i32, w: i32, h: i32, r: i32) -> u32 {
+    if i < 0 || j < 0 || i >= w || j >= h {
+        return 0;
+    }
+    let r = r.min(w / 2).min(h / 2);
+    if r <= 0 {
+        return 255;
+    }
+    let cx = if i < r {
+        r
+    } else if i >= w - r {
+        w - r
+    } else {
+        return 255;
+    };
+    let cy = if j < r {
+        r
+    } else if j >= h - r {
+        h - r
+    } else {
+        return 255;
+    };
+    // distances in half-pixel units, measured from pixel centers
+    let dx = 2 * i + 1 - 2 * cx;
+    let dy = 2 * j + 1 - 2 * cy;
+    let d2 = dx * dx + dy * dy;
+    let inner = 2 * r - 1;
+    let outer = 2 * r + 1;
+    if d2 <= inner * inner {
+        return 255;
+    }
+    if d2 >= outer * outer {
+        return 0;
+    }
+    let dist = fsqrt(d2 as f32) * 0.5;
+    let cov = (r as f32 + 0.5 - dist).clamp(0.0, 1.0);
+    (cov * 255.0) as u32
+}
+
 /// Separable box blur over a heap RGB buffer (used by frosted panels).
 fn blur_vec(buf: &mut [Rgb], w: usize, h: usize, radius: i32, passes: usize) {
     if radius <= 0 || w == 0 || h == 0 {
@@ -434,7 +479,6 @@ impl Canvas {
             self.fill_rect_blend(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize, c, a);
             return;
         }
-        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
         for j in 0..h {
             let py = y + j;
             if py < 0 || py >= self.h as i32 {
@@ -447,11 +491,7 @@ impl Canvas {
                     continue;
                 }
                 let aa = if corner_row && (i < r || i >= w - r) {
-                    let cov = round_cov(i as f32 + 0.5, j as f32 + 0.5, wf, hf, rf);
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    (a as f32 * cov) as u8
+                    (a as u32 * corner_cov(i, j, w, h, r) / 255) as u8
                 } else {
                     a
                 };
@@ -463,42 +503,38 @@ impl Canvas {
         }
     }
 
-    /// Anti-aliased rounded-rect hairline border of thickness `t` px. The deep
-    /// interior is skipped with integer tests before the distance math.
+    /// Anti-aliased rounded-rect border of thickness `t` px (rounded to whole
+    /// pixels). Visits only the border band, never the interior, and uses the
+    /// integer coverage helper, so outlines cost almost nothing.
     pub fn stroke_round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, a: u8, t: f32) {
         if w <= 0 || h <= 0 {
             return;
         }
-        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
-        let ti = t as i32 + 2;
+        let ti = ((t + 0.5) as i32).max(1);
+        let band = r.max(ti).min(w / 2 + 1).min(h / 2 + 1);
         for j in 0..h {
             let py = y + j;
             if py < 0 || py >= self.h as i32 {
                 continue;
             }
-            let near_tb = j < r || j >= h - r || j < ti || j >= h - ti;
-            for i in 0..w {
+            let full_row = j < band || j >= h - band;
+            let mut i = 0;
+            while i < w {
+                if !full_row && i == band {
+                    i = (w - band).max(band); // skip the interior span
+                    continue;
+                }
                 let px = x + i;
-                if px < 0 || px >= self.w as i32 {
-                    continue;
+                if px >= 0 && px < self.w as i32 {
+                    let outer = corner_cov(i, j, w, h, r);
+                    let inner = corner_cov(i - ti, j - ti, w - 2 * ti, h - 2 * ti, (r - ti).max(0));
+                    let cov = outer.saturating_sub(inner);
+                    let aa = (a as u32 * cov / 255) as u8;
+                    if aa > 0 {
+                        self.blend(px as usize, py as usize, c, aa);
+                    }
                 }
-                let near_lr = i < r || i >= w - r || i < ti || i >= w - ti;
-                if !near_tb && !near_lr {
-                    continue; // deep interior: band is zero
-                }
-                let fx = i as f32 + 0.5;
-                let fy = j as f32 + 0.5;
-                let outer = round_cov(fx, fy, wf, hf, rf);
-                let inner = round_cov(fx - t, fy - t, wf - 2.0 * t, hf - 2.0 * t, (rf - t).max(0.0));
-                let band = (outer - inner).clamp(0.0, 1.0);
-                if band <= 0.0 {
-                    continue;
-                }
-                let aa = (a as f32 * band) as u8;
-                if aa == 0 {
-                    continue;
-                }
-                self.blend(px as usize, py as usize, c, aa);
+                i += 1;
             }
         }
     }
@@ -591,7 +627,7 @@ impl Canvas {
             return;
         }
         let mix = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
-        let (wf, hf, rf) = (w as f32, h as f32, r as f32);
+        // Integer-only hot loop: the kernel target has no FPU (soft-float).
         for j in 0..h {
             let py = y + j;
             if py < 0 || py >= self.h as i32 {
@@ -603,24 +639,61 @@ impl Canvas {
                 if px < 0 || px >= self.w as i32 {
                     continue;
                 }
-                let cov = if corner_row && (i < r || i >= w - r) {
-                    round_cov(i as f32 + 0.5, j as f32 + 0.5, wf, hf, rf)
+                let cov: u32 = if corner_row && (i < r || i >= w - r) {
+                    corner_cov(i, j, w, h, r)
                 } else {
-                    1.0
+                    255
                 };
-                if cov <= 0.0 {
+                if cov == 0 {
                     continue;
                 }
                 let idx = py as usize * self.w + px as usize;
                 let s = self.unpack(blur[idx]);
                 let mixed = (mix(tint.0, s.0), mix(tint.1, s.1), mix(tint.2, s.2));
-                if cov >= 1.0 {
+                if cov >= 255 {
                     self.buf[idx] = self.pack(mixed);
                 } else {
                     let o = self.unpack(self.buf[idx]);
-                    let lp = |s: u8, d: u8| (s as f32 * (1.0 - cov) + d as f32 * cov) as u8;
+                    let lp = |d: u8, s: u8| ((d as u32 * (255 - cov) + s as u32 * cov) / 255) as u8;
                     self.buf[idx] = self.pack((lp(o.0, mixed.0), lp(o.1, mixed.1), lp(o.2, mixed.2)));
                 }
+            }
+        }
+    }
+
+    /// Like `fill_round`, but skips every pixel inside `hole` (x, y, w, h).
+    /// Used for drop shadows: the window covers the hole anyway, so blending
+    /// there is wasted work.
+    pub fn fill_round_ring(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, a: u8, hole: (i32, i32, i32, i32)) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let (hx0, hy0, hx1, hy1) = (hole.0, hole.1, hole.0 + hole.2, hole.1 + hole.3);
+        for j in 0..h {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let in_hole_rows = py >= hy0 && py < hy1;
+            let corner_row = r > 0 && (j < r || j >= h - r);
+            let mut i = 0;
+            while i < w {
+                let px = x + i;
+                if in_hole_rows && px >= hx0 && px < hx1 {
+                    i += hx1 - px; // jump over the hole span
+                    continue;
+                }
+                if px >= 0 && px < self.w as i32 {
+                    let aa = if corner_row && (i < r || i >= w - r) {
+                        (a as u32 * corner_cov(i, j, w, h, r) / 255) as u8
+                    } else {
+                        a
+                    };
+                    if aa > 0 {
+                        self.blend(px as usize, py as usize, c, aa);
+                    }
+                }
+                i += 1;
             }
         }
     }

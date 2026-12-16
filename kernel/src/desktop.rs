@@ -187,12 +187,29 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     // Damage-driven loop: only recomposite the UI when something actually
     // changed; always do the cheap cursor repaint. This keeps the pointer smooth
     // and the desktop idle-quiet without any GPU.
+    let (mut perf_t0, mut perf_frames, mut perf_ms, mut perf_loops) = (apic::now_ms(), 0u64, 0u64, 0u64);
     loop {
         let now = apic::now_ms();
+        perf_loops += 1;
+        if now.wrapping_sub(perf_t0) >= 3000 {
+            crate::serial_println!(
+                "[perf] {} loops/3s, {} redraws, avg redraw {} ms",
+                perf_loops,
+                perf_frames,
+                if perf_frames > 0 { perf_ms / perf_frames } else { 0 }
+            );
+            perf_t0 = now;
+            perf_frames = 0;
+            perf_ms = 0;
+            perf_loops = 0;
+        }
         shell.update(now);
         if shell.dirty {
+            let t = apic::now_ms();
             shell.draw(&mut cv, now);
             cv.present_diff();
+            perf_ms += apic::now_ms() - t;
+            perf_frames += 1;
             // the diff may have painted over the cursor's old spot; clean it,
             // then force a fresh cursor draw
             if let Some((ox, oy)) = shell.cursor_prev {
@@ -367,12 +384,16 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
-        let clock_changed = {
+        // Repaint for the clock only when the visible text changes (once a
+        // minute), unless the Clock app is showing seconds.
+        let (c0, d0) = (self.clock.clone(), self.date.clone());
+        let tick = {
             let before = self.last_rtc_s;
             self.refresh_clock(now);
             before != self.last_rtc_s
         };
-        if clock_changed {
+        let clock_app_visible = self.wins[6].open && !self.wins[6].min;
+        if self.clock != c0 || self.date != d0 || (tick && clock_app_visible) {
             self.dirty = true;
         }
         let (mx, my) = mouse::position();
@@ -1506,9 +1527,11 @@ fn raise(z: &mut Vec<usize>, app: usize) {
 }
 
 fn soft_shadow(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32) {
+    // Only the ring outside the panel is visible; skip the covered interior.
+    let hole = (x + radius, y + radius, (w - 2 * radius).max(0), (h - 2 * radius).max(0));
     for i in 1..=5i32 {
         let a = (20 - i * 3).max(4) as u8;
-        cv.fill_round(x - i, y - i + 5, w + 2 * i, h + 2 * i, radius + i, (0, 0, 0), a);
+        cv.fill_round_ring(x - i, y - i + 5, w + 2 * i, h + 2 * i, radius + i, (0, 0, 0), a, hole);
     }
 }
 
