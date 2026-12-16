@@ -58,6 +58,8 @@ const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 348;
 const CC_W: i32 = 320;
 const CC_H: i32 = 356;
+/// Desktop preferences file (kept on the data disk with the rest of home/).
+const PREFS: &str = "home/.config/desktop.conf";
 
 const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes"];
 
@@ -213,6 +215,8 @@ struct Shell {
     power_arm: Option<(u8, u64)>,
     /// Confirmed power action and when (the farewell frame is drawn first).
     power_go: Option<(u8, u64)>,
+    /// Preferences as last written to `home/.config/desktop.conf`.
+    prefs_saved: Option<(win::Settings, bool)>,
     cc_pos: f32,
     lib_open: bool,
     lib_pos: f32,
@@ -259,6 +263,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     let (bg, blur) = cv.wallpaper_layers(assets::WALL_RGB, assets::WALL_W, assets::WALL_H);
     shell.bg = bg;
     shell.blur = blur;
+    shell.load_prefs();
     shell.build_cursor();
     shell.notify("Welcome to QuartzOS", "your desktop is ready");
     shell.notify("System", &format!("{cores} cores - {total_mib} MiB"));
@@ -374,6 +379,7 @@ impl Shell {
             dnd: false,
             power_arm: None,
             power_go: None,
+            prefs_saved: None,
             cc_pos: 0.0,
             lib_open: false,
             lib_pos: 0.0,
@@ -511,6 +517,56 @@ impl Shell {
         match self.ext.get(i).and_then(|e| e.as_ref()) {
             Some(e) => &e.title,
             None => APP_NAMES.get(i).copied().unwrap_or("Window"),
+        }
+    }
+
+    fn load_prefs(&mut self) {
+        let Some(raw) = crate::memfs::read(PREFS) else { return };
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let num = v.parse::<u32>().ok();
+            match k {
+                "accent" => {
+                    if let Ok(c) = u32::from_str_radix(v, 16) {
+                        self.accent = (((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8);
+                    }
+                }
+                "animations" => self.animations = v == "1",
+                "transitions" => self.transitions = v == "1",
+                "do_not_disturb" => self.dnd = v == "1",
+                "cursor_theme" => {
+                    if let Some(n) = num {
+                        self.cursor_theme = n.min(cursor::THEME_NAMES.len() as u32 - 1);
+                    }
+                }
+                "brightness" => {
+                    if let Some(n) = num {
+                        self.brightness = (n.clamp(30, 100) as f32) / 100.0;
+                    }
+                }
+                "volume" => {
+                    if let Some(n) = num {
+                        self.volume = (n.min(100) as f32) / 100.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.prefs_saved = Some((self.settings_now(), self.dnd));
+        crate::serial_println!("desktop: preferences loaded from {PREFS}");
+    }
+
+    fn save_prefs(&self) {
+        let s = self.settings_now();
+        let text = format!(
+            "# QuartzOS desktop preferences (written by the desktop)\naccent={:06x}\nanimations={}\ntransitions={}\ndo_not_disturb={}\ncursor_theme={}\nbrightness={}\nvolume={}\n",
+            s.accent, s.animations as u8, s.transitions as u8, self.dnd as u8, s.cursor_theme, s.brightness, s.volume
+        );
+        let _ = crate::memfs::mkdir("home/.config");
+        if let Err(e) = crate::memfs::write(PREFS, text.as_bytes(), false) {
+            crate::serial_println!("desktop: could not save preferences: {e:?}");
         }
     }
 
@@ -902,6 +958,12 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
+        // Keep preferences in home/ (and so on the data disk) as they change.
+        let cur = (self.settings_now(), self.dnd);
+        if self.prefs_saved != Some(cur) {
+            self.save_prefs();
+            self.prefs_saved = Some(cur);
+        }
         // An unconfirmed power button disarms after 4 s.
         if self.power_arm.is_some_and(|(_, t)| now.wrapping_sub(t) >= 4000) {
             self.power_arm = None;

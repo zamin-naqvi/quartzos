@@ -1,0 +1,8 @@
+{enter}
+{wait:2}
+{click:1155,27}
+{wait:1}
+{click:1030,190}
+{wait:1}
+{click:600,600}
+{wait:3}

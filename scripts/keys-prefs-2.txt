@@ -1,0 +1,5 @@
+{enter}
+{wait:2}
+cat home/.config/desktop.conf
+{enter}
+{wait:2}

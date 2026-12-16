@@ -130,7 +130,8 @@ impl App {
     }
 
     fn reload(&mut self) {
-        self.entries = fs::read_dir(&self.dir);
+        // Names starting with "." are configuration (e.g. home/.config): hidden.
+        self.entries = fs::read_dir(&self.dir).into_iter().filter(|e| !e.name.starts_with('.')).collect();
         if self.sel.is_some_and(|s| s >= self.entries.len()) {
             self.sel = None;
         }
