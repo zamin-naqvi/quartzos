@@ -24,7 +24,7 @@ VirtualBox VM. Results are read from the serial port, so runs are scriptable.
    Any failure panics the kernel with the reason, so a passing boot means all
    of them passed.
 
-2. **`selftest`** (user program; type `test` in the terminal): 56 checks.
+2. **`selftest`** (user program; type `test` in the terminal): 72 checks.
    - *System calls:* ABI version, sleep accuracy, unknown syscall, kernel / null
      / unmapped / overflowing / read-only pointers rejected, bogus handles.
    - *Memory:* `VM_MAP` zeroed and writable, unmap, refused mappings into
@@ -43,8 +43,20 @@ VirtualBox VM. Results are read from the serial port, so runs are scriptable.
      non-ELF errors, three CPU-bound processes running concurrently
      (overlapping time ranges), killing a running child, kill/wait permission
      checks, and 20 spawn/exit cycles with **zero** physical frames leaked.
+   - *ABI v2:* OBJECT_WAIT timeout / readiness index / peer close / bad
+     arguments; `home/` mkdir, write, append, read, list, recursive delete,
+     writes outside `home/`, path traversal and missing folders refused;
+     window protocol create + settings + close, undersized buffers refused.
+   - *Other languages:* the C program (argv, exit code, printf, heap, files)
+     and the C++ program (classes, virtual calls, templates, lambdas, global
+     constructors).
 
-3. **Interactive shell tour** (`scripts/keys-shell-tour.txt`): every built-in,
+3. **GUI apps** (QEMU, mouse-driven): `scripts/keys-gui.txt` opens Files,
+   Settings and Notes from the dock and types into Notes;
+   `keys-settings.txt` changes the accent and cursor theme live;
+   `keys-files.txt` exercises the shell file commands and the wheel.
+
+4. **Interactive shell tour** (`scripts/keys-shell-tour.txt`): every built-in,
    a program crash reported in the shell, background jobs, `ps`, an IPC client
    and server, Ctrl-C on a foreground program, an unknown command, `exit` and
    restarting the shell from the terminal.
@@ -82,7 +94,7 @@ Select-String build\vbox-serial.log -Pattern '^\[perf\]'   # desktop loop rate a
 VirtualBox 7.2 (4 vCPU, 1 GiB) and QEMU/KVM (q35, 4 vCPU, 1 GiB):
 
 - All kernel boot self-tests pass.
-- `selftest`: 56 passed, 0 failed, in both. Three consecutive runs in one boot
+- `selftest`: 72 passed, 0 failed, in both. Three consecutive runs in one boot
   (soak) also pass, with identical free memory before and after.
 - Shell tour: every command behaves as documented.
 - Desktop under load (three CPU-bound processes): the desktop loop keeps

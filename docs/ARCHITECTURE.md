@@ -188,6 +188,9 @@ The pieces, and where they live in `kernel/src/`:
 | `ipc.rs` | Channels, named ports, shared memory (see below). |
 | `interrupts.rs` | An exception in ring 3 terminates that process (recorded as `ExitStatus { kind: FAULT }`); an exception in ring 0 is still a kernel bug that halts. |
 | `terminal.rs` | The desktop terminal window: a VT-style emulator that runs `bin/shell` and talks to it over a channel. |
+| `memfs.rs` | Writable in-memory `home/` filesystem (session-only until there is a disk driver). |
+| `desktop.rs` (window server) | Serves the window protocol on port `quartz.window`: program windows are shared-memory buffers composited with the same frosted chrome, shadows and animations as the built-in windows; input goes to the window under the pointer / with focus; settings are broadcast to all clients. |
+| `cursor.rs` | Pointer sprites (arrow, hand, I-beam) rendered once per theme: AA shape, outline, soft shadow. |
 
 **Life of a process.** `SPAWN` resolves a boot-image path, validates the ELF,
 builds a fresh address space, maps each segment with its own permissions,
@@ -226,16 +229,46 @@ objects it holds a handle to.
 - *GPU work* later fits the same model: command buffers in shared memory,
   submission over a channel.
 
+## Graphical apps (window protocol)
+
+The compositor still runs inside the kernel (in the desktop thread), but apps
+no longer do: Files, Notes and Settings are ordinary user processes.
+
+1. The app connects to `quartz.window`, creates a shared-memory buffer and
+   sends `CREATE` with the buffer's handle attached.
+2. It draws into the buffer with `libquartz::gui` and sends `PRESENT`.
+3. The desktop reads the buffer straight from the shared frames when it
+   composites, so presenting costs one small message, not a copy.
+4. Input arrives as messages; the app blocks in `OBJECT_WAIT` between events,
+   so an idle app uses no CPU.
+
+Animations follow the desktop's settings. **Shared-element transitions**: a
+window grows out of the dock or App Library icon that launched it and flies
+back into its dock icon when closed; inside apps, elements move between views
+(the Files folder icon flies into the header, a file tile grows into the
+preview, the Settings highlight slides between rows). One switch in Settings
+(or the sparkle button in Files) turns them off; turning off "Animations"
+disables all motion.
+
+Moving the compositor itself out of the kernel is the next step of this
+design (see ROADMAP): the protocol is already the boundary.
+
 **Current limits** (each is a planned extension, not a hidden shortcut):
 
 - One thread per process.
 - Processes run only on the boot CPU; the other cores are online but idle.
   Going multicore needs per-CPU data (`swapgs`), per-CPU run queues and IPIs.
 - No demand paging: all memory is mapped eagerly.
-- Programs come only from the read-only boot image (no disk, no VFS yet).
-- The desktop shell and its built-in apps still run in the kernel.
+- Programs come only from the read-only boot image; user files live in RAM
+  (`home/`) and are lost at reboot (no disk driver or VFS yet).
+- The compositor, the Terminal emulator and the Monitor/Calculator/Clock
+  windows still run in the kernel; Files, Notes and Settings are processes.
+- Program windows have a fixed size (no resize/maximize yet).
 - No users or permissions beyond the handle model and ancestor-only `KILL`.
 - SMEP/SMAP are not enabled yet; user pointers are validated in software.
+- No GPU driver: compositing is done by the CPU into the UEFI framebuffer.
+- Windows `.exe` programs can't run: that needs a PE loader plus a Win32
+  compatibility layer (what Wine is), which is a separate multi-year project.
 
 ## Coding standards
 

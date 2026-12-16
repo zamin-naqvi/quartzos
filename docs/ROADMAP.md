@@ -106,30 +106,58 @@ Implemented and tested (see [TESTING.md](TESTING.md)):
 - ✅ Desktop Monitor shows real processes and measured CPU share; Files browses
   the boot image.
 
+Added in ABI v2:
+
+- ✅ `OBJECT_WAIT`: block on up to 32 channels/ports with a timeout. The
+  shell, `echod` and every GUI app block instead of polling.
+- ✅ Writable `home/` filesystem (in RAM until there is a disk driver):
+  mkdir, write, append, delete; shell `mkdir/touch/write/rm`.
+- ✅ Window protocol: GUI programs are separate processes that draw into
+  shared memory; the desktop composites them and routes input to them.
+- ✅ Rust GUI SDK (`libquartz::gui`) and three real apps as processes:
+  **Files**, **Notes**, **Settings**.
+- ✅ C/C++ SDK (`sdk/c`): header, crt0, libc subset, C++ runtime; C and C++
+  example programs in the boot image.
+- ✅ Mouse wheel (IntelliMouse) forwarded to apps.
+- ✅ Kernel watchdog reports a kernel thread stuck for 2 s with its RIP.
+
 Not done yet:
 
 - ⬜ Threads inside a process (one thread per process today).
 - ⬜ Processes on more than one core.
 - ⬜ Demand paging, copy-on-write, memory-mapped files.
-- ⬜ Waiting on several objects at once (the shell polls its jobs).
-- ⬜ C/C++ SDK and libc.
+- ⬜ Waiting on process exit directly (the shell watches the child's console
+  channel and checks with a non-blocking `WAIT`).
+- ⬜ Full libc (stdio `FILE*`, locale, floating-point printf) and a C++
+  standard library; exceptions/RTTI.
 - ⬜ SMEP/SMAP hardware enforcement of the user/kernel boundary.
 - ⬜ User accounts and per-service permissions on ports.
 
-**Deliverable met:** independent, isolated user processes that communicate.
+**Deliverable met:** independent, isolated user processes that communicate,
+including graphical apps.
 
 ### Next, in order
 
-1. **Wait on multiple objects** (`object_wait` over channels, ports, process
-   exit), so servers and the shell block instead of polling.
-2. **Threads** within a process, plus futex-style user synchronization.
-3. **Userspace compositor service**: a `compositor` port; apps send a
-   shared-memory window buffer and damage rectangles; move the desktop out of
-   the kernel piece by piece, starting with the Terminal.
-4. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs).
-5. **C SDK**: header generated from `quartz_abi`, syscall stubs, a small libc.
-6. Then Phase 8 drivers (PCI, xHCI/USB HID for real hardware, AHCI/NVMe) and
-   Phase 9 storage/VFS.
+1. **Threads** within a process, plus futex-style user synchronization.
+2. **Userspace compositor**: move compositing out of the desktop thread into a
+   `compositor` process (the window protocol is already the boundary), then
+   the Terminal emulator and the remaining built-in apps.
+3. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs); then
+   the compositor can render on several cores.
+4. **Window resizing** in the protocol (new buffer on resize).
+5. Phase 8 drivers: PCI enumeration, xHCI + USB HID (needed to use a real PC
+   booted from a USB stick, which has no PS/2), AHCI/NVMe.
+6. Phase 9: block devices, a real filesystem, `home/` persisted to disk.
+7. GPU: virtio-gpu first (QEMU), then VMware SVGA (VirtualBox).
+
+### Out of scope for now (explicitly)
+
+- **Running Windows `.exe` programs.** That needs a PE loader and a
+  reimplementation of the Win32 API (Wine is ~20 years of work). Not planned
+  before QuartzOS has its own complete userspace.
+- **Qt/QML.** Needs threads, a full libc and C++ standard library, and an
+  OpenGL/Vulkan driver for Qt Quick's GPU features. Revisit after items 1, 3
+  and 7 above and a libc port (e.g. a newlib or musl port).
 
 ## ⬜ Phase 8 — Hardware abstraction and drivers
 

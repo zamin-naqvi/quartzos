@@ -69,7 +69,10 @@ KVM=1 ./scripts/run.sh      # enable KVM acceleration
 its own address space, talking to the kernel through a documented syscall ABI
 ([docs/ABI.md](docs/ABI.md)) and to each other through channels, named ports
 and shared memory. The desktop Terminal runs `bin/shell` as a user process.
-Type `test` in it to run the 56-check self-test suite; see
+Graphical apps (Files, Notes, Settings) are separate processes too, using
+the window protocol; programs can be written in Rust (`user/libquartz`) or
+C/C++ (`sdk/c`). Type `test` in the terminal to run the 72-check self-test
+suite; see
 [docs/TESTING.md](docs/TESTING.md). User programs live in [`user/`](user)
 (Rust SDK: `user/libquartz`).
 

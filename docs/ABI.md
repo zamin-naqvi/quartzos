@@ -1,4 +1,4 @@
-# QuartzOS Application Binary Interface — version 1
+# QuartzOS Application Binary Interface — version 2
 
 This is the contract between the kernel and user programs. The Rust
 definitions live in [`abi/src/lib.rs`](../abi/src/lib.rs) (crate `quartz_abi`),
@@ -12,7 +12,9 @@ crate ever disagree, the crate is the truth and this document has a bug.
 2. New functionality gets **new syscall numbers**. Structs only ever grow by
    **appending** fields; the kernel never writes more bytes than the documented
    size of the version a program was built for.
-3. `ABI_VERSION` (currently **1**) increases with every addition. Programs can
+3. `ABI_VERSION` (currently **2**) increases with every addition. v2 added
+   `OBJECT_WAIT`, the writable `home/` filesystem calls, and the window
+   protocol; every v1 call is unchanged. Programs can
    read it from `SYS_INFO` and refuse to run on an older kernel.
 4. Every program runs under the same rules; there is no private syscall that
    only "system" programs may use. Privilege comes from **handles** (see IPC).
@@ -147,14 +149,54 @@ most 256 open at once. A channel end closes when the **last** handle to it
 closes (duplicates share it). Messages queued for a closed end are dropped,
 including any handles they carry.
 
-### Boot filesystem
-
-Until the VFS exists (Phase 9), the only files are those in the boot image.
+### Waiting (v2)
 
 | nr | name | arguments | returns |
 |---:|------|-----------|---------|
-| 40 | `BOOTFS_LIST` | `buf, cap` | total length of a newline-separated path list; copies up to `cap` bytes |
-| 41 | `BOOTFS_READ` | `path_ptr, path_len, buf, cap, offset` | bytes read (≤ 1 MiB per call); with `cap == 0`, the file size |
+| 30 | `OBJECT_WAIT` | `handles_ptr, count (1..=32), timeout_ms` | index of a ready handle. A channel is ready when a message is queued or its peer closed; a port when a connection is pending. `timeout_ms = u64::MAX` waits forever, `0` polls; on timeout returns `WouldBlock`. Shared-memory handles are `WrongHandleType`. |
+
+### Files
+
+There is no disk driver or VFS yet (Phases 8–9). Two stores are visible:
+
+- the **boot image** (read-only): programs in `bin/` and a few text files;
+- **`home/`** (read/write, v2): kept in RAM for the session, lost at reboot.
+  It starts with `Documents`, `Downloads`, `Pictures` and `Desktop`. Paths are
+  case-sensitive, at most 255 bytes, with no empty, `.` or `..` components.
+  Files are at most 4 MiB; all of `home/` at most 64 MiB.
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 40 | `FS_LIST` (v1: `BOOTFS_LIST`) | `buf, cap` | total length of a newline-separated list of every path; copies up to `cap` bytes. `home/` directories end with `/`. |
+| 41 | `FS_READ` (v1: `BOOTFS_READ`) | `path_ptr, path_len, buf, cap, offset` | bytes read (≤ 1 MiB per call); with `cap == 0`, the file size |
+| 42 | `FS_WRITE` (v2) | `path_ptr, path_len, data_ptr, data_len, flags` | 0. Create or replace a file under `home/` (`flags` bit 0 `FS_APPEND`). Outside `home/`: `PermissionDenied`; missing parent folder: `NotFound`. |
+| 43 | `FS_DELETE` (v2) | `path_ptr, path_len` | 0. Deletes a file, or a folder with everything in it. `home/` itself can't be deleted. |
+| 44 | `FS_MKDIR` (v2) | `path_ptr, path_len` | 0. Parent must exist. |
+
+## Window protocol (v2)
+
+Graphical programs talk to the desktop over a channel connected to the port
+`quartz.window`. Every message starts with a little-endian `u32` opcode; all
+fields are `u32` (coordinates are `i32` stored in the same bits). Right after
+connecting, the desktop sends `SETTINGS`, and again on every change.
+
+| opcode | direction | fields | meaning |
+|-------:|-----------|--------|---------|
+| 1 `CREATE` | app → desktop | `w, h, flags(0), title…` + attached shared-memory handle | Open a window whose content is the `w`×`h` pixel buffer in the shared memory (`u32` per pixel, `0x00RRGGBB`, row-major). `w, h ≤ 1600`; a buffer smaller than `w*h*4` is refused (no reply). |
+| 2 `PRESENT` | app → desktop | `id` | The buffer changed; redraw. |
+| 3 `TITLE` | app → desktop | `id, title…` | |
+| 4 `CURSOR` | app → desktop | `id, shape` | Pointer over the content: 0 arrow, 1 hand, 2 text. |
+| 5 `CLOSE` | app → desktop | `id` | Close (animated). |
+| 6 `GET_SETTINGS` | app → desktop | — | Reply: `SETTINGS`. |
+| 7 `SET_SETTING` | app → desktop | `key, value` | Change a desktop setting (the Settings app): 1 accent (`0xRRGGBB`), 2 animations, 3 shared-element transitions, 4 cursor theme (0–2), 5 brightness (30–100), 6 volume (0–100). |
+| 100 `CREATED` | desktop → app | `id` | |
+| 101 `MOUSE` | desktop → app | `id, kind, x, y, extra` | Content coordinates. `kind`: 0 move (`extra` = button held), 1 down, 2 up, 3 leave, 4 wheel (`extra` = notches, positive towards the user). After a press, moves and the release go to the same window even outside it. |
+| 102 `KEY` | desktop → app | `id, byte` | Console-protocol bytes (see below) for the focused window. |
+| 104 `CLOSE_REQUESTED` | desktop → app | `id` | The user clicked the close button; the app decides (e.g. ask to save). |
+| 105 `SETTINGS` | desktop → app | `accent, animations, transitions, cursor_theme, brightness, volume, wallpaper` | |
+
+Windows of a disconnected client close automatically. Window ids are only
+meaningful on the channel that created them.
 
 ## Structures
 
@@ -207,8 +249,22 @@ by the terminal or by the shell.
 ## SDKs
 
 - **Rust:** [`user/libquartz`](../user/libquartz) — entry macro, heap, typed
-  wrappers for every call above, `Channel`/`Port`/`Shm`, console I/O,
-  `print!`/`println!`.
-- **C/C++:** not yet. It will be a header generated from `quartz_abi` plus a
-  small libc; the calling convention above was chosen so a C stub is a few
-  lines of assembly per arity.
+  wrappers for every call above, `Channel`/`Port`/`Shm`, `ipc::wait`, files
+  (`fs::read_dir`, `write`, `mkdir`, …), console I/O, `print!`/`println!`, and
+  `gui`: windows over the window protocol, a canvas (anti-aliased rounded
+  rects, Inter text, Phosphor icons), tweens, and widgets (buttons, toggles,
+  sliders, list rows, text fields).
+- **C/C++:** [`sdk/c`](../sdk/c) — `quartz.h` (every syscall as an inline
+  function), `crt0`, and a small libc (`printf`/`snprintf` to the console,
+  `malloc`/`free`/`realloc`, string functions, `read_file`/`write_file`,
+  `exit`), plus a freestanding C++ runtime (`new`/`delete`, global
+  constructors; no exceptions or RTTI). Build with clang:
+
+  ```
+  clang --target=x86_64-unknown-none-elf -ffreestanding -nostdlib -fno-pic \
+        -mno-red-zone -O2 -Isdk/c/include -c app.c -o app.o
+  ld.lld -static -nostdlib --no-pie -T user/linker.ld \
+        sdk/c/out/lib/crt0.o app.o sdk/c/out/lib/libquartz-c.a -o app
+  ```
+
+  `sdk/c/examples/chello.c` and `cxxdemo.cpp` ship in the boot image.
