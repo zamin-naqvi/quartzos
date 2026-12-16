@@ -1,4 +1,4 @@
-//! Raw system calls (ABI v1). Prefer the typed wrappers in the other modules.
+//! Raw system calls. Prefer the typed wrappers in the other modules.
 
 use core::arch::asm;
 

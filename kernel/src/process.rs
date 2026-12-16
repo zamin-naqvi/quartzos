@@ -91,7 +91,15 @@ impl HandleTable {
 struct Process {
     ppid: u64,
     name: String,
+    /// Main thread (reported by PROC_LIST).
     tid: Tid,
+    /// Every live thread, the main one included.
+    threads: Vec<Tid>,
+    /// Set by the first thread that ends the process; the teardown runs when
+    /// the last thread has left.
+    pending_exit: Option<ExitStatus>,
+    /// CPU ticks of threads that already ended.
+    dead_ticks: u64,
     aspace: Option<AddressSpace>,
     handles: HandleTable,
     exit: Option<ExitStatus>,
@@ -230,6 +238,9 @@ pub fn spawn(path: &str, args: &[&[u8]], bootstrap: Option<Object>, parent: u64)
                 ppid: parent,
                 name,
                 tid: 0,
+                threads: Vec::new(),
+                pending_exit: None,
+                dead_ticks: 0,
                 aspace: Some(aspace),
                 handles,
                 exit: None,
@@ -245,6 +256,7 @@ pub fn spawn(path: &str, args: &[&[u8]], bootstrap: Option<Object>, parent: u64)
         Some(tid) => {
             if let Some(p) = TABLE.lock().procs.get_mut(&pid) {
                 p.tid = tid;
+                p.threads.push(tid);
             }
             serial_println!("proc: spawned pid {} '{}' (parent {}, entry {:#x})", pid, full, parent, img.entry);
             Ok(pid)
@@ -259,13 +271,119 @@ pub fn spawn(path: &str, args: &[&[u8]], bootstrap: Option<Object>, parent: u64)
 
 // -------------------------------------------------------------- termination
 
+fn log_exit(pid: u64, how: Exit) {
+    match how {
+        Exit::Code(c) => serial_println!("proc: pid {} exited with code {}", pid, c),
+        Exit::Fault { vector, addr } => {
+            serial_println!("proc: pid {} killed by exception {} at {:#x}", pid, vector, addr)
+        }
+        Exit::Killed => serial_println!("proc: pid {} killed", pid),
+    }
+}
+
+/// End the calling thread only (THREAD_EXIT). The last thread ending ends the
+/// process with `code`.
+pub fn thread_exit(code: i32) -> ! {
+    let pid = sched::current_pid();
+    let me = sched::current_tid();
+    // Interrupts stay off from here until the thread is gone: once it has left
+    // `threads`, the last thread may free the address space, so this one must
+    // not be preempted while still running on that CR3.
+    let irq = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    let last = {
+        let mut t = TABLE.lock();
+        let p = t.procs.get_mut(&pid).expect("current process missing");
+        if p.threads.len() > 1 && p.pending_exit.is_none() {
+            p.threads.retain(|&x| x != me);
+            p.dead_ticks += sched::thread_state(me).map_or(0, |s| s.1);
+            false
+        } else {
+            true
+        }
+    };
+    if last {
+        if irq {
+            x86_64::instructions::interrupts::enable();
+        }
+        exit_current(Exit::Code(code));
+    }
+    unsafe { aspace::switch_to(vmm::kernel_pml4()) };
+    sched::set_current_cr3(vmm::kernel_pml4());
+    sched::exit_current();
+}
+
+/// Start another thread in process `pid`.
+pub fn thread_create(pid: u64, entry: u64, stack: u64, arg: u64) -> Result<u64, Error> {
+    let ok_addr = |a: u64| a >= layout::IMAGE_MIN && a < layout::USER_TOP;
+    if !ok_addr(entry) || !ok_addr(stack) || stack & 0xf != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let cr3 = with_proc(pid, |p| {
+        if p.pending_exit.is_some() {
+            return Err(Error::NoSuchProcess);
+        }
+        if p.threads.len() >= quartz_abi::MAX_THREADS {
+            return Err(Error::LimitReached);
+        }
+        Ok(p.aspace.as_ref().ok_or(Error::NoSuchProcess)?.pml4())
+    })?;
+    let tid = sched::spawn_user(pid, cr3, entry, stack, [arg, 0, 0]).ok_or(Error::NoMemory)?;
+    let mut t = TABLE.lock();
+    match t.procs.get_mut(&pid) {
+        Some(p) if p.pending_exit.is_none() => {
+            p.threads.push(tid);
+            Ok(tid)
+        }
+        _ => {
+            drop(t);
+            sched::request_kill(tid); // raced with process exit: let it die at once
+            Err(Error::NoSuchProcess)
+        }
+    }
+}
+
 /// Terminate the running process. Never returns.
+///
+/// With several threads, the first caller records the reason and asks every
+/// other thread to stop; each one leaves at its next safe point and calls this
+/// again. Only the last one tears the process down, so the address space is
+/// never freed while another thread of the process might still use it.
 pub fn exit_current(how: Exit) -> ! {
     let pid = sched::current_pid();
     if pid == 0 {
         panic!("kernel thread called process exit");
     }
-    let status = how.status();
+    let me = sched::current_tid();
+    // See `thread_exit`: no preemption between leaving `threads` and dying.
+    let irq = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    let (last, others) = {
+        let mut t = TABLE.lock();
+        let p = t.procs.get_mut(&pid).expect("current process missing");
+        let first = p.pending_exit.is_none();
+        if first {
+            p.pending_exit = Some(how.status());
+        }
+        p.threads.retain(|&x| x != me);
+        p.dead_ticks += sched::thread_state(me).map_or(0, |s| s.1);
+        let others = if first { p.threads.clone() } else { Vec::new() };
+        if first {
+            log_exit(pid, how);
+        }
+        (p.threads.is_empty(), others)
+    };
+    for tid in others {
+        sched::request_kill(tid);
+    }
+    if !last {
+        unsafe { aspace::switch_to(vmm::kernel_pml4()) };
+        sched::set_current_cr3(vmm::kernel_pml4());
+        sched::exit_current();
+    }
+    if irq {
+        x86_64::instructions::interrupts::enable();
+    }
 
     // Detach everything under the lock, then drop it outside: closing handles
     // can wake other threads, and freeing the address space takes the PMM lock.
@@ -278,7 +396,7 @@ pub fn exit_current(how: Exit) -> ! {
             let p = t.procs.get_mut(&pid).expect("current process missing");
             ppid = p.ppid;
             auto_reap = p.auto_reap;
-            p.exit = Some(status);
+            p.exit = p.pending_exit;
             taken = (p.aspace.take(), core::mem::replace(&mut p.handles, HandleTable::new()), core::mem::take(&mut p.waiters));
         }
         // Re-parent children to the kernel; collect the ones already dead.
@@ -312,13 +430,7 @@ pub fn exit_current(how: Exit) -> ! {
         (taken.0, taken.1, taken.2, orphaned)
     };
 
-    match how {
-        Exit::Code(c) => serial_println!("proc: pid {} exited with code {}", pid, c),
-        Exit::Fault { vector, addr } => {
-            serial_println!("proc: pid {} killed by exception {} at {:#x}", pid, vector, addr)
-        }
-        Exit::Killed => serial_println!("proc: pid {} killed", pid),
-    }
+    crate::futex::forget_process(pid);
 
     // Leave the process's address space before freeing it.
     unsafe { aspace::switch_to(vmm::kernel_pml4()) };
@@ -352,7 +464,7 @@ fn is_ancestor(t: &Table, ancestor: u64, mut pid: u64) -> bool {
 
 /// Terminate a descendant of `caller`.
 pub fn kill(caller: u64, pid: u64) -> Result<(), Error> {
-    let tid = {
+    let tids = {
         let t = TABLE.lock();
         let p = t.procs.get(&pid).ok_or(Error::NoSuchProcess)?;
         if p.exit.is_some() {
@@ -361,9 +473,11 @@ pub fn kill(caller: u64, pid: u64) -> Result<(), Error> {
         if pid == caller || !is_ancestor(&t, caller, pid) {
             return Err(Error::PermissionDenied);
         }
-        p.tid
+        p.threads.clone()
     };
-    sched::request_kill(tid);
+    for tid in tids {
+        sched::request_kill(tid);
+    }
     Ok(())
 }
 
@@ -492,19 +606,31 @@ pub fn shm_map(pid: u64, h: u64) -> Result<(u64, u64), Error> {
 // ---------------------------------------------------------- introspection
 
 pub fn list() -> Vec<ProcInfo> {
-    let snapshot: Vec<(u64, u64, String, Tid, usize, bool)> = {
+    let snapshot: Vec<(u64, u64, String, Tid, Vec<Tid>, u64, usize, bool)> = {
         let t = TABLE.lock();
         t.procs
             .iter()
             .map(|(&pid, p)| {
-                (pid, p.ppid, p.name.clone(), p.tid, p.aspace.as_ref().map_or(0, |a| a.pages()), p.exit.is_some())
+                (
+                    pid,
+                    p.ppid,
+                    p.name.clone(),
+                    p.tid,
+                    p.threads.clone(),
+                    p.dead_ticks,
+                    p.aspace.as_ref().map_or(0, |a| a.pages()),
+                    p.exit.is_some(),
+                )
             })
             .collect()
     };
     snapshot
         .into_iter()
-        .map(|(pid, ppid, name, tid, pages, exited)| {
-            let (st, ticks) = sched::thread_state(tid).unwrap_or((State::Dead, 0));
+        .map(|(pid, ppid, name, tid, threads, dead_ticks, pages, exited)| {
+            // The main thread may have left while others still run.
+            let lead = if threads.contains(&tid) { tid } else { threads.first().copied().unwrap_or(tid) };
+            let st = sched::thread_state(lead).map_or(State::Dead, |s| s.0);
+            let ticks = dead_ticks + threads.iter().filter_map(|&t| sched::thread_state(t)).map(|s| s.1).sum::<u64>();
             let state = if exited {
                 pstate::EXITED
             } else {
@@ -520,6 +646,7 @@ pub fn list() -> Vec<ProcInfo> {
             info.pid = pid;
             info.ppid = ppid;
             info.state = state;
+            info.threads = threads.len() as u32;
             info.cpu_ticks = ticks;
             info.mem_pages = pages as u64;
             let n = name.len().min(31);

@@ -1,7 +1,8 @@
 //! libquartz: the QuartzOS Rust SDK.
 //!
-//! Provides the process entry point, a heap (`alloc` works), typed wrappers
-//! for every ABI v1 system call, IPC types, and console I/O.
+//! Provides the process entry point, a thread-safe heap (`alloc` works),
+//! typed wrappers for the system calls, IPC types, console I/O, files,
+//! threads and futex-based locks, and a GUI toolkit.
 //!
 //! ```ignore
 //! #![no_std]
@@ -25,13 +26,16 @@ pub mod io;
 pub mod ipc;
 pub mod mem;
 pub mod process;
+pub mod sync;
 pub mod sys;
+pub mod thread;
 
 pub use quartz_abi as abi;
 
 pub mod prelude {
     pub use crate::ipc::{Channel, Handle, Port, Shm};
-    pub use crate::{print, println, process, Args};
+    pub use crate::sync::{Condvar, Mutex};
+    pub use crate::{print, println, process, thread, Args};
     pub use alloc::boxed::Box;
     pub use alloc::format;
     pub use alloc::string::{String, ToString};

@@ -22,6 +22,7 @@ mod desktop;
 mod elf;
 mod font;
 mod framebuffer;
+mod futex;
 mod gdt;
 mod gfx;
 mod heap;

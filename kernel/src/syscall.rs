@@ -128,7 +128,11 @@ pub fn init() {
 
 /// Check that `[ptr, ptr+len)` is user memory mapped in the current address
 /// space (and writable, if `write`).
-fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
+///
+/// With threads, another thread of the process could unmap the range between
+/// the check and the access, so every check-then-access runs with interrupts
+/// off (user threads are scheduled on one CPU, so nothing else runs).
+pub(crate) fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
     if len == 0 {
         return Ok(());
     }
@@ -152,20 +156,25 @@ fn copy_in(ptr: u64, len: u64, limit: usize) -> Result<Vec<u8>, Error> {
     if len as usize > limit {
         return Err(Error::TooLarge);
     }
-    check_user(ptr, len, false)?;
     let mut v = vec![0u8; len as usize];
-    if len > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, v.as_mut_ptr(), len as usize) };
-    }
+    crate::sync::without_interrupts(|| {
+        check_user(ptr, len, false)?;
+        if len > 0 {
+            unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, v.as_mut_ptr(), len as usize) };
+        }
+        Ok(())
+    })?;
     Ok(v)
 }
 
 fn copy_out(ptr: u64, data: &[u8]) -> Result<(), Error> {
-    check_user(ptr, data.len() as u64, true)?;
-    if !data.is_empty() {
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
-    }
-    Ok(())
+    crate::sync::without_interrupts(|| {
+        check_user(ptr, data.len() as u64, true)?;
+        if !data.is_empty() {
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
+        }
+        Ok(())
+    })
 }
 
 fn copy_out_struct<T: Copy>(ptr: u64, v: &T) -> Result<(), Error> {
@@ -321,6 +330,20 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
         }
         nr::VM_MAP => process::vm_map(sched::current_pid(), a[0], a[1], a[2]),
         nr::VM_UNMAP => process::vm_unmap(sched::current_pid(), a[0], a[1]).map(|n| n as u64),
+        nr::THREAD_CREATE => process::thread_create(sched::current_pid(), a[0], a[1], a[2]),
+        nr::THREAD_EXIT => process::thread_exit(a[0] as i32),
+        nr::FUTEX_WAIT => {
+            if a[0] & 3 != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            crate::futex::wait(sched::current_pid(), a[0], a[1] as u32, a[2])
+        }
+        nr::FUTEX_WAKE => {
+            if a[0] & 3 != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            Ok(crate::futex::wake(sched::current_pid(), a[0], a[1]))
+        }
         nr::CHANNEL_CREATE => {
             check_user(a[0], 16, true)?;
             let (x, y) = crate::ipc::channel_pair();

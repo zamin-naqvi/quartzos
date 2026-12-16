@@ -8,6 +8,10 @@
 //! Helper modes used by the tests themselves:
 //!   selftest child-shm     receive a shared-memory handle, verify, reply
 //!   selftest child-echo    echo messages on the bootstrap channel
+//!   selftest child-thr-ret     main returns 7 while a thread still sleeps
+//!   selftest child-thr-last    main thread leaves first; last thread exits 9
+//!   selftest child-thr-fault   a second thread dereferences null
+//!   selftest child-thr-park    threads park on a futex forever (to be killed)
 
 #![no_std]
 #![no_main]
@@ -15,7 +19,12 @@
 use libquartz::abi::{exit_kind, layout, nr, Error, ExitStatus, CHANNEL_QUEUE_DEPTH, MAX_HANDLES, MAX_MESSAGE};
 use libquartz::ipc::Handle;
 use libquartz::prelude::*;
+use libquartz::sync::{futex_wait, futex_wake};
 use libquartz::{bootstrap_raw, fs, mem, sys};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+extern crate alloc;
 
 libquartz::entry!(main);
 
@@ -46,6 +55,10 @@ fn main(args: Args) -> i32 {
     match args.get(1) {
         Some("child-shm") => return child_shm(),
         Some("child-echo") => return child_echo(),
+        Some("child-thr-ret") => return child_thr_ret(),
+        Some("child-thr-last") => child_thr_last(),
+        Some("child-thr-fault") => return child_thr_fault(),
+        Some("child-thr-park") => return child_thr_park(),
         _ => {}
     }
     let t0 = process::clock_ms();
@@ -57,6 +70,7 @@ fn main(args: Args) -> i32 {
     ipc(&mut t);
     processes(&mut t);
     abi_v2(&mut t);
+    abi_v3(&mut t);
     let dt = process::clock_ms() - t0;
     let summary = format!("{} passed, {} failed ({} ms)", t.pass, t.fail, dt);
     if t.fail == 0 {
@@ -77,7 +91,8 @@ fn raw(n: u64, a: [u64; 5]) -> Result<u64, Error> {
 fn abi_v2(t: &mut T) {
     use libquartz::abi::win;
     t.section("ABI v2: wait, files, windows");
-    t.check("SYS_INFO reports ABI v2", process::sys_info().abi_version == 2, "");
+    let v = process::sys_info().abi_version;
+    t.check("SYS_INFO reports ABI v2 or later", v >= 2, &format!("got {v}"));
 
     // OBJECT_WAIT: timeout, then readiness, then the right index.
     if let (Ok((a, b)), Ok((c, d))) = (Channel::pair(), Channel::pair()) {
@@ -186,6 +201,14 @@ fn abi_v2(t: &mut T) {
                 &out,
             ),
             Err(e) => t.check("C++ program runs", false, e.name()),
+        }
+        match run_quiet("cthreads", &[]) {
+            Ok((st, out)) => t.check(
+                "C program: threads, mutex and condition variable",
+                st.code == 0 && out.contains("counter: ok 40000") && out.contains("condvar: ok 125250"),
+                &out,
+            ),
+            Err(e) => t.check("C threads program runs", false, e.name()),
         }
     }
 }
@@ -588,6 +611,279 @@ fn processes(t: &mut T) {
     t.check("20 spawn/exit cycles succeed", all_ok, "");
     t.check(
         "no physical memory leaked across 20 process lifetimes",
+        free1 == free0,
+        &format!("free before {} KiB, after {} KiB", free0 / 1024, free1 / 1024),
+    );
+}
+
+// -------------------------------------------------------------------- ABI v3
+
+fn child_thr_ret() -> i32 {
+    let _ = thread::spawn(|| process::sleep_ms(60_000));
+    process::sleep_ms(10);
+    7
+}
+
+fn child_thr_last() -> ! {
+    let _ = thread::spawn(|| {
+        process::sleep_ms(40);
+        thread::exit(9)
+    });
+    thread::exit(0)
+}
+
+fn child_thr_fault() -> i32 {
+    if let Ok(h) = thread::spawn(|| unsafe { core::ptr::read_volatile(core::ptr::null::<u64>()) }) {
+        let _ = h.join();
+    }
+    0
+}
+
+fn child_thr_park() -> i32 {
+    static PARK: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..3 {
+        let _ = thread::spawn(|| loop {
+            let _ = futex_wait(&PARK, 0, None);
+        });
+    }
+    let _ = thread::spawn(|| loop {
+        core::hint::spin_loop();
+    });
+    loop {
+        let _ = futex_wait(&PARK, 0, None);
+    }
+}
+
+fn my_pages() -> u64 {
+    let me = process::getpid();
+    process::proc_list().iter().find(|p| p.pid == me).map_or(0, |p| p.mem_pages)
+}
+
+fn abi_v3(t: &mut T) {
+    use libquartz::abi::MAX_THREADS;
+    t.section("ABI v3: threads and futexes");
+    let v = process::sys_info().abi_version;
+    t.check("SYS_INFO reports ABI v3", v == 3, &format!("got {v}"));
+
+    let r = thread::spawn(|| 6 * 7).map(|h| h.join());
+    t.check("spawn + join returns the thread's value", r == Ok(42), &format!("{r:?}"));
+
+    // Shared counter: the lock must make 8 x 5000 increments exact. Yielding
+    // with the lock held forces the contended (futex) path.
+    let counter = Arc::new(Mutex::new(0u64));
+    let mut hs = Vec::new();
+    for _ in 0..8 {
+        let c = counter.clone();
+        if let Ok(h) = thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+            for i in 0..5000 {
+                let mut g = c.lock();
+                *g += 1;
+                if i % 500 == 0 {
+                    thread::yield_now();
+                }
+            }
+        }) {
+            hs.push(h);
+        }
+    }
+    let n = hs.len();
+    for h in hs {
+        h.join();
+    }
+    let total = *counter.lock();
+    t.check("8 threads x 5000 locked increments = 40000", n == 8 && total == 40000, &format!("{n} threads, total {total}"));
+
+    // Heap from many threads at once.
+    let mut hs = Vec::new();
+    for k in 0..4u32 {
+        if let Ok(h) = thread::spawn(move || {
+            let mut ok = true;
+            for i in 0..400u32 {
+                let v: Vec<u32> = (0..(i % 97 + 1)).map(|x| x ^ k).collect();
+                ok &= v.iter().enumerate().all(|(j, &x)| x == j as u32 ^ k);
+                if i % 50 == 0 {
+                    thread::yield_now();
+                }
+            }
+            ok
+        }) {
+            hs.push(h);
+        }
+    }
+    let all = hs.len() == 4 && hs.into_iter().all(|h| h.join());
+    t.check("4 threads allocate and free concurrently", all, "");
+
+    // Condvar: producer/consumer queue.
+    let q = Arc::new((Mutex::new((Vec::<u32>::new(), false)), Condvar::new()));
+    let q2 = q.clone();
+    let consumer = thread::spawn(move || {
+        let (m, cv) = &*q2;
+        let mut sum = 0u64;
+        let mut g = m.lock();
+        loop {
+            while let Some(x) = g.0.pop() {
+                sum += x as u64;
+            }
+            if g.1 {
+                return sum;
+            }
+            g = cv.wait(g);
+        }
+    });
+    for i in 1..=200u32 {
+        let (m, cv) = &*q;
+        m.lock().0.push(i);
+        cv.notify_one();
+        if i % 40 == 0 {
+            process::sleep_ms(1);
+        }
+    }
+    {
+        let (m, cv) = &*q;
+        m.lock().1 = true;
+        cv.notify_all();
+    }
+    let sum = consumer.map(|h| h.join());
+    t.check("Condvar producer/consumer delivers everything", sum == Ok(20100), &format!("{sum:?}"));
+
+    // Futex edge cases.
+    let word = AtomicU32::new(0);
+    let r = futex_wait(&word, 1, Some(10));
+    t.check("FUTEX_WAIT with a changed value -> WouldBlock", r == Err(Error::WouldBlock), &format!("{r:?}"));
+    let t0 = process::clock_ms();
+    let r = futex_wait(&word, 0, Some(30));
+    let dt = process::clock_ms() - t0;
+    t.check("FUTEX_WAIT times out", r == Ok(false) && (30..200).contains(&dt), &format!("{r:?} after {dt} ms"));
+    let a = word.as_ptr() as u64;
+    let r = raw(nr::FUTEX_WAIT, [a + 1, 0, 10, 0, 0]);
+    t.check("FUTEX_WAIT unaligned -> InvalidArgument", r == Err(Error::InvalidArgument), &format!("{r:?}"));
+    let r = raw(nr::FUTEX_WAIT, [layout::IMAGE_MIN, 0, 10, 0, 0]);
+    t.check("FUTEX_WAIT on unmapped memory -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+    t.check("FUTEX_WAKE without waiters wakes 0", futex_wake(&word, 10) == 0, "");
+
+    // Wake exactly one of several sleepers.
+    static GATE: AtomicU32 = AtomicU32::new(0);
+    static WOKE: AtomicU32 = AtomicU32::new(0);
+    let mut hs = Vec::new();
+    for _ in 0..3 {
+        if let Ok(h) = thread::Builder::new().stack_size(16 * 1024).spawn(|| {
+            while GATE.load(Ordering::Acquire) == 0 {
+                let _ = futex_wait(&GATE, 0, None);
+            }
+            WOKE.fetch_add(1, Ordering::AcqRel);
+        }) {
+            hs.push(h);
+        }
+    }
+    process::sleep_ms(20); // all three asleep
+    let woken = futex_wake(&GATE, 1); // value still 0: the woken one sleeps again
+    process::sleep_ms(20);
+    GATE.store(1, Ordering::Release);
+    let rest = futex_wake(&GATE, u32::MAX);
+    for h in hs {
+        h.join();
+    }
+    t.check(
+        "FUTEX_WAKE(1) wakes one sleeper, then all",
+        woken == 1 && rest == 3 && WOKE.load(Ordering::Acquire) == 3,
+        &format!("woke {woken}, then {rest}"),
+    );
+
+    let r = raw(nr::THREAD_CREATE, [0, 0x10_0000, 0, 0, 0]);
+    t.check("THREAD_CREATE with a null entry -> InvalidArgument", r == Err(Error::InvalidArgument), &format!("{r:?}"));
+    let r = raw(nr::THREAD_CREATE, [layout::IMAGE_BASE, layout::HEAP_BASE + 8, 0, 0, 0]);
+    t.check("THREAD_CREATE with a misaligned stack -> InvalidArgument", r == Err(Error::InvalidArgument), &format!("{r:?}"));
+
+    // Thread limit: park threads until the kernel refuses one. Settle first so
+    // threads that were just joined have left the kernel too.
+    process::sleep_ms(10);
+    static HOLD: AtomicU32 = AtomicU32::new(0);
+    let mut hs = Vec::new();
+    let mut err = None;
+    for _ in 0..MAX_THREADS + 2 {
+        match thread::Builder::new().stack_size(16 * 1024).spawn(|| {
+            while HOLD.load(Ordering::Acquire) == 0 {
+                let _ = futex_wait(&HOLD, 0, None);
+            }
+        }) {
+            Ok(h) => hs.push(h),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let me = process::getpid();
+    let listed = process::proc_list().iter().find(|p| p.pid == me).map_or(0, |p| p.threads);
+    let made = hs.len();
+    HOLD.store(1, Ordering::Release);
+    futex_wake(&HOLD, u32::MAX);
+    for h in hs {
+        h.join();
+    }
+    t.check(
+        "MAX_THREADS limit -> LimitReached",
+        made == MAX_THREADS - 1 && err == Some(Error::LimitReached),
+        &format!("made {made}, then {err:?}"),
+    );
+    t.check("PROC_LIST counts the threads", listed as usize == MAX_THREADS, &format!("listed {listed}"));
+
+    // Finished threads give their stacks back.
+    process::sleep_ms(10);
+    let before = my_pages();
+    for _ in 0..40 {
+        if let Ok(h) = thread::spawn(|| 1) {
+            h.join();
+        }
+    }
+    process::sleep_ms(10);
+    let after = my_pages();
+    t.check(
+        "40 thread lifetimes leave no stacks mapped",
+        after <= before + 8,
+        &format!("{before} -> {after} pages"),
+    );
+
+    // Whole-process semantics.
+    let st = run_quiet("selftest", &["child-thr-ret"]).map(|r| r.0);
+    t.check(
+        "returning from main ends the process with other threads alive",
+        st.is_ok_and(|s| s.kind == exit_kind::EXITED && s.code == 7),
+        &st.map(|s| process::describe(&s)).unwrap_or_default(),
+    );
+    let st = run_quiet("selftest", &["child-thr-last"]).map(|r| r.0);
+    t.check(
+        "the last THREAD_EXIT ends the process with its code",
+        st.is_ok_and(|s| s.kind == exit_kind::EXITED && s.code == 9),
+        &st.map(|s| process::describe(&s)).unwrap_or_default(),
+    );
+    let st = run_quiet("selftest", &["child-thr-fault"]).map(|r| r.0);
+    t.check(
+        "a fault in any thread kills the whole process",
+        st.is_ok_and(|s| s.kind == exit_kind::FAULT && s.code == 14),
+        &st.map(|s| process::describe(&s)).unwrap_or_default(),
+    );
+    // Dead threads' kernel stacks are freed lazily: settle before the baseline.
+    process::sleep_ms(20);
+    let free0 = process::sys_info().mem_free;
+    match process::spawn("selftest", &["child-thr-park"], None) {
+        Ok(pid) => {
+            process::sleep_ms(40);
+            let threads = process::proc_list().iter().find(|p| p.pid == pid).map_or(0, |p| p.threads);
+            let k = process::kill(pid);
+            let st = process::wait(pid);
+            t.check(
+                "KILL ends every thread of a process",
+                threads == 5 && k.is_ok() && st.is_ok_and(|s| s.kind == exit_kind::KILLED),
+                &format!("{threads} threads, kill {k:?}"),
+            );
+        }
+        Err(e) => t.check("spawn child-thr-park", false, e.name()),
+    }
+    process::sleep_ms(20);
+    let free1 = process::sys_info().mem_free;
+    t.check(
+        "no memory leaked by a killed multi-threaded process",
         free1 == free0,
         &format!("free before {} KiB, after {} KiB", free0 / 1024, free1 / 1024),
     );

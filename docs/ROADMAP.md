@@ -77,7 +77,8 @@ interrupts, and all cores come online.
 - ✅ Blocking, sleeping, an idle thread that halts, per-thread CPU accounting.
 - ✅ Interrupt-safe locks (`IrqMutex`) for everything shared with interrupt
   context; IPC wait queues.
-- ⬜ General-purpose mutex/condvar/semaphore for user programs (needs threads).
+- ✅ Futex-based mutex and condition variable for user programs (Rust
+  `libquartz::sync`, C `q_mutex`/`q_cond`), ABI v3.
 - ⬜ Multicore scheduling (APs are online but idle; needs per-CPU data,
   per-core run queues, TLB shootdown IPIs).
 
@@ -121,9 +122,18 @@ Added in ABI v2:
 - ✅ Mouse wheel (IntelliMouse) forwarded to apps.
 - ✅ Kernel watchdog reports a kernel thread stuck for 2 s with its RIP.
 
+Added in ABI v3:
+
+- ✅ Threads inside a process (up to 32): `THREAD_CREATE`/`THREAD_EXIT`;
+  `EXIT`, a fault or `KILL` ends every thread; the last thread tears the
+  process down. `PROC_LIST` reports the thread count.
+- ✅ Futexes (`FUTEX_WAIT` with timeout, `FUTEX_WAKE`) keyed per process.
+- ✅ Rust `thread::spawn`/`Builder`/`join`, `sync::Mutex`/`Condvar`; the heap
+  and console input are thread-safe. C: `q_thread_spawn`/`q_thread_join`,
+  `q_mutex`, `q_cond`, thread-safe `malloc` and `printf`.
+
 Not done yet:
 
-- ⬜ Threads inside a process (one thread per process today).
 - ⬜ Processes on more than one core.
 - ⬜ Demand paging, copy-on-write, memory-mapped files.
 - ⬜ Waiting on process exit directly (the shell watches the child's console
@@ -138,7 +148,7 @@ including graphical apps.
 
 ### Next, in order
 
-1. **Threads** within a process, plus futex-style user synchronization.
+1. ~~Threads within a process, plus futex-style user synchronization~~ (done, ABI v3).
 2. **Userspace compositor**: move compositing out of the desktop thread into a
    `compositor` process (the window protocol is already the boundary), then
    the Terminal emulator and the remaining built-in apps.
@@ -155,9 +165,9 @@ including graphical apps.
 - **Running Windows `.exe` programs.** That needs a PE loader and a
   reimplementation of the Win32 API (Wine is ~20 years of work). Not planned
   before QuartzOS has its own complete userspace.
-- **Qt/QML.** Needs threads, a full libc and C++ standard library, and an
-  OpenGL/Vulkan driver for Qt Quick's GPU features. Revisit after items 1, 3
-  and 7 above and a libc port (e.g. a newlib or musl port).
+- **Qt/QML.** Needs a full libc and C++ standard library (threads now exist),
+  and an OpenGL/Vulkan driver for Qt Quick's GPU features. Revisit after items
+  3 and 7 above and a libc port (e.g. a newlib or musl port).
 
 ## ⬜ Phase 8 — Hardware abstraction and drivers
 

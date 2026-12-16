@@ -15,18 +15,17 @@ use crate::sys::{Error, Result};
 
 static CONSOLE: AtomicU64 = AtomicU64::new(0);
 
-/// Unconsumed input for [`read_line`]. Processes are single-threaded (ABI v1).
-struct Pending(core::cell::UnsafeCell<Vec<u8>>);
-unsafe impl Sync for Pending {}
+/// Unconsumed input for [`read_line`].
+struct Pending(crate::sync::Mutex<Vec<u8>>);
 impl Pending {
     fn take(&self) -> Vec<u8> {
-        core::mem::take(unsafe { &mut *self.0.get() })
+        core::mem::take(&mut *self.0.lock())
     }
     fn set(&self, v: Vec<u8>) {
-        unsafe { *self.0.get() = v };
+        *self.0.lock() = v;
     }
 }
-static PENDING: Pending = Pending(core::cell::UnsafeCell::new(Vec::new()));
+static PENDING: Pending = Pending(crate::sync::Mutex::new(Vec::new()));
 
 pub(crate) fn set_console(raw: u64) {
     CONSOLE.store(raw, Ordering::Relaxed);

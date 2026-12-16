@@ -6,11 +6,11 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use linked_list_allocator::Heap;
 use quartz_abi::{layout, VM_WRITE};
 
+use crate::sync::RawMutex;
 use crate::sys::{self, nr, Result};
 
 const GROW: usize = 256 * 1024;
@@ -33,29 +33,25 @@ fn map_at(va: u64, size: usize) -> bool {
     sys::check(unsafe { sys::syscall3(nr::VM_MAP, va, size as u64, VM_WRITE) }).is_ok()
 }
 
-/// Single-threaded processes (ABI v1), so a flag that catches re-entrancy is
-/// enough; it turns an accidental nested allocation into a clean abort.
+/// The heap, shared by every thread of the process behind a futex lock.
 struct ProcessHeap {
     heap: UnsafeCell<Heap>,
-    busy: AtomicBool,
+    lock: RawMutex,
 }
 
 unsafe impl Sync for ProcessHeap {}
 
 impl ProcessHeap {
     fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
-        if self.busy.swap(true, Ordering::Acquire) {
-            crate::process::debug_log("libquartz: re-entrant allocation\n");
-            crate::process::exit(102);
-        }
+        self.lock.lock();
         let r = f(unsafe { &mut *self.heap.get() });
-        self.busy.store(false, Ordering::Release);
+        unsafe { self.lock.unlock() };
         r
     }
 }
 
 #[global_allocator]
-static HEAP: ProcessHeap = ProcessHeap { heap: UnsafeCell::new(Heap::empty()), busy: AtomicBool::new(false) };
+static HEAP: ProcessHeap = ProcessHeap { heap: UnsafeCell::new(Heap::empty()), lock: RawMutex::new() };
 
 pub(crate) fn init_heap() {
     if map_at(layout::HEAP_BASE, GROW) {

@@ -100,6 +100,42 @@ const char *q_strerror(i64 e) {
     return c < (i64)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown error";
 }
 
+/* ------------------------------------------------------------ mutexes
+ * 0 free, 1 held, 2 held with possible sleepers (Drepper's futex mutex). */
+
+int q_mutex_trylock(q_mutex *m) {
+    return __atomic_compare_exchange_n(&m->state, &(u32){0}, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+void q_mutex_lock(q_mutex *m) {
+    if (q_mutex_trylock(m)) return;
+    while (__atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE) != 0)
+        q_futex_wait(&m->state, 2, Q_WAIT_FOREVER);
+}
+
+void q_mutex_unlock(q_mutex *m) {
+    if (__atomic_exchange_n(&m->state, 0, __ATOMIC_RELEASE) == 2)
+        q_futex_wake(&m->state, 1);
+}
+
+void q_cond_wait(q_cond *c, q_mutex *m) {
+    u32 seen = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+    q_mutex_unlock(m);
+    q_futex_wait(&c->seq, seen, Q_WAIT_FOREVER);
+    while (__atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE) != 0)
+        q_futex_wait(&m->state, 2, Q_WAIT_FOREVER);
+}
+
+void q_cond_signal(q_cond *c) {
+    __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+    q_futex_wake(&c->seq, 1);
+}
+
+void q_cond_broadcast(q_cond *c) {
+    __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+    q_futex_wake(&c->seq, 0xffffffffu);
+}
+
 /* --------------------------------------------------------------- heap
  * First-fit free list over chunks from VM_MAP. Each block has a 16-byte
  * header (size incl. header, free flag). Adjacent free blocks inside one
@@ -108,6 +144,7 @@ const char *q_strerror(i64 e) {
 typedef struct block { size_t size; struct block *next; } block;
 #define HDR ((size_t)16)
 static block *free_list;
+static q_mutex heap_lock;
 
 static void add_chunk(size_t need) {
     size_t sz = need + HDR < 256 * 1024 ? 256 * 1024 : ((need + HDR + 4095) & ~(size_t)4095);
@@ -119,7 +156,7 @@ static void add_chunk(size_t need) {
     free_list = b;
 }
 
-void *malloc(size_t n) {
+static void *malloc_locked(size_t n) {
     if (n == 0) n = 1;
     n = (n + 15) & ~(size_t)15;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -143,7 +180,7 @@ void *malloc(size_t n) {
     return NULL;
 }
 
-void free(void *p) {
+static void free_locked(void *p) {
     if (!p) return;
     block *b = (block *)((u8 *)p - HDR);
     /* keep the list address-ordered and merge neighbours */
@@ -159,6 +196,20 @@ void free(void *p) {
     }
 }
 
+void *malloc(size_t n) {
+    q_mutex_lock(&heap_lock);
+    void *p = malloc_locked(n);
+    q_mutex_unlock(&heap_lock);
+    return p;
+}
+
+void free(void *p) {
+    if (!p) return;
+    q_mutex_lock(&heap_lock);
+    free_locked(p);
+    q_mutex_unlock(&heap_lock);
+}
+
 void *calloc(size_t n, size_t size) {
     size_t t = n * size;
     if (size && t / size != n) return NULL;
@@ -172,8 +223,10 @@ void *realloc(void *p, size_t n) {
     block *b = (block *)((u8 *)p - HDR);
     size_t old = b->size - HDR;
     if (n <= old) return p;
-    void *q = malloc(n);
-    if (q) { memcpy(q, p, old); free(p); }
+    q_mutex_lock(&heap_lock);
+    void *q = malloc_locked(n);
+    if (q) { memcpy(q, p, old); free_locked(p); }
+    q_mutex_unlock(&heap_lock);
     return q;
 }
 
@@ -181,8 +234,9 @@ void *realloc(void *p, size_t n) {
 
 static char obuf[1024];
 static size_t olen;
+static q_mutex out_lock;
 
-void fflush_console(void) {
+static void flush_locked(void) {
     if (!olen) return;
     if (g_bootstrap) {
         for (int tries = 0; tries < 1000; tries++) {
@@ -196,16 +250,30 @@ void fflush_console(void) {
     olen = 0;
 }
 
+void fflush_console(void) {
+    q_mutex_lock(&out_lock);
+    flush_locked();
+    q_mutex_unlock(&out_lock);
+}
+
+static void put_locked(char c) {
+    if (olen == sizeof(obuf)) flush_locked();
+    obuf[olen++] = c;
+    if (c == '\n') flush_locked();
+}
+
 int putchar(int c) {
-    if (olen == sizeof(obuf)) fflush_console();
-    obuf[olen++] = (char)c;
-    if (c == '\n') fflush_console();
+    q_mutex_lock(&out_lock);
+    put_locked((char)c);
+    q_mutex_unlock(&out_lock);
     return c;
 }
 
 int puts(const char *s) {
-    while (*s) putchar(*s++);
-    putchar('\n');
+    q_mutex_lock(&out_lock);
+    while (*s) put_locked(*s++);
+    put_locked('\n');
+    q_mutex_unlock(&out_lock);
     return 0;
 }
 
@@ -270,7 +338,74 @@ int printf(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     int r = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    for (int i = 0; tmp[i]; i++) putchar(tmp[i]);
+    q_mutex_lock(&out_lock);
+    for (int i = 0; tmp[i]; i++) put_locked(tmp[i]);
+    q_mutex_unlock(&out_lock);
+    return r;
+}
+
+/* ------------------------------------------------------------ threads */
+
+struct q_thread {
+    volatile u32 done;
+    void *ret;
+    q_thread_fn fn;
+    void *arg;
+    u64 stack, size;
+};
+
+typedef struct { u64 addr, size; } stack_range;
+
+/* Runs on the new thread; returns the stack for the entry stub to unmap. */
+stack_range q__thread_main(q_thread *t) {
+    stack_range s = { t->stack, t->size };
+    t->ret = t->fn(t->arg);
+    __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
+    q_futex_wake(&t->done, 0xffffffffu);
+    return s; /* t may already be freed by the joiner: don't touch it */
+}
+
+/* Entry stub: run, then VM_UNMAP the stack and THREAD_EXIT using only
+ * registers (nothing touches the stack once it is unmapped). */
+__asm__(
+    ".text\n"
+    ".globl q__thread_entry\n"
+    "q__thread_entry:\n"
+    "  and $-16, %rsp\n"
+    "  call q__thread_main\n"
+    "  mov %rax, %rdi\n"
+    "  mov %rdx, %rsi\n"
+    "  mov $12, %eax\n" /* SYS_VM_UNMAP */
+    "  syscall\n"
+    "  xor %edi, %edi\n"
+    "  mov $14, %eax\n" /* SYS_THREAD_EXIT */
+    "  syscall\n"
+    "  ud2\n");
+extern void q__thread_entry(void);
+
+q_thread *q_thread_spawn(q_thread_fn fn, void *arg, size_t stack_size) {
+    if (!stack_size) stack_size = 256 * 1024;
+    if (stack_size < 16 * 1024) stack_size = 16 * 1024;
+    stack_size = (stack_size + 4095) & ~(size_t)4095;
+    q_thread *t = (q_thread *)calloc(1, sizeof(q_thread));
+    if (!t) return NULL;
+    i64 st = q_syscall(SYS_VM_MAP, 0, stack_size, Q_VM_WRITE, 0, 0);
+    if (q_is_error(st)) { free(t); return NULL; }
+    t->fn = fn; t->arg = arg; t->stack = (u64)st; t->size = stack_size;
+    i64 r = q_thread_create((u64)q__thread_entry, (u64)st + stack_size, (u64)t);
+    if (q_is_error(r)) {
+        q_syscall(SYS_VM_UNMAP, (u64)st, stack_size, 0, 0, 0);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void *q_thread_join(q_thread *t) {
+    while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE))
+        q_futex_wait(&t->done, 0, Q_WAIT_FOREVER);
+    void *r = t->ret;
+    free(t);
     return r;
 }
 

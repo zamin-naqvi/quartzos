@@ -24,7 +24,8 @@
 /// v1: processes, memory, IPC, boot filesystem.
 /// v2: OBJECT_WAIT, writable `home/` filesystem (FS_WRITE/FS_DELETE/FS_MKDIR),
 ///     window protocol (see [`win`]).
-pub const ABI_VERSION: u32 = 2;
+/// v3: threads (THREAD_CREATE, THREAD_EXIT) and futexes (FUTEX_WAIT/WAKE).
+pub const ABI_VERSION: u32 = 3;
 
 /// Syscall numbers.
 pub mod nr {
@@ -57,6 +58,20 @@ pub mod nr {
     /// `(addr, size) -> 0` — unmap memory previously mapped by `VM_MAP` or
     /// `SHM_MAP`.
     pub const VM_UNMAP: u64 = 12;
+    /// `(entry, stack_top, arg) -> tid` — start a thread in this process at
+    /// `entry` with `rdi = arg` and `rsp = stack_top` (16-byte aligned, no
+    /// return address). At most [`MAX_THREADS`] per process. (v3)
+    pub const THREAD_CREATE: u64 = 13;
+    /// `(code) -> !` — end the calling thread. The last thread ending ends
+    /// the process with `code`. (`EXIT` ends the whole process.) (v3)
+    pub const THREAD_EXIT: u64 = 14;
+    /// `(addr, expected, timeout_ms) -> 0 | 1` — if the `u32` at `addr`
+    /// equals `expected`, sleep until `FUTEX_WAKE` on `addr` (returns 0) or
+    /// the timeout (returns 1). Otherwise returns `WouldBlock` at once. (v3)
+    pub const FUTEX_WAIT: u64 = 15;
+    /// `(addr, count) -> woken` — wake up to `count` threads waiting on
+    /// `addr`. (v3)
+    pub const FUTEX_WAKE: u64 = 16;
     /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
     pub const CHANNEL_CREATE: u64 = 20;
     /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
@@ -344,6 +359,8 @@ pub const MAX_MESSAGE: usize = 4096;
 /// Messages a channel buffers per direction before `CHANNEL_SEND` returns
 /// `QueueFull`.
 pub const CHANNEL_QUEUE_DEPTH: usize = 64;
+/// Most threads one process may run at once.
+pub const MAX_THREADS: usize = 32;
 /// Most handles one process may hold.
 pub const MAX_HANDLES: usize = 256;
 /// Longest service-port name.
@@ -407,7 +424,8 @@ pub struct ProcInfo {
     pub pid: u64,
     pub ppid: u64,
     pub state: u32,
-    pub _reserved: u32,
+    /// Live threads (v3; always 1 before).
+    pub threads: u32,
     /// Timer ticks this process has run for (see `SysInfo::tick_hz`).
     pub cpu_ticks: u64,
     /// User pages mapped.
@@ -418,7 +436,7 @@ pub struct ProcInfo {
 
 impl ProcInfo {
     pub const fn zeroed() -> Self {
-        Self { pid: 0, ppid: 0, state: 0, _reserved: 0, cpu_ticks: 0, mem_pages: 0, name: [0; 32] }
+        Self { pid: 0, ppid: 0, state: 0, threads: 0, cpu_ticks: 0, mem_pages: 0, name: [0; 32] }
     }
     pub fn name_str(&self) -> &str {
         let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());

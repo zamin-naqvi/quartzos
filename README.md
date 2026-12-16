@@ -71,7 +71,7 @@ its own address space, talking to the kernel through a documented syscall ABI
 and shared memory. The desktop Terminal runs `bin/shell` as a user process.
 Graphical apps (Files, Notes, Settings) are separate processes too, using
 the window protocol; programs can be written in Rust (`user/libquartz`) or
-C/C++ (`sdk/c`). Type `test` in the terminal to run the 72-check self-test
+C/C++ (`sdk/c`). Type `test` in the terminal to run the 94-check self-test
 suite; see
 [docs/TESTING.md](docs/TESTING.md). User programs live in [`user/`](user)
 (Rust SDK: `user/libquartz`).

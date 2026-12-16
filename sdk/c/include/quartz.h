@@ -1,4 +1,4 @@
-/* QuartzOS C/C++ SDK — system calls (ABI v2).
+/* QuartzOS C/C++ SDK — system calls (ABI v3).
  *
  * Mirrors abi/src/lib.rs (the source of truth) and docs/ABI.md.
  * Freestanding: no host headers needed. Link with crt0.o and libquartz-c.a.
@@ -27,13 +27,14 @@ typedef _Bool              bool;
 #define NULL ((void *)0)
 #endif
 
-#define QUARTZ_ABI_VERSION 2
+#define QUARTZ_ABI_VERSION 3
 
 /* syscall numbers */
 enum {
     SYS_DEBUG_LOG = 0, SYS_EXIT = 1, SYS_YIELD = 2, SYS_SLEEP_MS = 3, SYS_CLOCK_MS = 4,
     SYS_GETPID = 5, SYS_SPAWN = 6, SYS_WAIT = 7, SYS_KILL = 8, SYS_PROC_LIST = 9,
     SYS_SYS_INFO = 10, SYS_VM_MAP = 11, SYS_VM_UNMAP = 12,
+    SYS_THREAD_CREATE = 13, SYS_THREAD_EXIT = 14, SYS_FUTEX_WAIT = 15, SYS_FUTEX_WAKE = 16,
     SYS_CHANNEL_CREATE = 20, SYS_CHANNEL_SEND = 21, SYS_CHANNEL_RECV = 22,
     SYS_HANDLE_CLOSE = 23, SYS_HANDLE_DUP = 24, SYS_PORT_CREATE = 25,
     SYS_PORT_CONNECT = 26, SYS_PORT_ACCEPT = 27, SYS_SHM_CREATE = 28, SYS_SHM_MAP = 29,
@@ -55,6 +56,7 @@ enum {
 #define Q_FS_APPEND    1ull
 #define Q_WAIT_FOREVER (~0ull)
 #define Q_MAX_MESSAGE  4096
+#define Q_MAX_THREADS  32
 
 typedef struct {
     u32 abi_version, cores, tick_hz, process_count;
@@ -109,6 +111,25 @@ static inline i64 q_channel_recv(u64 h, void *p, size_t cap, q_recv_info *info, 
 static inline i64 q_handle_close(u64 h) { return q_syscall(SYS_HANDLE_CLOSE, h, 0, 0, 0, 0); }
 static inline i64 q_object_wait(const u64 *hs, size_t n, u64 timeout_ms) {
     return q_syscall(SYS_OBJECT_WAIT, (u64)hs, n, timeout_ms, 0, 0);
+}
+
+/* Threads (v3). Prefer q_thread_spawn/q_thread_join from qlibc.h, which
+ * manage the stack. THREAD_CREATE enters `entry` with rdi = arg and
+ * rsp = stack_top (16-byte aligned, no return address). */
+static inline i64 q_thread_create(u64 entry, u64 stack_top, u64 arg) {
+    return q_syscall(SYS_THREAD_CREATE, entry, stack_top, arg, 0, 0);
+}
+static inline __attribute__((noreturn)) void q_thread_exit(int code) {
+    q_syscall(SYS_THREAD_EXIT, (u64)(i64)code, 0, 0, 0, 0);
+    for (;;) {}
+}
+/* Sleep while *addr == expected: 0 woken, 1 timeout, -E_WOULD_BLOCK if it
+ * already differs. */
+static inline i64 q_futex_wait(volatile u32 *addr, u32 expected, u64 timeout_ms) {
+    return q_syscall(SYS_FUTEX_WAIT, (u64)addr, expected, timeout_ms, 0, 0);
+}
+static inline i64 q_futex_wake(volatile u32 *addr, u32 count) {
+    return q_syscall(SYS_FUTEX_WAKE, (u64)addr, count, 0, 0, 0);
 }
 
 static inline i64 q_fs_read(const char *path, size_t plen, void *buf, size_t cap, u64 off) {

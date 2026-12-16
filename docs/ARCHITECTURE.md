@@ -184,7 +184,8 @@ The pieces, and where they live in `kernel/src/`:
 | `bootfs.rs` | Read-only boot image: a ustar archive (`build/initrd.tar`) embedded in the kernel, holding `bin/*` and the files in `rootfs/`. |
 | `sched.rs` | Preemptive round-robin at 250 Hz over kernel and user threads. States Running/Ready/Blocked/Sleeping/Dead, an idle thread that `hlt`s, real sleeping, per-thread CPU accounting. Threads that wake from a block or sleep go to the front of the run queue, so interactive work preempts CPU-bound work quickly. |
 | `syscall.rs` | `SYSCALL` entry stub and dispatcher. Every user pointer is checked against the current page tables and copied before use. |
-| `process.rs` | Process table, handle tables, spawn/exit/wait/kill, memory mapping calls, process listing. |
+| `process.rs` | Process table, handle tables, threads, spawn/exit/wait/kill, memory mapping calls, process listing. |
+| `futex.rs` | Futex wait queues keyed by (process, address); compare-and-sleep runs with interrupts off so a wake can't be lost. |
 | `ipc.rs` | Channels, named ports, shared memory (see below). |
 | `interrupts.rs` | An exception in ring 3 terminates that process (recorded as `ExitStatus { kind: FAULT }`); an exception in ring 0 is still a kernel bug that halts. |
 | `terminal.rs` | The desktop terminal window: a VT-style emulator that runs `bin/shell` and talks to it over a channel. |
@@ -195,7 +196,13 @@ The pieces, and where they live in `kernel/src/`:
 **Life of a process.** `SPAWN` resolves a boot-image path, validates the ELF,
 builds a fresh address space, maps each segment with its own permissions,
 writes `argc/argv` onto a 256 KiB stack, and starts one thread that enters ring
-3 with `iretq`. The process ends via `EXIT`, a CPU exception, or `KILL` from an
+3 with `iretq`. More threads join with `THREAD_CREATE` (stacks come from the
+program; the SDKs map them with `VM_MAP` and a finishing thread unmaps its own
+stack). The first thread to end the process (`EXIT`, a fault, `KILL`) records
+the status and flags the others; each leaves at its next safe point, and only
+the last one tears the process down, so the address space is never freed while
+a thread could still run on it. A leaving thread switches to the kernel page
+tables before it can be preempted. The process ends via `EXIT`, a CPU exception, or `KILL` from an
 ancestor; its handles are closed, its address space is freed, and it waits as a
 zombie (just an `ExitStatus`) until its parent calls `WAIT`. Orphans are
 re-parented to the kernel and reaped automatically.
@@ -255,7 +262,7 @@ design (see ROADMAP): the protocol is already the boundary.
 
 **Current limits** (each is a planned extension, not a hidden shortcut):
 
-- One thread per process.
+- Up to 32 threads per process.
 - Processes run only on the boot CPU; the other cores are online but idle.
   Going multicore needs per-CPU data (`swapgs`), per-CPU run queues and IPIs.
 - No demand paging: all memory is mapped eagerly.

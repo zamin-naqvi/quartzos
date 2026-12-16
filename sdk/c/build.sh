@@ -38,4 +38,6 @@ ld.lld "${LDFLAGS[@]}" "$OUT/lib/crt0.o" "$OUT/obj/chello.o" "$OUT/lib/libquartz
 clang "${CXXFLAGS[@]}" -c "$SDK/examples/cxxdemo.cpp" -o "$OUT/obj/cxxdemo.o"
 ld.lld "${LDFLAGS[@]}" "$OUT/lib/crt0.o" "$OUT/obj/cxxdemo.o" "$OUT/lib/libquartz-c.a" -o "$OUT/bin/cxxdemo"
 
+clang "${CFLAGS[@]}" -c "$SDK/examples/cthreads.c" -o "$OUT/obj/cthreads.o"
+ld.lld "${LDFLAGS[@]}" "$OUT/lib/crt0.o" "$OUT/obj/cthreads.o" "$OUT/lib/libquartz-c.a" -o "$OUT/bin/cthreads"
 echo "[c-sdk] built $(ls "$OUT/bin" | tr '\n' ' ')"

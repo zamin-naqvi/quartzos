@@ -1,4 +1,4 @@
-# QuartzOS Application Binary Interface — version 2
+# QuartzOS Application Binary Interface — version 3
 
 This is the contract between the kernel and user programs. The Rust
 definitions live in [`abi/src/lib.rs`](../abi/src/lib.rs) (crate `quartz_abi`),
@@ -12,10 +12,13 @@ crate ever disagree, the crate is the truth and this document has a bug.
 2. New functionality gets **new syscall numbers**. Structs only ever grow by
    **appending** fields; the kernel never writes more bytes than the documented
    size of the version a program was built for.
-3. `ABI_VERSION` (currently **2**) increases with every addition. v2 added
+3. `ABI_VERSION` (currently **3**) increases with every addition. v2 added
    `OBJECT_WAIT`, the writable `home/` filesystem calls, and the window
-   protocol; every v1 call is unchanged. Programs can
-   read it from `SYS_INFO` and refuse to run on an older kernel.
+   protocol. v3 added threads (`THREAD_CREATE`, `THREAD_EXIT`), futexes
+   (`FUTEX_WAIT`, `FUTEX_WAKE`) and the thread count in `ProcInfo` (the field
+   that was `_reserved`, always 0 before). Every earlier call is unchanged.
+   Programs can read the version from `SYS_INFO` and refuse to run on an
+   older kernel.
 4. Every program runs under the same rules; there is no private syscall that
    only "system" programs may use. Privilege comes from **handles** (see IPC).
 
@@ -109,14 +112,14 @@ user bit: any access from ring 3 faults.
 | nr | name | arguments | returns |
 |---:|------|-----------|---------|
 | 0 | `DEBUG_LOG` | `ptr, len` (≤ 64 KiB) | 0. Writes to the kernel log (serial port), prefixed with the pid. |
-| 1 | `EXIT` | `code: i32` | does not return |
+| 1 | `EXIT` | `code: i32` | does not return. Ends the whole process, every thread included. |
 | 2 | `YIELD` | — | 0 |
 | 3 | `SLEEP_MS` | `ms` | 0. Sleeps at least `ms`, rounded up to timer ticks (4 ms). |
 | 4 | `CLOCK_MS` | — | monotonic milliseconds since boot |
 | 5 | `GETPID` | — | pid |
 | 6 | `SPAWN` | `path_ptr, path_len, args_ptr, args_len, handle` | child pid. `path` is a boot-image path or a bare name looked up in `bin/`. `args` are NUL-separated (argv[1..]). `handle` (0 = none) is **moved** into the child as its bootstrap handle: closed in the caller on success, untouched on failure. |
 | 7 | `WAIT` | `pid, status_ptr (0 = ignore), flags` | 0 and fills `ExitStatus`; reaps the child. Only the parent may wait. `NONBLOCK` returns `WouldBlock` while it runs. |
-| 8 | `KILL` | `pid` | 0. Only for descendants, never yourself. The target ends at its next safe point (return to user mode); blocked calls return `Interrupted`. |
+| 8 | `KILL` | `pid` | 0. Only for descendants, never yourself. Every thread of the target ends at its next safe point (return to user mode); blocked calls return `Interrupted`. |
 | 9 | `PROC_LIST` | `buf_ptr, cap` | total process count; fills up to `cap` `ProcInfo` records |
 | 10 | `SYS_INFO` | `info_ptr` | 0 and fills `SysInfo` |
 
@@ -128,6 +131,22 @@ user bit: any access from ring 3 faults.
 | 12 | `VM_UNMAP` | `addr, size` | pages removed. Only regions from `VM_MAP`/`SHM_MAP`; a shared-memory mapping must be removed whole. |
 
 A process may hold at most 32768 user pages (128 MiB) including image and stack.
+
+### Threads and futexes (v3)
+
+| nr | name | arguments | returns |
+|---:|------|-----------|---------|
+| 13 | `THREAD_CREATE` | `entry, stack_top, arg` | thread id. Starts a thread of the calling process in ring 3 at `entry` with `rdi = arg`, `rsp = stack_top` (16-byte aligned, no return address) and every other register zero. The caller provides the stack (e.g. from `VM_MAP`). At most `MAX_THREADS` (32) live threads per process, the first one included; more is `LimitReached`. |
+| 14 | `THREAD_EXIT` | `code: i32` | does not return. Ends the calling thread. When the last thread of a process ends this way, the process exits with `code`. |
+| 15 | `FUTEX_WAIT` | `addr, expected: u32, timeout_ms` | If the `u32` at `addr` still equals `expected`, sleeps until a `FUTEX_WAKE` on `addr` (returns 0) or the timeout (returns 1); `u64::MAX` waits forever. If the value differs, returns `WouldBlock` at once. The compare and the sleep are atomic with respect to `FUTEX_WAKE`. `addr` must be 4-byte aligned (`InvalidArgument`) and mapped (`BadAddress`). Wakeups may be spurious: re-check the condition. |
+| 16 | `FUTEX_WAKE` | `addr, count` | number of threads woken (at most `count`). |
+
+All threads of a process share its address space, handles and heap. Futex
+waiters are keyed by (process, address), so futexes never match across
+processes, even inside shared memory. A fault in any thread kills the whole
+process, like `EXIT` from any thread. User threads are scheduled on one CPU
+today; the ABI does not promise that, so programs must use atomics and locks
+as on any multi-processor system.
 
 ### Handles and IPC
 
@@ -214,7 +233,7 @@ struct SysInfo {            // 80 bytes in v1
 struct ProcInfo {           // 72 bytes
     pid: u64, ppid: u64,
     state: u32,             // 0 running, 1 ready, 2 blocked, 3 sleeping, 4 exited
-    _reserved: u32,
+    threads: u32,           // live threads (v3; 0 in v1/v2)
     cpu_ticks: u64,         // timer ticks consumed (SysInfo::tick_hz per second)
     mem_pages: u64,         // user pages mapped
     name: [u8; 32],         // NUL-padded
@@ -248,9 +267,11 @@ by the terminal or by the shell.
 
 ## SDKs
 
-- **Rust:** [`user/libquartz`](../user/libquartz) — entry macro, heap, typed
-  wrappers for every call above, `Channel`/`Port`/`Shm`, `ipc::wait`, files
-  (`fs::read_dir`, `write`, `mkdir`, …), console I/O, `print!`/`println!`, and
+- **Rust:** [`user/libquartz`](../user/libquartz) — entry macro, a
+  thread-safe heap, typed wrappers for every call above, `Channel`/`Port`/`Shm`,
+  `ipc::wait`, files (`fs::read_dir`, `write`, `mkdir`, …), console I/O,
+  `print!`/`println!`, threads (`thread::spawn`/`Builder`, `JoinHandle::join`)
+  and futex-based `sync::Mutex`/`Condvar`, and
   `gui`: windows over the window protocol, a canvas (anti-aliased rounded
   rects, Inter text, Phosphor icons), tweens, and widgets (buttons, toggles,
   sliders, list rows, text fields).
