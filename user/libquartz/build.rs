@@ -9,6 +9,14 @@ use fontdue::{Font, FontSettings};
 
 const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28];
 const ICON_SIZES: &[u32] = &[16, 20, 24, 32, 48];
+/// Large "display" sizes (Regular only) for numbers: clocks, calculators.
+/// Only these characters are rasterized, which keeps every app small.
+const DISPLAY_SIZES: &[u32] = &[40, 56];
+const DISPLAY_CHARS: &str = "0123456789.,:-+=%()e ×÷−";
+/// Characters beyond printable ASCII in every face, in this order after the
+/// 95 ASCII records: multiply, divide, minus, ellipsis, degree, middle dot,
+/// bullet, em dash.
+const EXTRA_CHARS: &str = "×÷−…°·•—";
 
 /// (enum name, phosphor name, fill?, codepoint) — order defines `gui::Icon`.
 const ICONS: &[(&str, &str, bool, u32)] = &[
@@ -48,6 +56,27 @@ const ICONS: &[(&str, &str, bool, u32)] = &[
     ("X", "x", false, 0xe4f6),
     ("Gear", "gear-six", true, 0xe272),
     ("Note", "note-pencil", true, 0xe34c),
+    ("Clock", "clock", false, 0xe19a),
+    ("Timer", "timer", false, 0xe492),
+    ("Play", "play", true, 0xe3d0),
+    ("Pause", "pause", true, 0xe39e),
+    ("Flag", "flag", false, 0xe244),
+    ("Reset", "arrow-counter-clockwise", false, 0xe038),
+    ("Backspace", "backspace", false, 0xe0ae),
+    ("Bell", "bell", false, 0xe0ce),
+    ("Calculator", "calculator", false, 0xe538),
+    ("ChartLine", "chart-line", false, 0xe154),
+    ("Memory", "memory", false, 0xe9c4),
+    ("Hourglass", "hourglass", false, 0xe2b2),
+    ("Pulse", "pulse", false, 0xe000),
+    ("Stop", "stop", true, 0xe46c),
+    ("Divide", "divide", false, 0xe1fa),
+    ("Minus", "minus", false, 0xe32a),
+    ("Equals", "equals", false, 0xe21c),
+    ("PlusMinus", "plus-minus", false, 0xe3d8),
+    ("Percent", "percent", false, 0xe3b6),
+    ("CaretDown", "caret-down", false, 0xe136),
+    ("CaretUp", "caret-up", false, 0xe13c),
 ];
 
 fn main() {
@@ -66,7 +95,7 @@ fn main() {
     for (wname, bold) in [("REGULAR", false), ("BOLD", true)] {
         let mut faces = String::new();
         for &px in FONT_SIZES {
-            let (meta, atlas, line) = rasterize_face(&inter, px, bold);
+            let (meta, atlas, line) = rasterize_face(&inter, px, bold, None);
             let m = format!("f_{}_{px}.meta", wname.to_lowercase());
             let a = format!("f_{}_{px}.atlas", wname.to_lowercase());
             std::fs::write(out.join(&m), meta).unwrap();
@@ -75,6 +104,17 @@ fn main() {
         }
         writeln!(body, "pub(crate) static {wname}: &[FaceData] = &[\n{faces}];").unwrap();
     }
+    let mut faces = String::new();
+    for &px in DISPLAY_SIZES {
+        let (meta, atlas, line) = rasterize_face(&inter, px, false, Some(DISPLAY_CHARS));
+        let m = format!("f_display_{px}.meta");
+        let a = format!("f_display_{px}.atlas");
+        std::fs::write(out.join(&m), meta).unwrap();
+        std::fs::write(out.join(&a), atlas).unwrap();
+        writeln!(faces, "    FaceData {{ px: {px}, line_height: {line}, meta: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{m}\")), atlas: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{a}\")) }},").unwrap();
+    }
+    writeln!(body, "pub(crate) static DISPLAY: &[FaceData] = &[\n{faces}];").unwrap();
+    writeln!(body, "pub(crate) const EXTRA_CHARS: &str = {EXTRA_CHARS:?};").unwrap();
 
     let mut enum_src = String::from("/// Phosphor icons available to apps (MIT licensed).\n#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub enum Icon {\n");
     let mut table = String::from("pub(crate) static ICONS: &[&[IconGlyph]] = &[\n");
@@ -82,6 +122,7 @@ fn main() {
         writeln!(enum_src, "    {ename} = {i},").unwrap();
         let font = if *isfill { &fill } else { &reg };
         let ch = char::from_u32(*cp).unwrap();
+        assert!(font.lookup_glyph_index(ch) != 0, "icon {ename}: U+{cp:X} is not in the Phosphor font");
         let mut g = String::new();
         for &px in ICON_SIZES {
             let (m, bmp) = font.rasterize(ch, px as f32);
@@ -99,15 +140,22 @@ fn main() {
     std::fs::write(out.join("gui_assets.rs"), body).unwrap();
 }
 
-/// 95 ASCII glyphs; 14-byte records: off u32, w u16, h u16, adv i16, xmin i16, top i16.
-fn rasterize_face(font: &Font, px: u32, bold: bool) -> (Vec<u8>, Vec<u8>, i32) {
+/// 95 ASCII glyphs then `EXTRA_CHARS`; 14-byte records: off u32, w u16, h u16,
+/// adv i16, xmin i16, top i16.
+fn rasterize_face(font: &Font, px: u32, bold: bool, only: Option<&str>) -> (Vec<u8>, Vec<u8>, i32) {
     let fpx = px as f32;
     let lm = font.horizontal_line_metrics(fpx).unwrap();
     let ascent = lm.ascent;
     let line = (lm.ascent - lm.descent + lm.line_gap).round() as i32;
     let (mut meta, mut atlas) = (Vec::new(), Vec::new());
-    for code in 0x20u8..=0x7E {
-        let (m, mut bmp) = font.rasterize(code as char, fpx);
+    for code in (0x20u8..=0x7E).map(char::from).chain(EXTRA_CHARS.chars()) {
+        let (mut m, mut bmp) = font.rasterize(code, fpx);
+        if only.is_some_and(|set| !set.contains(code)) {
+            // Not in this face: no bitmap (the advance is kept for layout).
+            m.width = 0;
+            m.height = 0;
+            bmp.clear();
+        }
         if bold && m.width > 0 {
             let src = bmp.clone();
             for y in 0..m.height {

@@ -68,3 +68,21 @@ name = "notes"
 path = "src/bin/notes.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "calculator"
+path = "src/bin/calculator.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "clock"
+path = "src/bin/clock.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "monitor"
+path = "src/bin/monitor.rs"
+test = false
+bench = false

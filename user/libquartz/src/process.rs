@@ -94,6 +94,20 @@ pub fn proc_list() -> Vec<ProcInfo> {
     v
 }
 
+/// Wall-clock date and time from the real-time clock (no time zones yet).
+pub fn time_now() -> quartz_abi::DateTime {
+    let mut t = quartz_abi::DateTime::default();
+    unsafe { sys::syscall1(nr::TIME_NOW, &mut t as *mut _ as u64) };
+    t
+}
+
+/// Scheduler tick counters since boot (for CPU-usage displays).
+pub fn cpu_times() -> quartz_abi::CpuTimes {
+    let mut t = quartz_abi::CpuTimes::default();
+    unsafe { sys::syscall1(nr::CPU_TIMES, &mut t as *mut _ as u64) };
+    t
+}
+
 pub fn sys_info() -> SysInfo {
     let mut s = SysInfo::default();
     unsafe { sys::syscall1(nr::SYS_INFO, &mut s as *mut _ as u64) };

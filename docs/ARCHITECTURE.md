@@ -239,7 +239,8 @@ objects it holds a handle to.
 ## Graphical apps (window protocol)
 
 The compositor still runs inside the kernel (in the desktop thread), but apps
-no longer do: Files, Notes and Settings are ordinary user processes.
+no longer do: Files, Notes, Settings, Calculator, Clock and Monitor are
+ordinary user processes.
 
 1. The app connects to `quartz.window`, creates a shared-memory buffer and
    sends `CREATE` with the buffer's handle attached.
@@ -268,8 +269,9 @@ design (see ROADMAP): the protocol is already the boundary.
 - No demand paging: all memory is mapped eagerly.
 - Programs come only from the read-only boot image; user files live in RAM
   (`home/`) and are lost at reboot (no disk driver or VFS yet).
-- The compositor, the Terminal emulator and the Monitor/Calculator/Clock
-  windows still run in the kernel; Files, Notes and Settings are processes.
+- The compositor and the Terminal emulator still run in the kernel; every
+  other app is a process. (The kernel keeps its old built-in Calculator,
+  Clock and Monitor only as a fallback if the program can't start.)
 - Program windows have a fixed size (no resize/maximize yet).
 - No users or permissions beyond the handle model and ancestor-only `KILL`.
 - SMEP/SMAP are not enabled yet; user pointers are validated in software.

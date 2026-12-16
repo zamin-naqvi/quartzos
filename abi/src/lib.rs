@@ -72,6 +72,12 @@ pub mod nr {
     /// `(addr, count) -> woken` — wake up to `count` threads waiting on
     /// `addr`. (v3)
     pub const FUTEX_WAKE: u64 = 16;
+    /// `(out_ptr: *mut DateTime) -> 0` — wall-clock date and time from the
+    /// real-time clock, as the firmware keeps it (no time zones yet). (v3)
+    pub const TIME_NOW: u64 = 17;
+    /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
+    /// for CPU-usage displays. (v3)
+    pub const CPU_TIMES: u64 = 18;
     /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
     pub const CHANNEL_CREATE: u64 = 20;
     /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
@@ -161,6 +167,9 @@ pub mod win {
     pub const CLOSE: u32 = 5;
     pub const GET_SETTINGS: u32 = 6;
     pub const SET_SETTING: u32 = 7;
+    /// `NOTIFY` app → desktop: `title` NUL `body` (UTF-8) after the opcode.
+    /// Shows a notification banner and adds it to the notification centre.
+    pub const NOTIFY: u32 = 8;
 
     pub const CREATED: u32 = 100;
     pub const MOUSE: u32 = 101;
@@ -406,6 +415,35 @@ pub struct SysInfo {
     pub _reserved: u32,
     /// bit 0 APIC, 1 x2APIC, 2 TSC, 3 SSE2
     pub cpu_features: u64,
+}
+
+/// `TIME_NOW` result. 8 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: u16,
+    /// 1..=12
+    pub month: u8,
+    /// 1..=31
+    pub day: u8,
+    pub hour: u8,
+    pub min: u8,
+    pub sec: u8,
+    /// 0 = Sunday .. 6 = Saturday
+    pub weekday: u8,
+}
+
+/// `CPU_TIMES` result. 24 bytes. All counts are timer ticks
+/// (`SysInfo::tick_hz` per second) on the scheduling CPU.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    /// Every tick since the scheduler started.
+    pub total: u64,
+    /// Ticks spent in the idle thread.
+    pub idle: u64,
+    /// Ticks spent in kernel threads (desktop, terminal, drivers).
+    pub kernel: u64,
 }
 
 /// Process states in [`ProcInfo::state`].

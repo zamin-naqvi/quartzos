@@ -332,6 +332,26 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
         nr::VM_UNMAP => process::vm_unmap(sched::current_pid(), a[0], a[1]).map(|n| n as u64),
         nr::THREAD_CREATE => process::thread_create(sched::current_pid(), a[0], a[1], a[2]),
         nr::THREAD_EXIT => process::thread_exit(a[0] as i32),
+        nr::TIME_NOW => {
+            let t = crate::rtc::now();
+            let dt = quartz_abi::DateTime {
+                year: t.year,
+                month: t.month,
+                day: t.day,
+                hour: t.hour,
+                min: t.min,
+                sec: t.sec,
+                weekday: t.wday,
+            };
+            copy_out_struct(a[0], &dt)?;
+            Ok(0)
+        }
+        nr::CPU_TIMES => {
+            let (total, idle) = sched::tick_totals();
+            let ct = quartz_abi::CpuTimes { total, idle, kernel: sched::kernel_ticks() };
+            copy_out_struct(a[0], &ct)?;
+            Ok(0)
+        }
         nr::FUTEX_WAIT => {
             if a[0] & 3 != 0 {
                 return Err(Error::InvalidArgument);

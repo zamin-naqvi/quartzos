@@ -115,8 +115,11 @@ Added in ABI v2:
   mkdir, write, append, delete; shell `mkdir/touch/write/rm`.
 - ✅ Window protocol: GUI programs are separate processes that draw into
   shared memory; the desktop composites them and routes input to them.
-- ✅ Rust GUI SDK (`libquartz::gui`) and three real apps as processes:
-  **Files**, **Notes**, **Settings**.
+- ✅ Rust GUI SDK (`libquartz::gui`) and real apps as processes:
+  **Files**, **Notes**, **Settings**, and (v3) **Calculator** (keyboard and
+  mouse, chained operations, repeat-equals, percent), **Clock** (analog and
+  digital clock, stopwatch with laps, countdown timer with a notification)
+  and **Monitor** (CPU graph, memory, sortable process table).
 - ✅ C/C++ SDK (`sdk/c`): header, crt0, libc subset, C++ runtime; C and C++
   example programs in the boot image.
 - ✅ Mouse wheel (IntelliMouse) forwarded to apps.
@@ -128,6 +131,8 @@ Added in ABI v3:
   `EXIT`, a fault or `KILL` ends every thread; the last thread tears the
   process down. `PROC_LIST` reports the thread count.
 - ✅ Futexes (`FUTEX_WAIT` with timeout, `FUTEX_WAKE`) keyed per process.
+- ✅ `TIME_NOW` (RTC date and time), `CPU_TIMES` (scheduler tick counters) and
+  the window protocol's `NOTIFY` (apps post notifications).
 - ✅ Rust `thread::spawn`/`Builder`/`join`, `sync::Mutex`/`Condvar`; the heap
   and console input are thread-safe. C: `q_thread_spawn`/`q_thread_join`,
   `q_mutex`, `q_cond`, thread-safe `malloc` and `printf`.
@@ -151,7 +156,7 @@ including graphical apps.
 1. ~~Threads within a process, plus futex-style user synchronization~~ (done, ABI v3).
 2. **Userspace compositor**: move compositing out of the desktop thread into a
    `compositor` process (the window protocol is already the boundary), then
-   the Terminal emulator and the remaining built-in apps.
+   the Terminal emulator (the last built-in app).
 3. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs); then
    the compositor can render on several cores.
 4. **Window resizing** in the protocol (new buffer on resize).

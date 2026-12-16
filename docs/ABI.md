@@ -15,7 +15,7 @@ crate ever disagree, the crate is the truth and this document has a bug.
 3. `ABI_VERSION` (currently **3**) increases with every addition. v2 added
    `OBJECT_WAIT`, the writable `home/` filesystem calls, and the window
    protocol. v3 added threads (`THREAD_CREATE`, `THREAD_EXIT`), futexes
-   (`FUTEX_WAIT`, `FUTEX_WAKE`) and the thread count in `ProcInfo` (the field
+   (`FUTEX_WAIT`, `FUTEX_WAKE`), `TIME_NOW`, `CPU_TIMES`, the window protocol's`n   `NOTIFY`, and the thread count in `ProcInfo` (the field
    that was `_reserved`, always 0 before). Every earlier call is unchanged.
    Programs can read the version from `SYS_INFO` and refuse to run on an
    older kernel.
@@ -140,6 +140,8 @@ A process may hold at most 32768 user pages (128 MiB) including image and stack.
 | 14 | `THREAD_EXIT` | `code: i32` | does not return. Ends the calling thread. When the last thread of a process ends this way, the process exits with `code`. |
 | 15 | `FUTEX_WAIT` | `addr, expected: u32, timeout_ms` | If the `u32` at `addr` still equals `expected`, sleeps until a `FUTEX_WAKE` on `addr` (returns 0) or the timeout (returns 1); `u64::MAX` waits forever. If the value differs, returns `WouldBlock` at once. The compare and the sleep are atomic with respect to `FUTEX_WAKE`. `addr` must be 4-byte aligned (`InvalidArgument`) and mapped (`BadAddress`). Wakeups may be spurious: re-check the condition. |
 | 16 | `FUTEX_WAKE` | `addr, count` | number of threads woken (at most `count`). |
+| 17 | `TIME_NOW` | `out_ptr` | 0 and fills `DateTime` from the real-time clock, as the firmware keeps it (no time zones yet). |
+| 18 | `CPU_TIMES` | `out_ptr` | 0 and fills `CpuTimes`: ticks since boot in total, in the idle thread, and in kernel threads. CPU use over an interval is `1 - Δidle / Δtotal`; a process's share is `ΔProcInfo::cpu_ticks / Δtotal`. |
 
 All threads of a process share its address space, handles and heap. Futex
 waiters are keyed by (process, address), so futexes never match across
@@ -207,6 +209,7 @@ connecting, the desktop sends `SETTINGS`, and again on every change.
 | 4 `CURSOR` | app → desktop | `id, shape` | Pointer over the content: 0 arrow, 1 hand, 2 text. |
 | 5 `CLOSE` | app → desktop | `id` | Close (animated). |
 | 6 `GET_SETTINGS` | app → desktop | — | Reply: `SETTINGS`. |
+| 8 `NOTIFY` | app → desktop | `title` NUL `body` (UTF-8, after the opcode) | Show a notification banner (also kept in the notification centre). Title ≤ 40, body ≤ 120 characters; longer text is cut. |
 | 7 `SET_SETTING` | app → desktop | `key, value` | Change a desktop setting (the Settings app): 1 accent (`0xRRGGBB`), 2 animations, 3 shared-element transitions, 4 cursor theme (0–2), 5 brightness (30–100), 6 volume (0–100). |
 | 100 `CREATED` | desktop → app | `id` | |
 | 101 `MOUSE` | desktop → app | `id, kind, x, y, extra` | Content coordinates. `kind`: 0 move (`extra` = button held), 1 down, 2 up, 3 leave, 4 wheel (`extra` = notches, positive towards the user). After a press, moves and the release go to the same window even outside it. |
@@ -246,6 +249,13 @@ struct ExitStatus {         // 16 bytes
 }
 
 struct RecvInfo { len: u64, handle: u64 }
+
+struct DateTime {           // 8 bytes (v3)
+    year: u16, month: u8 /* 1-12 */, day: u8 /* 1-31 */,
+    hour: u8, min: u8, sec: u8, weekday: u8 /* 0 = Sunday */,
+}
+
+struct CpuTimes { total: u64, idle: u64, kernel: u64 }   // 24 bytes (v3)
 ```
 
 ## Console protocol v1

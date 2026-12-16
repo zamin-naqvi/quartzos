@@ -61,8 +61,10 @@ pub(crate) struct IconGlyph {
 
 include!(concat!(env!("OUT_DIR"), "/gui_assets.rs"));
 
+/// Sizes from 36 px up use the display faces (40, 56; Regular), which only
+/// contain digits, `. , : - + = % ( ) e`, `× ÷ −` and space.
 fn face(size: i32, bold: bool) -> &'static FaceData {
-    let set = if bold { BOLD } else { REGULAR };
+    let set = if size >= 36 { DISPLAY } else if bold { BOLD } else { REGULAR };
     let mut best = &set[0];
     for f in set {
         if (f.px - size).abs() < (best.px - size).abs() {
@@ -83,8 +85,16 @@ struct Glyph {
 
 fn glyph(f: &FaceData, ch: char) -> Option<Glyph> {
     let c = ch as u32;
-    let c = if (0x20..=0x7e).contains(&c) { c } else if c == 0 { return None } else { b'?' as u32 };
-    let i = (c - 0x20) as usize * 14;
+    let idx = if (0x20..=0x7e).contains(&c) {
+        (c - 0x20) as usize
+    } else if c == 0 {
+        return None;
+    } else if let Some(k) = EXTRA_CHARS.chars().position(|e| e == ch) {
+        95 + k
+    } else {
+        (b'?' - 0x20) as usize
+    };
+    let i = idx * 14;
     let b = f.meta;
     let r16 = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]) as i32;
     Some(Glyph {
@@ -164,6 +174,50 @@ fn isqrt(n: u32) -> u32 {
         y = (x + n / x) / 2;
     }
     x
+}
+
+fn isqrt64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// sin(i * 6 degrees) * 10000 for i in 0..=15 (a quarter turn in 60ths).
+const SIN60: [i32; 16] = [0, 1045, 2079, 3090, 4067, 5000, 5878, 6691, 7431, 8090, 8660, 9135, 9511, 9781, 9945, 10000];
+
+/// Direction of position `i` of 60 around a dial, clockwise from 12
+/// o'clock, as (x, y) * 10000 in screen coordinates (y grows downwards).
+pub fn dial(i: i32) -> (i32, i32) {
+    let i = i.rem_euclid(60);
+    let s = |k: i32| -> i32 {
+        let k = k.rem_euclid(60);
+        match k {
+            0..=15 => SIN60[k as usize],
+            16..=30 => SIN60[(30 - k) as usize],
+            31..=45 => -SIN60[(k - 30) as usize],
+            _ => -SIN60[(60 - k) as usize],
+        }
+    };
+    (s(i), -s(i + 15))
+}
+
+/// Like [`dial`] with sub-steps: `pos` in 1/`div` of a 60th.
+pub fn dial_fine(pos: i32, div: i32) -> (i32, i32) {
+    let div = div.max(1);
+    let i = pos.div_euclid(div);
+    let f = pos.rem_euclid(div);
+    let (ax, ay) = dial(i);
+    let (bx, by) = dial(i + 1);
+    // Linear interpolation between neighbouring 6-degree steps is within
+    // 0.2 % of the true direction: invisible at clock-hand lengths.
+    (ax + (bx - ax) * f / div, ay + (by - ay) * f / div)
 }
 
 #[inline]
@@ -287,6 +341,52 @@ impl<'a> Canvas<'a> {
                 i += 1;
             }
         }
+    }
+
+    /// Anti-aliased line with round caps, `width` in 1/16 px (16 = 1 px).
+    /// Endpoints are in 1/16 px too, so hands and graphs can sit between
+    /// pixels.
+    pub fn line16(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: Rgb) {
+        let hw = (width / 2).max(4) as i64;
+        let (ax, ay, bx, by) = (x0 as i64, y0 as i64, x1 as i64, y1 as i64);
+        let (dx, dy) = (bx - ax, by - ay);
+        let l2 = dx * dx + dy * dy;
+        let len = isqrt64(l2 as u64) as i64;
+        let pad = hw + 16;
+        let px0 = ((ax.min(bx) - pad) >> 4) as i32;
+        let py0 = ((ay.min(by) - pad) >> 4) as i32;
+        let px1 = ((ax.max(bx) + pad) >> 4) as i32;
+        let py1 = ((ay.max(by) + pad) >> 4) as i32;
+        let cl = self.clip;
+        for py in py0.max(cl.y).max(0)..=py1.min(cl.y + cl.h - 1).min(self.h - 1) {
+            for px in px0.max(cl.x).max(0)..=px1.min(cl.x + cl.w - 1).min(self.w - 1) {
+                let (qx, qy) = (px as i64 * 16 + 8, py as i64 * 16 + 8);
+                let (ex, ey) = (qx - ax, qy - ay);
+                let t = ex * dx + ey * dy;
+                let d = if l2 == 0 || t <= 0 {
+                    isqrt64((ex * ex + ey * ey) as u64) as i64
+                } else if t >= l2 {
+                    let (fx, fy) = (qx - bx, qy - by);
+                    isqrt64((fx * fx + fy * fy) as u64) as i64
+                } else {
+                    (ex * dy - ey * dx).abs() / len.max(1)
+                };
+                let cov = (hw + 8 - d).clamp(0, 16);
+                if cov > 0 {
+                    self.put(px, py, c, (cov * 255 / 16) as u32);
+                }
+            }
+        }
+    }
+
+    /// [`line16`](Self::line16) in whole pixels.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: Rgb) {
+        self.line16(x0 * 16 + 8, y0 * 16 + 8, x1 * 16 + 8, y1 * 16 + 8, width * 16, c);
+    }
+
+    /// 1 px circle outline.
+    pub fn ring(&mut self, cx: i32, cy: i32, rad: i32, c: Rgb) {
+        self.stroke(Rect::new(cx - rad, cy - rad, rad * 2, rad * 2), rad, c);
     }
 
     pub fn circle(&mut self, cx: i32, cy: i32, rad: i32, c: Rgb) {
@@ -456,6 +556,16 @@ impl Window {
 
     pub fn close(&self) {
         self.send(&[win::CLOSE, self.id]);
+    }
+
+    /// Post a notification banner (also kept in the notification centre).
+    pub fn notify(&self, title: &str, body: &str) {
+        let mut m = Vec::new();
+        m.extend_from_slice(&win::NOTIFY.to_le_bytes());
+        m.extend_from_slice(title.as_bytes());
+        m.push(0);
+        m.extend_from_slice(body.as_bytes());
+        let _ = self.ch.send_all(&m);
     }
 
     /// Change a desktop-wide setting (`win::S_*`).

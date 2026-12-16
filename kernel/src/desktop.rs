@@ -65,7 +65,14 @@ const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "A
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 3] = [(1, "bin/files"), (3, "bin/settings"), (7, "bin/notes")];
+const PROGRAMS: [(usize, &str); 6] = [
+    (1, "bin/files"),
+    (2, "bin/monitor"),
+    (3, "bin/settings"),
+    (5, "bin/calculator"),
+    (6, "bin/clock"),
+    (7, "bin/notes"),
+];
 
 fn program_of(app: usize) -> Option<&'static str> {
     PROGRAMS.iter().find(|(a, _)| *a == app).map(|(_, p)| *p)
@@ -733,6 +740,16 @@ impl Shell {
                     _ => {}
                 }
                 self.dirty = true;
+            }
+            win::NOTIFY => {
+                let text = String::from_utf8_lossy(d.get(4..).unwrap_or(&[])).into_owned();
+                let (title, body) = text.split_once('\0').unwrap_or((text.as_str(), ""));
+                let title: String = title.chars().take(40).collect();
+                let body: String = body.chars().take(120).collect();
+                if !title.is_empty() {
+                    self.notify(&title, &body);
+                    self.dirty = true;
+                }
             }
             _ => {}
         }

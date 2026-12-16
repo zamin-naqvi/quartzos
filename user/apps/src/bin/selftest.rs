@@ -665,6 +665,17 @@ fn abi_v3(t: &mut T) {
     let v = process::sys_info().abi_version;
     t.check("SYS_INFO reports ABI v3", v == 3, &format!("got {v}"));
 
+    let dt = process::time_now();
+    let sane = (2000..2200).contains(&dt.year) && (1..=12).contains(&dt.month) && (1..=31).contains(&dt.day) && dt.hour < 24 && dt.min < 60 && dt.sec < 61 && dt.weekday < 7;
+    t.check("TIME_NOW returns a valid date and time", sane, &format!("{dt:?}"));
+    let a = process::cpu_times();
+    process::sleep_ms(30);
+    let b = process::cpu_times();
+    let ok = a.total > 0 && a.idle <= a.total && a.kernel <= a.total && b.total > a.total && b.idle >= a.idle;
+    t.check("CPU_TIMES counters are consistent and advance", ok, &format!("{a:?} then {b:?}"));
+    let r = raw(nr::TIME_NOW, [0x10, 0, 0, 0, 0]);
+    t.check("TIME_NOW to a bad pointer -> BadAddress", r == Err(Error::BadAddress), &format!("{r:?}"));
+
     let r = thread::spawn(|| 6 * 7).map(|h| h.join());
     t.check("spawn + join returns the thread's value", r == Ok(42), &format!("{r:?}"));
 
