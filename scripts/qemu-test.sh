@@ -108,6 +108,12 @@ for k in keys:
     if k.startswith("{click:"):
         x, y = [int(v) for v in k[7:-1].split(",")]
         move_to(x, y); click()
+    elif k in ("{wheel-down}", "{wheel-up}"):
+        b = "wheel-down" if k == "{wheel-down}" else "wheel-up"
+        for down in (True, False):
+            cmd({"execute": "input-send-event", "arguments": {"events": [
+                {"type": "btn", "data": {"button": b, "down": down}}]}})
+            time.sleep(0.05)
     elif k.startswith("{shot:"):
         cmd({"execute": "screendump", "arguments": {"filename": "build/" + k[6:-1] + ".png", "format": "png"}})
         time.sleep(0.5)

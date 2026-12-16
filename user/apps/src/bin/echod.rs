@@ -52,7 +52,10 @@ fn main(args: Args) -> i32 {
             }
         }
         if idle {
-            process::sleep_ms(1);
+            // Sleep until a client connects or sends (up to 31 clients watched).
+            let mut hs: Vec<u64> = vec![port.0.raw()];
+            hs.extend(clients.iter().take(31).map(|c| c.0.raw()));
+            let _ = libquartz::ipc::wait(&hs, 1000);
         }
     }
 }

@@ -220,6 +220,7 @@ impl Shell {
             "kill" => self.kill(&rest),
             "ls" => self.ls(rest.first().copied()),
             "cat" => self.cat(&rest),
+            "mkdir" | "touch" | "rm" | "write" => self.file_cmd(cmd, &rest),
             "jobs" => self.list_jobs(),
             "history" => {
                 for (i, h) in self.history.iter().enumerate() {
@@ -250,6 +251,10 @@ impl Shell {
              \x20 kill <pid>        terminate a process you started\n\
              \x20 ls [prefix]       list boot-image files (ls bin = programs)\n\
              \x20 cat <file>        print a file\n\
+             \x20 mkdir <dir>       create a folder in home/\n\
+             \x20 touch <file>      create an empty file in home/\n\
+             \x20 write <file> text replace a home/ file's contents\n\
+             \x20 rm <path>         delete a home/ file or folder\n\
              \x20 jobs              background jobs\n\
              \x20 history           previous commands (Up/Down to recall)\n\
              \x20 test              run the system self-tests\n\
@@ -373,6 +378,29 @@ impl Shell {
         }
     }
 
+    fn file_cmd(&mut self, cmd: &str, rest: &[&str]) {
+        let Some(path) = rest.first() else {
+            self.out(&format!("usage: {cmd} <path>\n"));
+            self.last_status = 2;
+            return;
+        };
+        let r = match cmd {
+            "mkdir" => fs::mkdir(path),
+            "touch" => if fs::size(path).is_ok() { Ok(()) } else { fs::write(path, b"") },
+            "rm" => fs::delete(path),
+            _ => {
+                let mut text = rest[1..].join(" ");
+                text.push('\n');
+                fs::write(path, text.as_bytes())
+            }
+        };
+        if let Err(e) = r {
+            let hint = if e == Error::PermissionDenied { " (only home/ is writable)" } else { "" };
+            self.out(&format!("{cmd}: {path}: {}{hint}\n", e.name()));
+            self.last_status = 1;
+        }
+    }
+
     fn list_jobs(&self) {
         if self.jobs.is_empty() {
             self.out("no background jobs\n");
@@ -463,7 +491,14 @@ impl Shell {
                 }
             }
             if idle {
-                process::sleep_ms(2);
+                // Block until the program prints, the user types, or the
+                // program's console closes (it exited). The timeout covers a
+                // program that handed its console away and keeps running.
+                if let Some(con) = io::console_handle() {
+                    let _ = libquartz::ipc::wait(&[mine.0.raw(), con], 200);
+                } else {
+                    process::sleep_ms(2);
+                }
             }
         };
         // Output written just before exit is still queued.

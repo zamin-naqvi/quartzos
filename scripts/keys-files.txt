@@ -1,0 +1,25 @@
+{enter}
+{wait:2}
+mkdir home/Documents/Projects
+{enter}
+write home/Documents/todo.txt finish the compositor
+{enter}
+touch home/Documents/ideas.txt
+{enter}
+ls home
+{enter}
+cat home/documents/todo.txt
+{enter}
+cat home/Documents/todo.txt
+{enter}
+rm bin/shell
+{enter}
+{wait:1}
+{click:496,747}
+{wait:3}
+{click:100,200}
+{wait:1}
+{wheel-down}
+{wheel-down}
+{wait:1}
+{shot:shot-files2}

@@ -356,6 +356,8 @@ pub enum Event {
     MouseDown { x: i32, y: i32 },
     MouseUp { x: i32, y: i32 },
     MouseLeave,
+    /// Wheel notches over the window (positive = scroll down / towards you).
+    Wheel(i32),
     /// A console-protocol byte: ASCII, 0x08 Backspace, `\n` Enter, Ctrl+key
     /// as 0x01..0x1A; arrow keys arrive as [`Event::Arrow`].
     Key(u8),
@@ -470,6 +472,7 @@ impl Window {
                     win::MOUSE_DOWN => Event::MouseDown { x, y },
                     win::MOUSE_UP => Event::MouseUp { x, y },
                     win::MOUSE_LEAVE => Event::MouseLeave,
+                    win::MOUSE_WHEEL => Event::Wheel(w(5) as i32),
                     _ => Event::MouseMove { x, y, down: w(5) != 0 },
                 };
                 // Collapse runs of motion: only the latest position matters.

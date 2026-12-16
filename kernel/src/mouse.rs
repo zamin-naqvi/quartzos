@@ -22,9 +22,13 @@ static MAX_Y: AtomicI32 = AtomicI32::new(799);
 
 struct PacketState {
     cycle: u8,
-    bytes: [u8; 3],
+    bytes: [u8; 4],
 }
-static STATE: IrqMutex<PacketState> = IrqMutex::new(PacketState { cycle: 0, bytes: [0; 3] });
+static STATE: IrqMutex<PacketState> = IrqMutex::new(PacketState { cycle: 0, bytes: [0; 4] });
+/// The mouse speaks the IntelliMouse protocol (4-byte packets with a wheel).
+static WHEEL_MODE: AtomicBool = AtomicBool::new(false);
+/// Wheel notches since the last 	ake_wheel (positive = towards the user).
+static WHEEL: AtomicI32 = AtomicI32::new(0);
 
 fn status() -> u8 {
     unsafe { Port::<u8>::new(STATUS_CMD).read() }
@@ -85,7 +89,37 @@ pub fn init() {
     write_data(cfg);
 
     mouse_cmd(0xF6); // defaults
+
+    // IntelliMouse handshake: sample rates 200, 100, 80, then read the ID.
+    // ID 3 means the mouse now sends a 4th byte with the wheel delta.
+    for rate in [200u8, 100, 80] {
+        mouse_cmd(0xF3);
+        mouse_cmd(rate);
+    }
+    write_cmd(0xD4);
+    write_data(0xF2);
+    let mut id = 0u8;
+    if wait_output_full() {
+        let ack = read_data();
+        if ack == 0xFA && wait_output_full() {
+            id = read_data();
+        }
+    }
+    WHEEL_MODE.store(id == 3 || id == 4, Ordering::Relaxed);
+    mouse_cmd(0xF3);
+    mouse_cmd(100); // normal sample rate
+
     mouse_cmd(0xF4); // enable data reporting
+}
+
+/// Is wheel reporting active?
+pub fn has_wheel() -> bool {
+    WHEEL_MODE.load(Ordering::Relaxed)
+}
+
+/// Consume accumulated wheel notches.
+pub fn take_wheel() -> i32 {
+    WHEEL.swap(0, Ordering::Relaxed)
 }
 
 /// Called by the IRQ 12 handler with the byte available on port 0x60.
@@ -109,8 +143,19 @@ pub fn on_byte(byte: u8) {
             st.bytes[1] = byte;
             st.cycle = 2;
         }
-        _ => {
+        2 if WHEEL_MODE.load(Ordering::Relaxed) => {
             st.bytes[2] = byte;
+            st.cycle = 3;
+        }
+        _ => {
+            if st.cycle == 3 {
+                st.bytes[3] = byte;
+                // low 4 bits: signed wheel delta (-8..7)
+                let z = ((byte & 0x0F) as i8) << 4 >> 4;
+                WHEEL.fetch_add(z as i32, Ordering::Relaxed);
+            } else {
+                st.bytes[2] = byte;
+            }
             st.cycle = 0;
             let flags = st.bytes[0];
             let dx = st.bytes[1] as i8 as i32;

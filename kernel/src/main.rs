@@ -133,6 +133,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         );
         kbd::init();
         mouse::init();
+        serial_println!("mouse: PS/2, wheel {}", if mouse::has_wheel() { "enabled (IntelliMouse)" } else { "not available" });
         x86_64::instructions::interrupts::enable();
 
         // Confirm timer interrupts fire: ~TICK_HZ/10 ticks should elapse over 100 ms.

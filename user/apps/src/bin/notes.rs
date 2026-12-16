@@ -258,6 +258,12 @@ impl App {
                 }
                 Event::Key(k) => self.key(k),
                 Event::Arrow(d) => self.arrow(d),
+                Event::Wheel(d) => {
+                    // move the caret with the view so it stays visible
+                    let max = self.lines.len().saturating_sub(1) as i32;
+                    self.row = (self.row as i32 + d * 3).clamp(0, max) as usize;
+                    self.col = self.col.min(self.lines[self.row].len());
+                }
                 Event::Tick | Event::Settings(_) => {}
                 e => self.ui.event(&e),
             }

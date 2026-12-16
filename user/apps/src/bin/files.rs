@@ -245,6 +245,9 @@ impl App {
                     return 0;
                 }
                 Event::Key(k) => self.key = Some(k),
+                Event::Wheel(d) => self.scroll_by(d * 48),
+                Event::Arrow(b'B') => self.scroll_by(48),
+                Event::Arrow(b'A') => self.scroll_by(-48),
                 Event::Arrow(_) | Event::Tick | Event::Settings(_) => {}
                 e => self.ui.event(&e),
             }
@@ -256,6 +259,14 @@ impl App {
             self.frame();
             needs_frame = self.ui.down;
         }
+    }
+
+    fn scroll_by(&mut self, d: i32) {
+        let area = Self::content_rect();
+        let cols = ((area.w - 24) / TILE_W).max(1) as usize;
+        let rows = self.entries.len().div_ceil(cols) as i32;
+        let max = (rows * TILE_H + 28 - area.h).max(0);
+        self.scroll = (self.scroll + d).clamp(0, max);
     }
 
     fn handle_key(&mut self, k: u8) {

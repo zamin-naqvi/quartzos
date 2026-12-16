@@ -916,6 +916,17 @@ impl Shell {
             }
         }
         self.forward_input(down);
+        let wz = mouse::take_wheel();
+        if wz != 0 {
+            if let Some(i) = self.top_at(mx, my) {
+                if let Some(e) = &self.ext[i] {
+                    let (x, y, _, _) = self.wins[i].rect();
+                    let (cid, id) = (e.client, e.id);
+                    let (cx, cy) = (mx - x, my - y - TITLE_H);
+                    self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_WHEEL, cx as u32, cy as u32, wz as u32]));
+                }
+            }
+        }
         // exchange keystrokes/output with the shell process
         if self.term.poll() && self.wins[0].open {
             self.dirty = true;
