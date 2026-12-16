@@ -17,3 +17,4 @@ OVMF_VARS*.fd
 
 # Original logo source (canonical copy lives at assets/logo.png)
 /Minimalist Black Gem Emblem.png
+sdk/c/out/

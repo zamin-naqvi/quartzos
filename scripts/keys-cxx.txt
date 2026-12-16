@@ -1,0 +1,8 @@
+{enter}
+{wait:2}
+cxxdemo
+{enter}
+{wait:2}
+chello a
+{enter}
+{wait:2}

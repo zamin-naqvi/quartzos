@@ -167,9 +167,33 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -
     halt();
 }
 
+/// Watchdog: the same kernel thread interrupted in kernel mode on every tick
+/// for 2 s means it is spinning (a bug). Report where, once per episode.
+static WD_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WD_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn watchdog(frame: &InterruptStackFrame) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if from_user(frame) {
+        WD_TICKS.store(0, Relaxed);
+        return;
+    }
+    let tid = sched::current_tid();
+    // tid 0: before the scheduler starts (long boot self-tests are expected).
+    if tid == 0 || tid != WD_TID.swap(tid, Relaxed) || sched::is_idle(tid) {
+        WD_TICKS.store(0, Relaxed);
+        return;
+    }
+    let n = WD_TICKS.fetch_add(1, Relaxed) + 1;
+    if n == sched::TICK_HZ as u64 * 2 || n % (sched::TICK_HZ as u64 * 10) == 0 {
+        serial_println!("watchdog: thread {} busy in kernel for {} ticks at rip {:#x}", tid, n, frame.instruction_pointer.as_u64());
+    }
+}
+
 extern "x86-interrupt" fn timer_handler(frame: InterruptStackFrame) {
     apic::on_tick();
     apic::eoi();
+    watchdog(&frame);
     sched::tick(); // may context-switch to another thread
     // Back on this thread, about to return to user mode: a safe point to
     // honour a pending kill.

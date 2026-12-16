@@ -520,8 +520,10 @@ impl Canvas {
             let full_row = j < band || j >= h - band;
             let mut i = 0;
             while i < w {
-                if !full_row && i == band {
-                    i = (w - band).max(band); // skip the interior span
+                // Skip the interior span. Only when there is one: for shapes
+                // narrower than two bands the jump would not advance.
+                if !full_row && i == band && w - band > band {
+                    i = w - band;
                     continue;
                 }
                 let px = x + i;

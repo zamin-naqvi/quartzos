@@ -23,6 +23,11 @@ for p in "${USER_PROGRAMS[@]}"; do
     cp "$USER_BIN/$p" "build/initrd/bin/$p"
     strip --strip-debug "build/initrd/bin/$p" 2>/dev/null || true
 done
+echo "[build] C/C++ SDK and programs (sdk/c)"
+bash sdk/c/build.sh
+for p in sdk/c/out/bin/*; do
+    [ -f "$p" ] && cp "$p" "build/initrd/bin/$(basename "$p")"
+done
 cp -r rootfs/. build/initrd/
 ( cd build/initrd && tar --format=ustar --owner=0 --group=0 --sort=name -cf ../initrd.tar . )
 tar -tvf build/initrd.tar | awk '{print "        " $3 "\t" $6}'

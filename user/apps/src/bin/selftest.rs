@@ -169,6 +169,25 @@ fn abi_v2(t: &mut T) {
         Ok(!created)
     })();
     t.check("window protocol: undersized buffer refused", bad == Ok(true), &format!("{bad:?}"));
+
+    // Programs written in C and C++ (sdk/c) run on the same ABI.
+    if fs::size("bin/chello").is_ok() {
+        match run_quiet("chello", &["x", "y"]) {
+            Ok((st, out)) => {
+                t.check("C program: exit code = argc - 1", st.kind == exit_kind::EXITED && st.code == 2, &process::describe(&st));
+                t.check("C program: printf, heap and files", out.contains("argv[2] = y") && out.contains("heap + sort: ok") && out.contains("file round trip: ok"), &out);
+            }
+            Err(e) => t.check("C program runs", false, e.name()),
+        }
+        match run_quiet("cxxdemo", &[]) {
+            Ok((st, out)) => t.check(
+                "C++ program: classes, virtuals, templates, lambdas, global ctors",
+                st.code == 0 && out.contains("global constructor ran: yes") && out.contains("total area 34"),
+                &out,
+            ),
+            Err(e) => t.check("C++ program runs", false, e.name()),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ syscalls

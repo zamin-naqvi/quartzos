@@ -357,7 +357,8 @@ pub fn tick() {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let now = NOW_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    NOW_TICKS.fetch_add(1, Ordering::Relaxed);
+    let now = crate::apic::now_ms();
     with(|s| {
         s.total_ticks += 1;
         let cur = s.current;
@@ -405,6 +406,10 @@ pub fn yield_now() {
     crate::sync::without_interrupts(schedule);
 }
 
+pub fn is_idle(tid: Tid) -> bool {
+    SCHED.lock().as_ref().is_some_and(|s| s.idle == tid)
+}
+
 pub fn current_tid() -> Tid {
     SCHED.lock().as_ref().map_or(0, |s| s.current)
 }
@@ -430,14 +435,14 @@ pub fn prepare_block() {
 
 /// Like [`prepare_block`], but also wake after `ms` milliseconds.
 pub fn prepare_block_timeout(ms: u64) {
-    let ticks = (ms * TICK_HZ as u64).div_ceil(1000).max(1);
+    let deadline = crate::apic::now_ms() + ms;
     with(|s| {
         let cur = s.current;
         let t = s.threads.get_mut(&cur).unwrap();
         if t.state == State::Running {
             t.state = State::Sleeping;
             t.timed_wait = true;
-            t.wake_at = NOW_TICKS.load(Ordering::Relaxed) + ticks;
+            t.wake_at = deadline;
             s.sleepers.push(cur);
         }
     });
@@ -493,7 +498,8 @@ pub fn sleep_ms(ms: u64) {
         crate::apic::delay_ms(ms);
         return;
     }
-    let ticks = (ms * TICK_HZ as u64).div_ceil(1000).max(1);
+    // Deadline on the millisecond clock, checked every tick: never wakes early.
+    let deadline = crate::apic::now_ms() + ms.max(1);
     crate::sync::without_interrupts(|| {
         let sleep = with(|s| {
             let cur = s.current;
@@ -503,7 +509,7 @@ pub fn sleep_ms(ms: u64) {
             }
             t.state = State::Sleeping;
             t.timed_wait = false;
-            t.wake_at = NOW_TICKS.load(Ordering::Relaxed) + ticks;
+            t.wake_at = deadline;
             s.sleepers.push(cur);
             true
         });
