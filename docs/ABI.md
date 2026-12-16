@@ -15,7 +15,7 @@ crate ever disagree, the crate is the truth and this document has a bug.
 3. `ABI_VERSION` (currently **3**) increases with every addition. v2 added
    `OBJECT_WAIT`, the writable `home/` filesystem calls, and the window
    protocol. v3 added threads (`THREAD_CREATE`, `THREAD_EXIT`), futexes
-   (`FUTEX_WAIT`, `FUTEX_WAKE`), `TIME_NOW`, `CPU_TIMES`, the window protocol's
+   (`FUTEX_WAIT`, `FUTEX_WAKE`), `TIME_NOW`, `CPU_TIMES`, `POWER`, the window protocol's
    `NOTIFY`, and the thread count in `ProcInfo` (the field
    that was `_reserved`, always 0 before). Every earlier call is unchanged.
    Programs can read the version from `SYS_INFO` and refuse to run on an
@@ -143,6 +143,7 @@ A process may hold at most 32768 user pages (128 MiB) including image and stack.
 | 16 | `FUTEX_WAKE` | `addr, count` | number of threads woken (at most `count`). |
 | 17 | `TIME_NOW` | `out_ptr` | 0 and fills `DateTime` from the real-time clock, as the firmware keeps it (no time zones yet). |
 | 18 | `CPU_TIMES` | `out_ptr` | 0 and fills `CpuTimes`: ticks since boot in total, in the idle thread, and in kernel threads. CPU use over an interval is `1 - Δidle / Δtotal`; a process's share is `ΔProcInfo::cpu_ticks / Δtotal`. |
+| 19 | `POWER` | `action` | `1` save `home/` and power off, `2` save and restart. Does not return on success; `NotFound` if no power-off method worked. Any process may call it (there are no users yet). |
 
 All threads of a process share its address space, handles and heap. Futex
 waiters are keyed by (process, address), so futexes never match across
@@ -179,11 +180,14 @@ including any handles they carry.
 
 ### Files
 
-There is no disk driver or VFS yet (Phases 8–9). Two stores are visible:
+There is no general VFS yet (Phase 9). Two stores are visible:
 
 - the **boot image** (read-only): programs in `bin/` and a few text files;
-- **`home/`** (read/write, v2): kept in RAM for the session, lost at reboot.
-  It starts with `Documents`, `Downloads`, `Pictures` and `Desktop`. Paths are
+- **`home/`** (read/write, v2): held in memory. If the machine has a data
+  disk (an empty SATA disk, or one QuartzOS already uses), the whole tree is
+  saved to it about a second after changes stop (at most 5 s while changes
+  keep coming), and before `POWER`; it is loaded back at boot. Without a data
+  disk it lasts until reboot. It starts with `Documents`, `Downloads`, `Pictures` and `Desktop`. Paths are
   case-sensitive, at most 255 bytes, with no empty, `.` or `..` components.
   Files are at most 4 MiB; all of `home/` at most 64 MiB.
 

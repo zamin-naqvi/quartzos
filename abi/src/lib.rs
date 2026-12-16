@@ -78,6 +78,10 @@ pub mod nr {
     /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
     /// for CPU-usage displays. (v3)
     pub const CPU_TIMES: u64 = 18;
+    /// `(action) -> !` — save `home/` and power off (`POWER_OFF`) or
+    /// restart (`POWER_RESTART`). Returns `Error` only if powering off
+    /// failed. (v3)
+    pub const POWER: u64 = 19;
     /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
     pub const CHANNEL_CREATE: u64 = 20;
     /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
@@ -416,6 +420,10 @@ pub struct SysInfo {
     /// bit 0 APIC, 1 x2APIC, 2 TSC, 3 SSE2
     pub cpu_features: u64,
 }
+
+/// `POWER` actions.
+pub const POWER_OFF: u64 = 1;
+pub const POWER_RESTART: u64 = 2;
 
 /// `TIME_NOW` result. 8 bytes.
 #[repr(C)]

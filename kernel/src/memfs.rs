@@ -1,13 +1,16 @@
-//! Writable in-memory filesystem mounted at `home/`.
+//! Writable filesystem mounted at `home/`, held in memory.
 //!
-//! Until there is a disk driver and VFS (Phases 8–9), user files live in RAM:
-//! they survive for the whole session but are lost at reboot. Paths are plain
-//! strings like `home/Documents/notes.txt`; directories are explicit entries.
-//! The boot image (`bootfs`) stays read-only alongside it.
+//! Every change bumps a counter; when the machine has a data disk,
+//! `homestore` writes a snapshot of the whole tree to it shortly after
+//! changes stop and loads it back at boot, so files survive reboots. Without
+//! a data disk they last until the machine reboots. Paths are plain strings
+//! like `home/Documents/notes.txt`; directories are explicit entries. The
+//! boot image (`bootfs`) stays read-only alongside it.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use quartz_abi::{Error, HOME, MAX_FILE};
 
@@ -22,7 +25,23 @@ struct Fs {
 static FS: IrqMutex<Fs> = IrqMutex::new(Fs { files: BTreeMap::new(), dirs: BTreeSet::new(), bytes: 0 });
 
 /// Total bytes all files may occupy (keeps a runaway app from eating RAM).
-const MAX_TOTAL: usize = 64 * 1024 * 1024;
+pub const MAX_TOTAL: usize = 64 * 1024 * 1024;
+
+/// Bumped on every successful change; `homestore` compares it with what it
+/// last saved.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Uptime (ms) of the last change.
+static LAST_CHANGE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn changed() {
+    CHANGES.fetch_add(1, Ordering::AcqRel);
+    LAST_CHANGE_MS.store(crate::apic::now_ms(), Ordering::Release);
+}
+
+/// (change counter, uptime ms of the last change)
+pub fn changes() -> (u64, u64) {
+    (CHANGES.load(Ordering::Acquire), LAST_CHANGE_MS.load(Ordering::Acquire))
+}
 
 fn norm(path: &str) -> Result<String, Error> {
     let p = path.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/');
@@ -53,9 +72,118 @@ pub fn init() {
     for d in ["home/Documents", "home/Pictures", "home/Downloads", "home/Desktop"] {
         fs.dirs.insert(d.to_string());
     }
-    let welcome = b"Welcome to QuartzOS.\n\nThis folder is your home. Files you create here are kept in memory\nuntil the machine reboots (there is no disk driver yet).\n\nTry the Files app to browse, and Notes to edit text.\n".to_vec();
+    let welcome = WELCOME_RAM.to_vec();
     fs.bytes += welcome.len();
     fs.files.insert("home/Documents/Welcome.txt".to_string(), welcome);
+}
+
+const WELCOME_RAM: &[u8] = b"Welcome to QuartzOS.\n\nThis folder is your home. This machine has no data disk, so files you\ncreate here are kept in memory until it reboots.\n\nTry the Files app to browse, and Notes to edit text.\n";
+pub const WELCOME_DISK: &[u8] = b"Welcome to QuartzOS.\n\nThis folder is your home. Files you create here are saved to the data\ndisk a moment after you change them, and are still here after a reboot.\n\nTry the Files app to browse, and Notes to edit text.\n";
+
+/// Replace the welcome note (only if the user hasn't changed it).
+pub fn set_welcome(text: &[u8]) {
+    let mut fs = FS.lock();
+    let p = "home/Documents/Welcome.txt";
+    if fs.files.get(p).is_some_and(|f| f.as_slice() == WELCOME_RAM) {
+        fs.bytes = fs.bytes - WELCOME_RAM.len() + text.len();
+        fs.files.insert(p.to_string(), text.to_vec());
+    }
+}
+
+const SNAP_MAGIC: &[u8; 4] = b"QHF1";
+
+/// Serialize the whole tree: "QHF1", dirs (u32 count, u16 len + path), files
+/// (u32 count, u16 len + path, u32 len + data); little-endian. Returns the
+/// bytes and the change counter they correspond to.
+pub fn snapshot() -> (Vec<u8>, u64) {
+    let fs = FS.lock();
+    let gen = CHANGES.load(Ordering::Acquire);
+    let mut out = Vec::with_capacity(fs.bytes + 64 * (fs.files.len() + fs.dirs.len()) + 16);
+    out.extend_from_slice(SNAP_MAGIC);
+    out.extend_from_slice(&(fs.dirs.len() as u32).to_le_bytes());
+    for d in &fs.dirs {
+        out.extend_from_slice(&(d.len() as u16).to_le_bytes());
+        out.extend_from_slice(d.as_bytes());
+    }
+    out.extend_from_slice(&(fs.files.len() as u32).to_le_bytes());
+    for (p, data) in &fs.files {
+        out.extend_from_slice(&(p.len() as u16).to_le_bytes());
+        out.extend_from_slice(p.as_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    (out, gen)
+}
+
+/// Replace the tree with a snapshot. Entries with invalid paths, files whose
+/// folder is missing, and anything over the size limits are dropped.
+pub fn restore(b: &[u8]) -> Result<(usize, usize), &'static str> {
+    struct R<'a>(&'a [u8], usize);
+    impl R<'_> {
+        fn take(&mut self, n: usize) -> Result<&[u8], &'static str> {
+            let s = self.0.get(self.1..self.1 + n).ok_or("snapshot truncated")?;
+            self.1 += n;
+            Ok(s)
+        }
+        fn u16(&mut self) -> Result<usize, &'static str> {
+            Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize)
+        }
+        fn u32(&mut self) -> Result<usize, &'static str> {
+            Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+        }
+        fn path(&mut self) -> Result<Option<String>, &'static str> {
+            let n = self.u16()?;
+            let raw = self.take(n)?;
+            Ok(core::str::from_utf8(raw).ok().and_then(|s| norm(s).ok()))
+        }
+    }
+    let mut r = R(b, 0);
+    if r.take(4)? != SNAP_MAGIC {
+        return Err("not a home snapshot");
+    }
+    let mut dirs = BTreeSet::new();
+    let nd = r.u32()?;
+    for _ in 0..nd {
+        if let Some(p) = r.path()? {
+            if p != "home" {
+                dirs.insert(p);
+            }
+        }
+    }
+    // a folder whose parent is missing would be unreachable: drop it
+    let all = dirs.clone();
+    dirs.retain(|d: &String| {
+        let mut cur = parent(d);
+        while cur != "home" {
+            if !all.contains(cur) {
+                return false;
+            }
+            cur = parent(cur);
+        }
+        true
+    });
+    let mut files = BTreeMap::new();
+    let mut bytes = 0usize;
+    let nf = r.u32()?;
+    for _ in 0..nf {
+        let p = r.path()?;
+        let n = r.u32()?;
+        let data = r.take(n)?;
+        if let Some(p) = p {
+            let pp = parent(&p);
+            let dir_ok = pp == "home" || dirs.contains(pp);
+            if dir_ok && !dirs.contains(&p) && n <= MAX_FILE && bytes + n <= MAX_TOTAL {
+                bytes += n;
+                files.insert(p, data.to_vec());
+            }
+        }
+    }
+    let counts = (dirs.len(), files.len());
+    let mut fs = FS.lock();
+    fs.dirs = dirs;
+    fs.files = files;
+    fs.bytes = bytes;
+    Ok(counts)
 }
 
 pub fn read(path: &str) -> Option<Vec<u8>> {
@@ -86,6 +214,8 @@ pub fn write(path: &str, data: &[u8], append: bool) -> Result<(), Error> {
         f.clear();
     }
     f.extend_from_slice(data);
+    drop(fs);
+    changed();
     Ok(())
 }
 
@@ -99,6 +229,8 @@ pub fn mkdir(path: &str) -> Result<(), Error> {
         return Err(Error::NotFound);
     }
     fs.dirs.insert(p);
+    drop(fs);
+    changed();
     Ok(())
 }
 
@@ -110,6 +242,8 @@ pub fn delete(path: &str) -> Result<(), Error> {
     let mut fs = FS.lock();
     if let Some(f) = fs.files.remove(&p) {
         fs.bytes -= f.len();
+        drop(fs);
+        changed();
         return Ok(());
     }
     if !fs.dirs.remove(&p) {
@@ -123,6 +257,8 @@ pub fn delete(path: &str) -> Result<(), Error> {
         }
     }
     fs.dirs.retain(|d| !d.starts_with(&prefix));
+    drop(fs);
+    changed();
     Ok(())
 }
 

@@ -72,7 +72,9 @@ and shared memory. The desktop Terminal runs `bin/shell` as a user process.
 Graphical apps (Files, Notes, Settings, Calculator, Clock, Monitor) are
 separate processes too, using
 the window protocol; programs can be written in Rust (`user/libquartz`) or
-C/C++ (`sdk/c`). Type `test` in the terminal to run the 97-check self-test
+C/C++ (`sdk/c`). `home/` is saved to a data disk (SATA/AHCI) and survives
+reboots; Shut Down and Restart (Control Center or the shell) save it first
+and use ACPI. Type `test` in the terminal to run the 97-check self-test
 suite; see
 [docs/TESTING.md](docs/TESTING.md). User programs live in [`user/`](user)
 (Rust SDK: `user/libquartz`).

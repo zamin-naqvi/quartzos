@@ -433,6 +433,11 @@ int write_file(const char *path, const void *data, size_t n) {
     return q_is_error(r) ? (int)r : 0;
 }
 
+int remove_file(const char *path) {
+    i64 r = q_fs_delete(path, strlen(path));
+    return q_is_error(r) ? (int)r : 0;
+}
+
 /* --------------------------------------------------------------- exit */
 
 void exit(int code) {

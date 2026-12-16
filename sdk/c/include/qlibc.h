@@ -47,6 +47,8 @@ void   fflush_console(void);
  * *len receives the size. */
 void  *read_file(const char *path, size_t *len);
 int    write_file(const char *path, const void *data, size_t n);
+/* Delete a home/ file (or a folder and everything in it). 0 or -E_*. */
+int    remove_file(const char *path);
 
 /* Threads. The heap and console output are safe to use from any thread. */
 typedef struct q_thread q_thread;

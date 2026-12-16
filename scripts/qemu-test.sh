@@ -18,6 +18,13 @@ CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 cp -f /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/qtest_vars.fd
 SOCK=/tmp/qtest.$$.sock
 rm -f build/serial.log build/qemu-shot.png
+# Data disk for home/ (persists between runs). HOME_IMG=none to boot without.
+HOME_IMG=${HOME_IMG:-build/home.img}
+HOME_ARGS=()
+if [ "$HOME_IMG" != none ]; then
+  [ -f "$HOME_IMG" ] || truncate -s 64M "$HOME_IMG"
+  HOME_ARGS=(-drive "if=none,id=home,format=raw,file=$HOME_IMG" -device ide-hd,drive=home,bus=ahci.1)
+fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 
@@ -27,6 +34,7 @@ qemu-system-x86_64 -machine q35 $ACCEL -cpu max -m 1024M -smp 4 \
   -device ahci,id=ahci \
   -drive if=none,id=disk,format=raw,file=build/disk.img \
   -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
+  "${HOME_ARGS[@]}" \
   -serial file:build/serial.log -display none -vga std \
   -qmp "unix:${SOCK},server,nowait" &
 QPID=$!

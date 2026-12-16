@@ -56,6 +56,10 @@ pub enum Icon {
     Dots = 34,
     Cursor = 35,
     Hand = 36,
+    Lock = 37,
+    Restart = 38,
+    Sparkle = 39,
+    BellSlash = 40,
 }
 
 fn nearest(set: &'static [IconGlyph], size: i32) -> &'static IconGlyph {

@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod acpi;
+mod ahci;
 mod apic;
 mod aspace;
 mod assets;
@@ -26,6 +27,7 @@ mod futex;
 mod gdt;
 mod gfx;
 mod heap;
+mod homestore;
 mod icon;
 mod interrupts;
 mod ipc;
@@ -34,6 +36,8 @@ mod kstack;
 mod memfs;
 mod mouse;
 mod pmm;
+mod pci;
+mod power;
 mod process;
 mod rtc;
 mod sched;
@@ -114,6 +118,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
 
     let mut cores = 1usize;
     let mut timer_live = false;
+    power::init(boot_info.rsdp_addr, boot_info.hhdm_offset);
     if let Some(madt) = acpi::parse(boot_info.rsdp_addr, boot_info.hhdm_offset) {
         cores = madt.cpu_count;
         timer_live = true;
@@ -192,6 +197,12 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     report_memory(boot_info);
     self_test_processes();
 
+    // Phase 8 (first part): PCI, SATA disks, and home/ kept on a data disk.
+    let npci = pci::init();
+    let ndisks = ahci::init();
+    serial_println!("pci : {npci} functions; {ndisks} SATA disk(s)");
+    homestore::init();
+
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
     if timer_live {
@@ -199,6 +210,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         let (_free, _used, total) = pmm::stats();
         let total_mib = (total as u64) * 4096 / (1024 * 1024);
         sched::init();
+        if homestore::active() {
+            sched::spawn_kernel("homesync", homestore::sync_main);
+        }
         sched::start();
         desktop::run(&boot_info.framebuffer, cores, total_mib);
     }

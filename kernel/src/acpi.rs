@@ -32,6 +32,29 @@ unsafe fn rd<T: Copy>(va: u64) -> T {
     (va as *const T).read_unaligned()
 }
 
+/// Physical address of the first ACPI table with signature `sig`.
+pub fn find_table(rsdp_phys: u64, hhdm: u64, sig: &[u8; 4]) -> Option<u64> {
+    if rsdp_phys == 0 {
+        return None;
+    }
+    let rsdp = hhdm + rsdp_phys;
+    let revision: u8 = unsafe { rd(rsdp + 15) };
+    let (sdt_phys, entry_size) = if revision >= 2 {
+        (unsafe { rd::<u64>(rsdp + 24) }, 8usize)
+    } else {
+        (unsafe { rd::<u32>(rsdp + 16) } as u64, 4usize)
+    };
+    let sdt = hhdm + sdt_phys;
+    let sdt_len: u32 = unsafe { rd(sdt + 4) };
+    let entries = (sdt_len as usize).saturating_sub(36) / entry_size;
+    (0..entries).find_map(|i| {
+        let ent_ptr = sdt + 36 + (i * entry_size) as u64;
+        let table_phys = if entry_size == 8 { unsafe { rd::<u64>(ent_ptr) } } else { unsafe { rd::<u32>(ent_ptr) as u64 } };
+        let t: [u8; 4] = unsafe { rd(hhdm + table_phys) };
+        (&t == sig).then_some(table_phys)
+    })
+}
+
 /// Parse the MADT given the (physical) RSDP address and the HHDM offset.
 pub fn parse(rsdp_phys: u64, hhdm: u64) -> Option<Madt> {
     if rsdp_phys == 0 {

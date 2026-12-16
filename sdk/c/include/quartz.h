@@ -135,6 +135,9 @@ static inline i64 q_futex_wake(volatile u32 *addr, u32 count) {
 static inline i64 q_fs_read(const char *path, size_t plen, void *buf, size_t cap, u64 off) {
     return q_syscall(SYS_FS_READ, (u64)path, plen, (u64)buf, cap, off);
 }
+static inline i64 q_fs_delete(const char *path, size_t plen) {
+    return q_syscall(SYS_FS_DELETE, (u64)path, plen, 0, 0, 0);
+}
 static inline i64 q_fs_write(const char *path, size_t plen, const void *data, size_t n, u64 flags) {
     return q_syscall(SYS_FS_WRITE, (u64)path, plen, (u64)data, n, flags);
 }

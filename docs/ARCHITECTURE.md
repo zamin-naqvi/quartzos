@@ -189,7 +189,11 @@ The pieces, and where they live in `kernel/src/`:
 | `ipc.rs` | Channels, named ports, shared memory (see below). |
 | `interrupts.rs` | An exception in ring 3 terminates that process (recorded as `ExitStatus { kind: FAULT }`); an exception in ring 0 is still a kernel bug that halts. |
 | `terminal.rs` | The desktop terminal window: a VT-style emulator that runs `bin/shell` and talks to it over a channel. |
-| `memfs.rs` | Writable in-memory `home/` filesystem (session-only until there is a disk driver). |
+| `memfs.rs` | The `home/` tree in memory; counts changes and serializes/restores snapshots. |
+| `pci.rs` | PCI configuration space (ports 0xCF8/0xCFC) and a full bus scan, logged at boot. |
+| `ahci.rs` | SATA disks behind AHCI controllers: port takeover, IDENTIFY, polled READ/WRITE DMA EXT (64 KiB per command), FLUSH CACHE. ATAPI drives are skipped. |
+| `homestore.rs` | Keeps `home/` on a data disk as checksummed snapshots in two alternating slots (header written last, cache flushed around it), so a crash or power cut always leaves a complete copy. Only empty disks or disks it formatted are touched. A kernel thread saves ~1 s after changes stop. |
+| `power.rs` | ACPI shutdown (S5 from the DSDT's `\_S5_`, PM1 control from the FADT) and restart (FADT reset register, keyboard controller, triple fault), each after saving `home/`. |
 | `desktop.rs` (window server) | Serves the window protocol on port `quartz.window`: program windows are shared-memory buffers composited with the same frosted chrome, shadows and animations as the built-in windows; input goes to the window under the pointer / with focus; settings are broadcast to all clients. |
 | `cursor.rs` | Pointer sprites (arrow, hand, I-beam) rendered once per theme: AA shape, outline, soft shadow. |
 
@@ -267,8 +271,11 @@ design (see ROADMAP): the protocol is already the boundary.
 - Processes run only on the boot CPU; the other cores are online but idle.
   Going multicore needs per-CPU data (`swapgs`), per-CPU run queues and IPIs.
 - No demand paging: all memory is mapped eagerly.
-- Programs come only from the read-only boot image; user files live in RAM
-  (`home/`) and are lost at reboot (no disk driver or VFS yet).
+- Programs come only from the read-only boot image. `home/` is kept on a data
+  disk as whole-tree snapshots (fine for the small amounts of data it holds
+  today; every save rewrites everything). A real on-disk filesystem with
+  per-file writes is Phase 9.
+- Disk I/O is polled (no AHCI interrupts) and done by one kernel thread.
 - The compositor and the Terminal emulator still run in the kernel; every
   other app is a process. (The kernel keeps its old built-in Calculator,
   Clock and Monitor only as a fallback if the program can't start.)

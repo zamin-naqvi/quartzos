@@ -68,7 +68,17 @@ VirtualBox VM. Results are read from the serial port, so runs are scriptable.
    `keys-apps.txt` opens Calculator (types `12+30*2=`, expects 84), Clock
    and Monitor.
 
-4. **Interactive shell tour** (`scripts/keys-shell-tour.txt`): every built-in,
+4. **Storage and power** (QEMU and VirtualBox): `keys-persist-1.txt` writes a
+   file with the shell, `keys-persist-2.txt` boots again and reads it back;
+   `keys-shutdown.txt` writes a file and runs `shutdown` (the VM must end up
+   powered off); `keys-restart.txt` reads that file and runs `restart` (the
+   serial log shows a second boot); `keys-cc.txt` toggles Do Not Disturb and
+   restarts from the Control Center (arm, then confirm). QEMU gets a 64 MiB
+   `build/home.img` data disk automatically (`HOME_IMG=none` to boot
+   without); the VirtualBox VM gets `build/home.vdi` from
+   `scripts/vbox-attach-home.ps1`. The boot disk, which has a partition table,
+   is detected and never written.
+5. **Interactive shell tour** (`scripts/keys-shell-tour.txt`): every built-in,
    a program crash reported in the shell, background jobs, `ps`, an IPC client
    and server, Ctrl-C on a foreground program, an unknown command, `exit` and
    restarting the shell from the terminal.

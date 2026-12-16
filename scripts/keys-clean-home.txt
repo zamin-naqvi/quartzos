@@ -1,0 +1,9 @@
+{enter}
+{wait:2}
+rm home/Documents/persist.txt
+{enter}
+rm home/Documents/power.txt
+{enter}
+rm home/Documents/from-c.txt
+{enter}
+{wait:3}

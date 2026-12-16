@@ -352,6 +352,14 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             copy_out_struct(a[0], &ct)?;
             Ok(0)
         }
+        nr::POWER => match a[0] {
+            quartz_abi::POWER_OFF => {
+                crate::power::shutdown();
+                Err(Error::NotFound) // no working power-off method
+            }
+            quartz_abi::POWER_RESTART => crate::power::restart(),
+            _ => Err(Error::InvalidArgument),
+        },
         nr::FUTEX_WAIT => {
             if a[0] & 3 != 0 {
                 return Err(Error::InvalidArgument);

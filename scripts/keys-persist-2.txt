@@ -1,0 +1,5 @@
+{enter}
+{wait:2}
+cat home/Documents/persist.txt
+{enter}
+{wait:2}

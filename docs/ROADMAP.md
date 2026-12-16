@@ -160,9 +160,10 @@ including graphical apps.
 3. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs); then
    the compositor can render on several cores.
 4. **Window resizing** in the protocol (new buffer on resize).
-5. Phase 8 drivers: PCI enumeration, xHCI + USB HID (needed to use a real PC
-   booted from a USB stick, which has no PS/2), AHCI/NVMe.
-6. Phase 9: block devices, a real filesystem, `home/` persisted to disk.
+5. Phase 8 drivers: ~~PCI enumeration~~, ~~AHCI~~, xHCI + USB HID (needed to
+   use a real PC booted from a USB stick, which has no PS/2), NVMe.
+6. Phase 9: a real on-disk filesystem (today `home/` is persisted as
+   whole-tree snapshots), a VFS, installing programs to disk.
 7. GPU: virtio-gpu first (QEMU), then VMware SVGA (VirtualBox).
 
 ### Out of scope for now (explicitly)
@@ -174,19 +175,24 @@ including graphical apps.
   and an OpenGL/Vulkan driver for Qt Quick's GPU features. Revisit after items
   3 and 7 above and a libc port (e.g. a newlib or musl port).
 
-## ⬜ Phase 8 — Hardware abstraction and drivers
+## 🚧 Phase 8 — Hardware abstraction and drivers
 
-- PCI/PCIe discovery, USB.
-- Keyboard and mouse, storage controllers.
-- Display framebuffer, ACPI.
-- Audio and network foundations.
+- ✅ PCI bus scan (configuration space via ports 0xCF8/0xCFC).
+- ✅ AHCI SATA driver: polled DMA reads/writes, cache flush; tested on QEMU's
+  ICH9 AHCI and VirtualBox's IntelAhci.
+- ✅ ACPI power: shutdown (S5) and restart, from the Control Center or the
+  shell's `shutdown`/`restart`.
+- ✅ PS/2 keyboard and mouse (with wheel), UEFI GOP framebuffer.
+- ⬜ USB (xHCI + HID), NVMe, interrupts for disks, audio, network.
 
 **Deliverable:** initial hardware support.
 
-## ⬜ Phase 9 — Storage and filesystem
+## 🚧 Phase 9 — Storage and filesystem
 
-- Block-device interface and filesystem abstraction (VFS).
-- File permissions, directories, persistent storage.
+- ✅ `home/` persists on a data disk (crash-safe snapshots, two slots,
+  CRC32-checked, flushed before power-off).
+- ⬜ Block-device interface and filesystem abstraction (VFS).
+- ⬜ A real on-disk filesystem with per-file writes; file permissions.
 
 **Deliverable:** a working filesystem.
 

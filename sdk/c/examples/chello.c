@@ -27,11 +27,14 @@ int main(int argc, char **argv) {
     printf("heap + sort: %s\n", ok ? "ok" : "FAILED");
 
     const char *msg = "written by a C program\n";
-    if (write_file("home/Documents/from-c.txt", msg, strlen(msg)) == 0) {
+    const char *path = "home/chello-test.txt";
+    if (write_file(path, msg, strlen(msg)) == 0) {
         size_t n;
-        char *back = (char *)read_file("home/Documents/from-c.txt", &n);
-        printf("file round trip: %s", back && strcmp(back, msg) == 0 ? "ok\n" : "FAILED\n");
+        char *back = (char *)read_file(path, &n);
+        int same = back && strcmp(back, msg) == 0;
         free(back);
+        int gone = remove_file(path) == 0 && read_file(path, &n) == NULL;
+        printf("file round trip: %s", same && gone ? "ok\n" : "FAILED\n");
     }
     return argc - 1;
 }

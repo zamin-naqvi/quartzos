@@ -1,0 +1,7 @@
+{enter}
+{wait:2}
+write home/Documents/power.txt saved by shutdown
+{enter}
+shutdown
+{enter}
+{wait:5}

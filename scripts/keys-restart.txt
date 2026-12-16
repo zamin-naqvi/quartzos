@@ -1,0 +1,8 @@
+{enter}
+{wait:2}
+cat home/Documents/power.txt
+{enter}
+{wait:1}
+restart
+{enter}
+{wait:12}

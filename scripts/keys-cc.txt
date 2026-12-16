@@ -1,0 +1,11 @@
+{enter}
+{wait:2}
+{click:1155,27}
+{wait:1}
+{click:1030,190}
+{wait:1}
+{click:1030,364}
+{wait:1}
+{shot:shot-cc}
+{click:1030,364}
+{wait:10}

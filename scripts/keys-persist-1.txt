@@ -1,0 +1,5 @@
+{enter}
+{wait:2}
+write home/Documents/persist.txt it survives a reboot
+{enter}
+{wait:4}

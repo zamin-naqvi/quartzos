@@ -57,7 +57,7 @@ const NAPPS: usize = 8;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 348;
 const CC_W: i32 = 320;
-const CC_H: i32 = 360;
+const CC_H: i32 = 356;
 
 const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes"];
 
@@ -206,6 +206,13 @@ struct Shell {
     notif_open: bool,
     notif_pos: f32,
     cc_open: bool,
+    /// Do Not Disturb: notifications go to the centre without a banner.
+    dnd: bool,
+    /// Power button pressed once (1 shut down, 2 restart) and when; a second
+    /// press within 4 s confirms.
+    power_arm: Option<(u8, u64)>,
+    /// Confirmed power action and when (the farewell frame is drawn first).
+    power_go: Option<(u8, u64)>,
     cc_pos: f32,
     lib_open: bool,
     lib_pos: f32,
@@ -291,6 +298,18 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             shell.cursor_prev = None;
         }
         shell.present_cursor(&mut cv);
+        if let Some((action, at)) = shell.power_go {
+            if now.wrapping_sub(at) >= 300 && !shell.dirty {
+                if action == 2 {
+                    crate::power::restart();
+                }
+                crate::power::shutdown();
+                // still here: no working power-off method
+                shell.power_go = None;
+                shell.notify("Shut Down", "this machine could not be powered off; it is safe to turn it off now");
+                shell.dirty = true;
+            }
+        }
         // Sleep until the next timer tick (4 ms). The CPU goes to user
         // processes in the meantime, or halts in the idle thread.
         sched::sleep_ms(4);
@@ -352,6 +371,9 @@ impl Shell {
             notif_open: false,
             notif_pos: 0.0,
             cc_open: false,
+            dnd: false,
+            power_arm: None,
+            power_go: None,
             cc_pos: 0.0,
             lib_open: false,
             lib_pos: 0.0,
@@ -808,7 +830,9 @@ impl Shell {
         if self.notifs.len() > 50 {
             self.notifs.remove(0);
         }
-        self.last_toast_at = apic::now_ms();
+        if !self.dnd {
+            self.last_toast_at = apic::now_ms();
+        }
     }
 
     fn refresh_clock(&mut self, now: u64) {
@@ -878,6 +902,11 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
+        // An unconfirmed power button disarms after 4 s.
+        if self.power_arm.is_some_and(|(_, t)| now.wrapping_sub(t) >= 4000) {
+            self.power_arm = None;
+            self.dirty = true;
+        }
         // Repaint for the clock only when the visible text changes (once a
         // minute), unless the Clock app is showing seconds.
         let (c0, d0) = (self.clock.clone(), self.date.clone());
@@ -1446,23 +1475,20 @@ impl Shell {
         let th = 72;
         let bx = cx + pad;
         let by = cy + pad;
-        // 2x2 toggle tiles: wifi, bluetooth, airplane, moon(dnd placeholder)
+        // 2x2 tiles: animations, transitions, do not disturb, lock
         let tiles = [(0, 0), (1, 0), (0, 1), (1, 1)];
         for (idx, (c, r)) in tiles.iter().enumerate() {
             let x = bx + c * (tw + pad);
             let y = by + r * (th + pad);
             if inside(mx, my, x, y, tw, th) {
                 match idx {
-                    0 => self.wifi = !self.wifi,
-                    1 => self.bt = !self.bt,
-                    2 => {
-                        self.airplane = !self.airplane;
-                        if self.airplane {
-                            self.wifi = false;
-                            self.bt = false;
-                        }
+                    0 => self.animations = !self.animations,
+                    1 => self.transitions = !self.transitions,
+                    2 => self.dnd = !self.dnd,
+                    _ => {
+                        self.cc_open = false;
+                        self.locked = true;
                     }
-                    _ => {}
                 }
                 return;
             }
@@ -1476,6 +1502,22 @@ impl Shell {
             self.brightness = (((mx - sx) as f32 / sw as f32).clamp(0.0, 1.0)) * 0.7 + 0.3;
         } else if my >= sy2 && my < sy2 + 28 {
             self.volume = ((mx - sx) as f32 / sw as f32).clamp(0.0, 1.0);
+        }
+        // power row: press once to arm, again to confirm
+        let (py, pw) = (sy2 + 44, (CC_W - pad * 3) / 2);
+        for (i, action) in [(0, 2u8), (1, 1u8)] {
+            if inside(mx, my, bx + i * (pw + pad), py, pw, 40) {
+                let now = apic::now_ms();
+                match self.power_arm {
+                    Some((a, t)) if a == action && now.wrapping_sub(t) < 4000 => {
+                        self.power_arm = None;
+                        self.power_go = Some((action, now));
+                        self.cc_open = false;
+                    }
+                    _ => self.power_arm = Some((action, now)),
+                }
+                return;
+            }
         }
     }
 
@@ -1495,6 +1537,16 @@ impl Shell {
     fn draw(&self, cv: &mut Canvas, now: u64) {
         cv.blit_cached(&self.bg);
 
+        if let Some((action, _)) = self.power_go {
+            cv.fill_rect_blend(0, 0, self.w as usize, self.h as usize, (8, 9, 14), 225);
+            let title = if action == 2 { "Restarting" } else { "Shutting down" };
+            let tw = font::measure(title, F_BIG, true);
+            font::draw(cv, title, (self.w - tw) / 2, self.h / 2 - 30, WHITE, F_BIG, true);
+            let sub = if crate::homestore::active() { "Your files are saved" } else { "Files in home/ are not kept (no data disk)" };
+            let sw = font::measure(sub, F_BODY, false);
+            font::draw(cv, sub, (self.w - sw) / 2, self.h / 2 + 8, (200, 202, 210), F_BODY, false);
+            return;
+        }
         if self.locked {
             self.draw_lock(cv, now);
             self.dim_brightness(cv);
@@ -1579,30 +1631,55 @@ impl Shell {
         let th = 72;
         let bx = x + pad;
         let by = y + pad;
-        let toggles = [
-            ("Wi-Fi", Icon::Wifi, self.wifi, self.accent),
-            ("Bluetooth", Icon::Bluetooth, self.bt, (10, 132, 255)),
-            ("Airplane", Icon::Airplane, self.airplane, (255, 149, 10)),
-            ("Focus", Icon::Moon, false, (94, 92, 230)),
+        let tiles: [(&str, Icon, Option<bool>, Rgb); 4] = [
+            ("Animations", Icon::Sliders, Some(self.animations), self.accent),
+            ("Transitions", Icon::Sparkle, Some(self.transitions && self.animations), self.accent),
+            ("Do Not Disturb", Icon::Moon, Some(self.dnd), (94, 92, 230)),
+            ("Lock Screen", Icon::Lock, None, self.accent),
         ];
         let pos = [(0, 0), (1, 0), (0, 1), (1, 1)];
-        for (i, (label, ic, on, col)) in toggles.iter().enumerate() {
+        for (i, (label, ic, state, col)) in tiles.iter().enumerate() {
             let (c, r) = pos[i];
             let tx = bx + c * (tw + pad);
             let ty = by + r * (th + pad);
-            let bg = if *on { *col } else { (228, 229, 234) };
-            cv.fill_round(tx, ty, tw, th, 16, bg, 235);
-            let fg = if *on { WHITE } else { SUBINK };
-            cv.fill_circle(tx + 26, ty + th / 2, 16, if *on { (255, 255, 255) } else { (210, 212, 218) });
-            icon::draw(cv, *ic, tx + 12, ty + th / 2 - 14, 28, if *on { *col } else { SUBINK });
-            font::draw(cv, label, tx + 48, ty + 16, fg, F_SMALL, true);
-            font::draw(cv, if *on { "On" } else { "Off" }, tx + 48, ty + 36, if *on { (240, 240, 245) } else { DIM }, F_SMALL, false);
+            let on = state.unwrap_or(false);
+            let hov = inside(self.mx, self.my, tx, ty, tw, th);
+            let bg = if on { *col } else if hov { (238, 239, 243) } else { (228, 229, 234) };
+            cv.fill_round(tx, ty, tw, th, 14, bg, 235);
+            let fg = if on { WHITE } else { INK };
+            cv.fill_circle(tx + 26, ty + th / 2, 16, if on { (255, 255, 255) } else { (210, 212, 218) });
+            icon::draw(cv, *ic, tx + 14, ty + th / 2 - 12, 24, if on { *col } else { SUBINK });
+            font::draw(cv, label, tx + 50, ty + 16, fg, F_SMALL, true);
+            let sub = match state {
+                Some(true) => "On",
+                Some(false) => "Off",
+                None => "Now",
+            };
+            font::draw(cv, sub, tx + 50, ty + 36, if on { (240, 240, 245) } else { DIM }, F_SMALL, false);
         }
 
         let sy1 = by + 2 * (th + pad) + 6;
         let sy2 = sy1 + 52;
         self.slider(cv, x + pad, sy1, Icon::Sun, self.brightness_frac());
         self.slider(cv, x + pad, sy2, Icon::Speaker, self.volume);
+
+        // power row
+        let (py, pw) = (sy2 + 44, (CC_W - pad * 3) / 2);
+        let now = apic::now_ms();
+        for (i, action, label, armed_label, ic) in [(0, 2u8, "Restart", "Restart now", Icon::Restart), (1, 1u8, "Shut Down", "Shut down now", Icon::Power)] {
+            let px = bx + i * (pw + pad);
+            let armed = self.power_arm.is_some_and(|(a, t)| a == action && now.wrapping_sub(t) < 4000);
+            let hov = inside(self.mx, self.my, px, py, pw, 40);
+            let bg = if armed { (230, 72, 64) } else if hov { (238, 239, 243) } else { (228, 229, 234) };
+            cv.fill_round(px, py, pw, 40, 10, bg, 235);
+            let fg = if armed { WHITE } else { INK };
+            let text = if armed { armed_label } else { label };
+            let tw2 = font::measure(text, F_SMALL, true);
+            let total = 20 + 8 + tw2;
+            let sx = px + (pw - total) / 2;
+            icon::draw(cv, ic, sx, py + 10, 20, if armed { WHITE } else { SUBINK });
+            font::draw(cv, text, sx + 28, py + 12, fg, F_SMALL, true);
+        }
     }
 
     fn brightness_frac(&self) -> f32 {

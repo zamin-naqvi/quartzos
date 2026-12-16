@@ -108,6 +108,16 @@ pub fn cpu_times() -> quartz_abi::CpuTimes {
     t
 }
 
+/// Save `home/` and power the machine off. Returns only if that failed.
+pub fn power_off() -> Result<()> {
+    sys::check(unsafe { sys::syscall1(nr::POWER, quartz_abi::POWER_OFF) }).map(|_| ())
+}
+
+/// Save `home/` and restart the machine.
+pub fn restart() -> Result<()> {
+    sys::check(unsafe { sys::syscall1(nr::POWER, quartz_abi::POWER_RESTART) }).map(|_| ())
+}
+
 pub fn sys_info() -> SysInfo {
     let mut s = SysInfo::default();
     unsafe { sys::syscall1(nr::SYS_INFO, &mut s as *mut _ as u64) };

@@ -222,6 +222,18 @@ impl Shell {
             "cat" => self.cat(&rest),
             "mkdir" | "touch" | "rm" | "write" => self.file_cmd(cmd, &rest),
             "jobs" => self.list_jobs(),
+            "shutdown" | "poweroff" => {
+                self.out("saving home/ and shutting down...\n");
+                if let Err(e) = process::power_off() {
+                    self.out(&format!("shutdown failed: {}\n", e.name()));
+                }
+            }
+            "restart" | "reboot" => {
+                self.out("saving home/ and restarting...\n");
+                if let Err(e) = process::restart() {
+                    self.out(&format!("restart failed: {}\n", e.name()));
+                }
+            }
             "history" => {
                 for (i, h) in self.history.iter().enumerate() {
                     self.out(&format!("{:4}  {h}\n", i + 1));
@@ -256,6 +268,8 @@ impl Shell {
              \x20 write <file> text replace a home/ file's contents\n\
              \x20 rm <path>         delete a home/ file or folder\n\
              \x20 jobs              background jobs\n\
+             \x20 shutdown          save home/ and power off\n\
+             \x20 restart           save home/ and restart\n\
              \x20 history           previous commands (Up/Down to recall)\n\
              \x20 test              run the system self-tests\n\
              \x20 exit [code]       quit the shell\n\
