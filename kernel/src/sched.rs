@@ -61,6 +61,9 @@ struct Thread {
     fpu: Box<FpuState>,
     queued: bool,
     wake_at: u64,
+    /// Sleeping as a timed wait (OBJECT_WAIT): IPC wakeups end it early.
+    /// Plain sleeps (SLEEP_MS) only end at their deadline or on kill.
+    timed_wait: bool,
     ticks: u64,
     kill: bool,
     start: Start,
@@ -197,6 +200,7 @@ pub fn init() {
             fpu: cpu::new_fpu_state(),
             queued: false,
             wake_at: 0,
+            timed_wait: false,
             ticks: 0,
             kill: false,
             start: Start::None,
@@ -252,6 +256,7 @@ fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Ti
                 fpu,
                 queued: true,
                 wake_at: 0,
+                timed_wait: false,
                 ticks: 0,
                 kill: false,
                 start,
@@ -401,12 +406,13 @@ pub fn yield_now() {
 }
 
 pub fn current_tid() -> Tid {
-    with(|s| s.current)
+    SCHED.lock().as_ref().map_or(0, |s| s.current)
 }
 
 /// Process id of the running thread (0 for kernel threads).
 pub fn current_pid() -> u64 {
-    with(|s| s.threads.get(&s.current).map_or(0, |t| t.pid))
+    // 0 (kernel) before the scheduler exists, e.g. during boot self-tests.
+    SCHED.lock().as_ref().map_or(0, |s| s.threads.get(&s.current).map_or(0, |t| t.pid))
 }
 
 /// Mark the running thread Blocked. Call while holding the lock of the object
@@ -422,11 +428,39 @@ pub fn prepare_block() {
     });
 }
 
-/// Switch away if the running thread is still Blocked. If a waker already
-/// made it Ready (between `prepare_block` and here), return immediately.
+/// Like [`prepare_block`], but also wake after `ms` milliseconds.
+pub fn prepare_block_timeout(ms: u64) {
+    let ticks = (ms * TICK_HZ as u64).div_ceil(1000).max(1);
+    with(|s| {
+        let cur = s.current;
+        let t = s.threads.get_mut(&cur).unwrap();
+        if t.state == State::Running {
+            t.state = State::Sleeping;
+            t.timed_wait = true;
+            t.wake_at = NOW_TICKS.load(Ordering::Relaxed) + ticks;
+            s.sleepers.push(cur);
+        }
+    });
+}
+
+/// Undo `prepare_block*` when the condition turned out to be met already.
+pub fn cancel_block() {
+    with(|s| {
+        let cur = s.current;
+        let t = s.threads.get_mut(&cur).unwrap();
+        if matches!(t.state, State::Blocked | State::Sleeping | State::Ready) {
+            t.state = State::Running;
+        }
+    });
+}
+
+/// Switch away if the running thread is still Blocked/Sleeping. If a waker
+/// already made it Ready (between `prepare_block` and here), return.
 pub fn block() {
     crate::sync::without_interrupts(|| {
-        let blocked = with(|s| s.threads.get(&s.current).map(|t| t.state) == Some(State::Blocked));
+        let blocked = with(|s| {
+            matches!(s.threads.get(&s.current).map(|t| t.state), Some(State::Blocked) | Some(State::Sleeping))
+        });
         if blocked {
             schedule();
         } else {
@@ -441,9 +475,15 @@ pub fn block() {
     });
 }
 
-/// Make a Blocked or Sleeping thread runnable. Safe from any context.
+/// Event wakeup (IPC, child exit): ends a block or a timed wait, never a
+/// plain sleep. Safe from any context.
 pub fn wake(tid: Tid) {
-    with(|s| make_ready(s, tid));
+    with(|s| {
+        let ok = s.threads.get(&tid).is_some_and(|t| t.state == State::Blocked || (t.state == State::Sleeping && t.timed_wait));
+        if ok {
+            make_ready(s, tid);
+        }
+    });
 }
 
 /// Sleep the running thread for at least `ms` milliseconds (rounded up to
@@ -462,6 +502,7 @@ pub fn sleep_ms(ms: u64) {
                 return false;
             }
             t.state = State::Sleeping;
+            t.timed_wait = false;
             t.wake_at = NOW_TICKS.load(Ordering::Relaxed) + ticks;
             s.sleepers.push(cur);
             true

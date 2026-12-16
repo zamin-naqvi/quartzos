@@ -56,6 +56,7 @@ fn main(args: Args) -> i32 {
     isolation(&mut t);
     ipc(&mut t);
     processes(&mut t);
+    abi_v2(&mut t);
     let dt = process::clock_ms() - t0;
     let summary = format!("{} passed, {} failed ({} ms)", t.pass, t.fail, dt);
     if t.fail == 0 {
@@ -71,12 +72,111 @@ fn raw(n: u64, a: [u64; 5]) -> Result<u64, Error> {
     sys::check(unsafe { sys::syscall5(n, a[0], a[1], a[2], a[3], a[4]) })
 }
 
+// -------------------------------------------------------------------- ABI v2
+
+fn abi_v2(t: &mut T) {
+    use libquartz::abi::win;
+    t.section("ABI v2: wait, files, windows");
+    t.check("SYS_INFO reports ABI v2", process::sys_info().abi_version == 2, "");
+
+    // OBJECT_WAIT: timeout, then readiness, then the right index.
+    if let (Ok((a, b)), Ok((c, d))) = (Channel::pair(), Channel::pair()) {
+        let hs = [b.0.raw(), d.0.raw()];
+        let t0 = process::clock_ms();
+        let r = libquartz::ipc::wait(&hs, 40);
+        let dt = process::clock_ms() - t0;
+        t.check("OBJECT_WAIT times out", r == Err(Error::WouldBlock) && dt >= 40 && dt < 200, &format!("{r:?} after {dt} ms"));
+        let _ = c.send(b"x");
+        let r = libquartz::ipc::wait(&hs, 1000);
+        t.check("OBJECT_WAIT reports the ready handle", r == Ok(1), &format!("{r:?}"));
+        drop(a);
+        let r = libquartz::ipc::wait(&hs[..1], 1000);
+        t.check("OBJECT_WAIT wakes on peer close", r == Ok(0), &format!("{r:?}"));
+        let r = libquartz::ipc::wait(&[], 0);
+        t.check("OBJECT_WAIT with no handles -> InvalidArgument", r == Err(Error::InvalidArgument), &format!("{r:?}"));
+    }
+
+    // home/ filesystem
+    let dir = format!("home/selftest-{}", process::getpid());
+    let file = format!("{dir}/a.txt");
+    let ok = fs::mkdir(&dir).is_ok()
+        && fs::write(&file, b"hello").is_ok()
+        && fs::append(&file, b" world").is_ok()
+        && fs::read(&file).ok().as_deref() == Some(b"hello world".as_slice());
+    t.check("home/: mkdir, write, append, read back", ok, "");
+    let listed = fs::read_dir(&dir).iter().any(|e| e.name == "a.txt" && e.size == 11);
+    t.check("home/: read_dir lists the file with its size", listed, "");
+    let r = fs::write("bin/shell", b"x");
+    t.check("writing outside home/ -> PermissionDenied", r == Err(Error::PermissionDenied), &format!("{r:?}"));
+    let r = fs::write("home/../bin/x", b"x");
+    t.check("path traversal rejected", r.is_err(), &format!("{r:?}"));
+    let r = fs::write("home/no-such-dir/x", b"x");
+    t.check("write into a missing folder -> NotFound", r == Err(Error::NotFound), &format!("{r:?}"));
+    let ok = fs::delete(&dir).is_ok() && fs::read(&file).is_err() && fs::read_dir(&dir).is_empty();
+    t.check("home/: deleting a folder removes its contents", ok, "");
+
+    // Window protocol: open a window, get an id, receive settings, close.
+    let w = (|| -> Result<bool, Error> {
+        let ch = libquartz::ipc::connect(win::PORT)?;
+        let shm = Shm::create(64 * 48 * 4)?;
+        let mut m = Vec::new();
+        for v in [win::CREATE, 64, 48, 0] {
+            m.extend_from_slice(&v.to_le_bytes());
+        }
+        m.extend_from_slice(b"selftest");
+        ch.send_with(&m, shm.0.dup()?)?;
+        let mut b = [0u8; 64];
+        let mut id = None;
+        let mut got_settings = false;
+        for _ in 0..4 {
+            libquartz::ipc::wait(&[ch.0.raw()], 2000)?;
+            let r = ch.try_recv(&mut b)?;
+            match win::word(&b[..r.len], 0) {
+                Some(win::CREATED) => id = win::word(&b[..r.len], 1),
+                Some(win::SETTINGS) => got_settings = win::Settings::decode(&b[..r.len]).is_some(),
+                _ => {}
+            }
+            if id.is_some() && got_settings {
+                break;
+            }
+        }
+        let id = id.ok_or(Error::NotFound)?;
+        let mut close = Vec::new();
+        close.extend_from_slice(&win::CLOSE.to_le_bytes());
+        close.extend_from_slice(&id.to_le_bytes());
+        ch.send(&close)?;
+        Ok(got_settings)
+    })();
+    t.check("window protocol: create, settings broadcast, close", w == Ok(true), &format!("{w:?}"));
+    // A window buffer smaller than the window must be refused (no reply).
+    let bad = (|| -> Result<bool, Error> {
+        let ch = libquartz::ipc::connect(win::PORT)?;
+        let shm = Shm::create(4096)?;
+        let mut m = Vec::new();
+        for v in [win::CREATE, 400, 400, 0] {
+            m.extend_from_slice(&v.to_le_bytes());
+        }
+        ch.send_with(&m, shm.0.dup()?)?;
+        let mut b = [0u8; 64];
+        let mut created = false;
+        while libquartz::ipc::wait(&[ch.0.raw()], 300).is_ok() {
+            if let Ok(r) = ch.try_recv(&mut b) {
+                created |= win::word(&b[..r.len], 0) == Some(win::CREATED);
+            } else {
+                break;
+            }
+        }
+        Ok(!created)
+    })();
+    t.check("window protocol: undersized buffer refused", bad == Ok(true), &format!("{bad:?}"));
+}
+
 // ------------------------------------------------------------------ syscalls
 
 fn syscalls(t: &mut T) {
     t.section("system calls");
     let info = process::sys_info();
-    t.check("SYS_INFO reports ABI v1", info.abi_version == 1, &format!("got {}", info.abi_version));
+    t.check("SYS_INFO reports ABI v1 or later", info.abi_version >= 1, &format!("got {}", info.abi_version));
     t.check("GETPID returns a pid", process::getpid() > 0, "pid 0");
 
     let a = process::clock_ms();

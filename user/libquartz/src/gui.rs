@@ -1,0 +1,796 @@
+//! `libquartz::gui`: windows and drawing for QuartzOS apps.
+//!
+//! * [`Window`] connects to the desktop's window service (`quartz.window`),
+//!   shares a pixel buffer with it, and delivers input as [`Event`]s.
+//! * [`Canvas`] draws into that buffer: rectangles with anti-aliased rounded
+//!   corners, text (Inter), Phosphor icons. All integer math — user programs
+//!   are built soft-float, so floating point is slow.
+//! * [`Ui`] is a small immediate-mode widget layer (buttons, toggles,
+//!   sliders, list rows, text fields) on top of the canvas.
+//! * [`Tween`] animates values; it honours the desktop's "animations" and
+//!   "shared-element transitions" settings.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use quartz_abi::win::{self, Settings};
+use quartz_abi::{Error, WAIT_FOREVER};
+
+use crate::ipc::{self, Channel, Shm};
+use crate::sys::Result;
+
+pub type Rgb = u32; // 0x00RRGGBB
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+/// The QuartzOS light palette (matches the desktop).
+pub mod theme {
+    use super::{rgb, Rgb};
+    pub const BG: Rgb = rgb(250, 250, 252);
+    pub const SIDEBAR: Rgb = rgb(243, 244, 247);
+    pub const CARD: Rgb = rgb(255, 255, 255);
+    pub const INK: Rgb = rgb(28, 28, 32);
+    pub const SUBINK: Rgb = rgb(92, 94, 102);
+    pub const DIM: Rgb = rgb(140, 142, 150);
+    pub const BORDER: Rgb = rgb(222, 224, 230);
+    pub const HOVER: Rgb = rgb(234, 236, 241);
+    pub const PRESS: Rgb = rgb(224, 227, 233);
+    pub const TRACK: Rgb = rgb(222, 224, 230);
+    pub const GREEN: Rgb = rgb(48, 199, 136);
+    pub const RED: Rgb = rgb(255, 69, 58);
+    pub const WHITE: Rgb = rgb(255, 255, 255);
+}
+
+// ------------------------------------------------------------------ assets
+
+pub(crate) struct FaceData {
+    px: i32,
+    line_height: i32,
+    meta: &'static [u8],
+    atlas: &'static [u8],
+}
+
+pub(crate) struct IconGlyph {
+    px: i32,
+    w: u16,
+    h: u16,
+    cov: &'static [u8],
+}
+
+include!(concat!(env!("OUT_DIR"), "/gui_assets.rs"));
+
+fn face(size: i32, bold: bool) -> &'static FaceData {
+    let set = if bold { BOLD } else { REGULAR };
+    let mut best = &set[0];
+    for f in set {
+        if (f.px - size).abs() < (best.px - size).abs() {
+            best = f;
+        }
+    }
+    best
+}
+
+struct Glyph {
+    off: usize,
+    w: i32,
+    h: i32,
+    adv: i32,
+    xmin: i32,
+    top: i32,
+}
+
+fn glyph(f: &FaceData, ch: char) -> Option<Glyph> {
+    let c = ch as u32;
+    let c = if (0x20..=0x7e).contains(&c) { c } else if c == 0 { return None } else { b'?' as u32 };
+    let i = (c - 0x20) as usize * 14;
+    let b = f.meta;
+    let r16 = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]) as i32;
+    Some(Glyph {
+        off: u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize,
+        w: u16::from_le_bytes([b[i + 4], b[i + 5]]) as i32,
+        h: u16::from_le_bytes([b[i + 6], b[i + 7]]) as i32,
+        adv: r16(i + 8),
+        xmin: r16(i + 10),
+        top: r16(i + 12),
+    })
+}
+
+/// Width of `s` in pixels.
+pub fn text_width(s: &str, size: i32, bold: bool) -> i32 {
+    let f = face(size, bold);
+    s.chars().filter_map(|c| glyph(f, c)).map(|g| g.adv).sum()
+}
+
+pub fn line_height(size: i32) -> i32 {
+    face(size, false).line_height
+}
+
+/// Shorten `s` with "..." so it fits in `max` pixels.
+pub fn ellipsize(s: &str, size: i32, bold: bool, max: i32) -> String {
+    if text_width(s, size, bold) <= max {
+        return String::from(s);
+    }
+    let mut out = String::new();
+    let dots = text_width("...", size, bold);
+    for c in s.chars() {
+        let mut t = out.clone();
+        t.push(c);
+        if text_width(&t, size, bold) + dots > max {
+            break;
+        }
+        out = t;
+    }
+    out.push_str("...");
+    out
+}
+
+// ------------------------------------------------------------------ canvas
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
+    }
+    pub fn inset(&self, d: i32) -> Rect {
+        Rect::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
+    }
+    /// Linear interpolation, `t` in 0..=1000.
+    pub fn lerp(a: Rect, b: Rect, t: i32) -> Rect {
+        let l = |p: i32, q: i32| p + (q - p) * t / 1000;
+        Rect::new(l(a.x, b.x), l(a.y, b.y), l(a.w, b.w), l(a.h, b.h))
+    }
+}
+
+fn isqrt(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[inline]
+fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    if a >= 255 {
+        return src;
+    }
+    let ch = |s: u32| -> u32 {
+        let d = (dst >> s) & 0xff;
+        let c = (src >> s) & 0xff;
+        (c * a + d * (255 - a)) / 255
+    };
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// Rounded-rect coverage (0..=255) for pixel (i, j) in a w x h box, radius r.
+fn corner_cov(i: i32, j: i32, w: i32, h: i32, r: i32) -> u32 {
+    let r = r.min(w / 2).min(h / 2);
+    if r <= 0 {
+        return 255;
+    }
+    let cx = if i < r { r } else if i >= w - r { w - r } else { return 255 };
+    let cy = if j < r { r } else if j >= h - r { h - r } else { return 255 };
+    // distances in 1/16 px from the corner centre to the pixel centre
+    let dx = (2 * i + 1 - 2 * cx) * 8;
+    let dy = (2 * j + 1 - 2 * cy) * 8;
+    let d = isqrt((dx * dx + dy * dy) as u32) as i32; // 1/16 px
+    let edge = r * 16;
+    let cov = (edge + 8 - d).clamp(0, 16);
+    (cov * 255 / 16) as u32
+}
+
+pub struct Canvas<'a> {
+    pub px: &'a mut [u32],
+    pub w: i32,
+    pub h: i32,
+    /// Drawing is clipped to this rect.
+    pub clip: Rect,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(px: &'a mut [u32], w: i32, h: i32) -> Self {
+        Canvas { px, w, h, clip: Rect::new(0, 0, w, h) }
+    }
+
+    #[inline]
+    fn put(&mut self, x: i32, y: i32, c: Rgb, a: u32) {
+        let cl = self.clip;
+        if x < cl.x || y < cl.y || x >= cl.x + cl.w || y >= cl.y + cl.h || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let i = (y * self.w + x) as usize;
+        self.px[i] = mix(self.px[i], c, a);
+    }
+
+    pub fn clear(&mut self, c: Rgb) {
+        self.px.iter_mut().for_each(|p| *p = c);
+    }
+
+    pub fn fill(&mut self, r: Rect, c: Rgb) {
+        self.fill_a(r, c, 255);
+    }
+
+    pub fn fill_a(&mut self, r: Rect, c: Rgb, a: u32) {
+        let cl = self.clip;
+        let x0 = r.x.max(cl.x).max(0);
+        let y0 = r.y.max(cl.y).max(0);
+        let x1 = (r.x + r.w).min(cl.x + cl.w).min(self.w);
+        let y1 = (r.y + r.h).min(cl.y + cl.h).min(self.h);
+        for y in y0..y1 {
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let i = row + x as usize;
+                self.px[i] = mix(self.px[i], c, a);
+            }
+        }
+    }
+
+    /// Filled rounded rectangle with anti-aliased corners.
+    pub fn round(&mut self, r: Rect, radius: i32, c: Rgb) {
+        self.round_a(r, radius, c, 255);
+    }
+
+    pub fn round_a(&mut self, r: Rect, radius: i32, c: Rgb, a: u32) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        let rad = radius.min(r.w / 2).min(r.h / 2);
+        // straight middle band
+        self.fill_a(Rect::new(r.x, r.y + rad, r.w, r.h - 2 * rad), c, a);
+        for j in (0..rad).chain(r.h - rad..r.h) {
+            for i in 0..r.w {
+                let cov = corner_cov(i, j, r.w, r.h, rad);
+                if cov > 0 {
+                    self.put(r.x + i, r.y + j, c, cov * a / 255);
+                }
+            }
+        }
+    }
+
+    /// 1 px anti-aliased rounded outline.
+    pub fn stroke(&mut self, r: Rect, radius: i32, c: Rgb) {
+        if r.w <= 2 || r.h <= 2 {
+            return;
+        }
+        let rad = radius.min(r.w / 2).min(r.h / 2);
+        for j in 0..r.h {
+            let edge_row = j < rad.max(1) || j >= r.h - rad.max(1);
+            let mut i = 0;
+            while i < r.w {
+                if !edge_row && i == 1 {
+                    i = r.w - 1;
+                }
+                let o = corner_cov(i, j, r.w, r.h, rad);
+                let inn = corner_cov(i - 1, j - 1, r.w - 2, r.h - 2, (rad - 1).max(0));
+                let inn = if i >= 1 && j >= 1 && i < r.w - 1 && j < r.h - 1 { inn } else { 0 };
+                let cov = o.saturating_sub(inn);
+                if cov > 0 {
+                    self.put(r.x + i, r.y + j, c, cov);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    pub fn circle(&mut self, cx: i32, cy: i32, rad: i32, c: Rgb) {
+        self.round(Rect::new(cx - rad, cy - rad, rad * 2, rad * 2), rad, c);
+    }
+
+    /// Soft drop shadow under a rounded rect.
+    pub fn shadow(&mut self, r: Rect, radius: i32) {
+        for i in 1..=4 {
+            self.round_a(Rect::new(r.x - i, r.y - i + 3, r.w + 2 * i, r.h + 2 * i), radius + i, 0, (14 - i * 3).max(2) as u32);
+        }
+    }
+
+    /// Draw text with its top-left at (x, y). Returns the end x.
+    pub fn text(&mut self, s: &str, x: i32, y: i32, size: i32, bold: bool, c: Rgb) -> i32 {
+        let f = face(size, bold);
+        let mut pen = x;
+        for ch in s.chars() {
+            let Some(g) = glyph(f, ch) else { continue };
+            for row in 0..g.h {
+                for col in 0..g.w {
+                    let cov = f.atlas[g.off + (row * g.w + col) as usize] as u32;
+                    if cov > 0 {
+                        self.put(pen + g.xmin + col, y + g.top + row, c, cov);
+                    }
+                }
+            }
+            pen += g.adv;
+        }
+        pen
+    }
+
+    pub fn text_centered(&mut self, s: &str, r: Rect, size: i32, bold: bool, c: Rgb) {
+        let tw = text_width(s, size, bold);
+        let th = line_height(size);
+        self.text(s, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, size, bold, c);
+    }
+
+    pub fn icon(&mut self, icon: Icon, x: i32, y: i32, size: i32, c: Rgb) {
+        let set = ICONS[icon as usize];
+        let mut g = &set[0];
+        for cand in set {
+            if (cand.px - size).abs() < (g.px - size).abs() {
+                g = cand;
+            }
+        }
+        let (gw, gh) = (g.w as i32, g.h as i32);
+        let ox = x + (size - gw) / 2;
+        let oy = y + (size - gh) / 2;
+        for row in 0..gh {
+            for col in 0..gw {
+                let cov = g.cov[(row * gw + col) as usize] as u32;
+                if cov > 0 {
+                    self.put(ox + col, oy + row, c, cov);
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ window
+
+/// Input and system events delivered to a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    MouseMove { x: i32, y: i32, down: bool },
+    MouseDown { x: i32, y: i32 },
+    MouseUp { x: i32, y: i32 },
+    MouseLeave,
+    /// A console-protocol byte: ASCII, 0x08 Backspace, `\n` Enter, Ctrl+key
+    /// as 0x01..0x1A; arrow keys arrive as [`Event::Arrow`].
+    Key(u8),
+    Arrow(u8), // b'A' up, b'B' down, b'C' right, b'D' left
+    CloseRequested,
+    Settings(Settings),
+    /// The timeout passed to [`Window::wait`] elapsed (drive animations).
+    Tick,
+}
+
+pub struct Window {
+    ch: Channel,
+    pub id: u32,
+    pub w: i32,
+    pub h: i32,
+    buf: &'static mut [u32],
+    _shm: Shm,
+    pub settings: Settings,
+    esc: u8,
+    queued: Vec<Event>,
+}
+
+impl Window {
+    /// Open a `w` x `h` window titled `title`.
+    pub fn open(title: &str, w: u32, h: u32) -> Result<Window> {
+        let ch = ipc::connect(win::PORT)?;
+        let shm = Shm::create((w * h * 4) as usize)?;
+        let mem = shm.map()?;
+        let buf = unsafe { core::slice::from_raw_parts_mut(mem.as_mut_ptr() as *mut u32, (w * h) as usize) };
+        let mut msg = Vec::new();
+        for v in [win::CREATE, w, h, 0] {
+            msg.extend_from_slice(&v.to_le_bytes());
+        }
+        msg.extend_from_slice(title.as_bytes());
+        ch.send_with(&msg, shm.0.dup()?)?;
+        let mut me = Window {
+            ch,
+            id: 0,
+            w: w as i32,
+            h: h as i32,
+            buf,
+            _shm: shm,
+            settings: Settings::default(),
+            esc: 0,
+            queued: Vec::new(),
+        };
+        // Wait for CREATED (settings may arrive first).
+        let mut b = [0u8; 64];
+        loop {
+            let r = me.ch.recv(&mut b)?;
+            match win::word(&b[..r.len], 0) {
+                Some(win::CREATED) => {
+                    me.id = win::word(&b[..r.len], 1).unwrap_or(0);
+                    break;
+                }
+                Some(win::SETTINGS) => {
+                    if let Some(s) = Settings::decode(&b[..r.len]) {
+                        me.settings = s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        me.send(&[win::GET_SETTINGS]);
+        Ok(me)
+    }
+
+    fn send(&self, words: &[u32]) {
+        let mut m = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            m.extend_from_slice(&w.to_le_bytes());
+        }
+        let _ = self.ch.send_all(&m);
+    }
+
+    pub fn canvas(&mut self) -> Canvas<'_> {
+        Canvas::new(self.buf, self.w, self.h)
+    }
+
+    /// Show what was drawn.
+    pub fn present(&self) {
+        self.send(&[win::PRESENT, self.id]);
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let mut m = Vec::new();
+        m.extend_from_slice(&win::TITLE.to_le_bytes());
+        m.extend_from_slice(&self.id.to_le_bytes());
+        m.extend_from_slice(title.as_bytes());
+        let _ = self.ch.send_all(&m);
+    }
+
+    pub fn set_cursor(&self, shape: u32) {
+        self.send(&[win::CURSOR, self.id, shape]);
+    }
+
+    pub fn close(&self) {
+        self.send(&[win::CLOSE, self.id]);
+    }
+
+    /// Change a desktop-wide setting (`win::S_*`).
+    pub fn set_setting(&self, key: u32, value: u32) {
+        self.send(&[win::SET_SETTING, key, value]);
+    }
+
+    fn decode(&mut self, m: &[u8]) {
+        let w = |i| win::word(m, i).unwrap_or(0);
+        match w(0) {
+            win::MOUSE => {
+                let (x, y) = (w(3) as i32, w(4) as i32);
+                let e = match w(2) {
+                    win::MOUSE_DOWN => Event::MouseDown { x, y },
+                    win::MOUSE_UP => Event::MouseUp { x, y },
+                    win::MOUSE_LEAVE => Event::MouseLeave,
+                    _ => Event::MouseMove { x, y, down: w(5) != 0 },
+                };
+                // Collapse runs of motion: only the latest position matters.
+                if let (Event::MouseMove { .. }, Some(Event::MouseMove { .. })) = (e, self.queued.last()) {
+                    self.queued.pop();
+                }
+                self.queued.push(e);
+            }
+            win::KEY => {
+                let b = w(2) as u8;
+                match (self.esc, b) {
+                    (0, 0x1b) => self.esc = 1,
+                    (1, b'[') => self.esc = 2,
+                    (2, d) => {
+                        self.esc = 0;
+                        self.queued.push(Event::Arrow(d));
+                    }
+                    (_, b) => {
+                        self.esc = 0;
+                        self.queued.push(Event::Key(b));
+                    }
+                }
+            }
+            win::CLOSE_REQUESTED => self.queued.push(Event::CloseRequested),
+            win::SETTINGS => {
+                if let Some(s) = Settings::decode(m) {
+                    self.settings = s;
+                    self.queued.push(Event::Settings(s));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Next event; blocks up to `timeout_ms` (`None` = forever), then
+    /// returns [`Event::Tick`]. Returns `Err(PeerClosed)` if the desktop went
+    /// away.
+    pub fn wait(&mut self, timeout_ms: Option<u64>) -> Result<Event> {
+        if !self.queued.is_empty() {
+            return Ok(self.queued.remove(0));
+        }
+        let mut b = [0u8; 256];
+        let t = timeout_ms.unwrap_or(WAIT_FOREVER);
+        match ipc::wait(&[self.ch.0.raw()], t) {
+            Ok(_) => {}
+            Err(Error::WouldBlock) => return Ok(Event::Tick),
+            Err(e) => return Err(e),
+        }
+        loop {
+            match self.ch.try_recv(&mut b) {
+                Ok(r) => {
+                    let m: Vec<u8> = b[..r.len].to_vec();
+                    self.decode(&m);
+                }
+                Err(Error::WouldBlock) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if self.queued.is_empty() {
+            return Ok(Event::Tick);
+        }
+        Ok(self.queued.remove(0))
+    }
+
+    /// Accent colour from the desktop settings.
+    pub fn accent(&self) -> Rgb {
+        self.settings.accent
+    }
+
+    /// Should transitions between views animate (shared-element transitions)?
+    pub fn transitions(&self) -> bool {
+        self.settings.transitions && self.settings.animations
+    }
+}
+
+// --------------------------------------------------------------- animation
+
+/// An eased value in fixed point (1000 = 1.0). Call [`Tween::step`] once per
+/// frame (~16 ms); [`Tween::moving`] says whether more frames are needed.
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    pub cur: i32,
+    pub target: i32,
+}
+
+impl Tween {
+    pub const fn new(v: i32) -> Self {
+        Tween { cur: v, target: v }
+    }
+    pub fn to(&mut self, t: i32) {
+        self.target = t;
+    }
+    pub fn jump(&mut self, t: i32) {
+        self.cur = t;
+        self.target = t;
+    }
+    /// Ease-out step; snaps when close. No overshoot.
+    pub fn step(&mut self) {
+        let d = self.target - self.cur;
+        if d.abs() <= 2 {
+            self.cur = self.target;
+        } else {
+            self.cur += d * 30 / 100 + d.signum();
+        }
+    }
+    pub fn moving(&self) -> bool {
+        self.cur != self.target
+    }
+}
+
+// ---------------------------------------------------------------- widgets
+
+/// Immediate-mode input state. Feed every event to [`Ui::event`], then build
+/// the frame with the widget functions; they report clicks and changes.
+#[derive(Default)]
+pub struct Ui {
+    pub mx: i32,
+    pub my: i32,
+    pub down: bool,
+    press: Option<(i32, i32)>,
+    release: Option<(i32, i32)>,
+    /// Id of the widget being dragged (sliders).
+    drag: Option<u32>,
+    pub hover_hand: bool,
+    pub last_click_ms: u64,
+    last_click_pos: (i32, i32),
+    pub double: bool,
+}
+
+impl Ui {
+    pub fn event(&mut self, e: &Event) {
+        match *e {
+            Event::MouseMove { x, y, down } => {
+                self.mx = x;
+                self.my = y;
+                self.down = down;
+            }
+            Event::MouseDown { x, y } => {
+                self.mx = x;
+                self.my = y;
+                self.down = true;
+                self.press = Some((x, y));
+            }
+            Event::MouseUp { x, y } => {
+                self.mx = x;
+                self.my = y;
+                self.down = false;
+                self.release = Some((x, y));
+                self.drag = None;
+            }
+            Event::MouseLeave => {
+                self.mx = -1;
+                self.my = -1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Call after drawing a frame: consumes the click.
+    pub fn end_frame(&mut self) {
+        if let Some(p) = self.release.take() {
+            let now = crate::process::clock_ms();
+            self.double = now - self.last_click_ms < 450 && (p.0 - self.last_click_pos.0).abs() < 6 && (p.1 - self.last_click_pos.1).abs() < 6;
+            self.last_click_ms = if self.double { 0 } else { now };
+            self.last_click_pos = p;
+            self.press = None;
+        } else {
+            self.double = false;
+        }
+        self.hover_hand = false;
+    }
+
+    pub fn hovered(&self, r: Rect) -> bool {
+        r.contains(self.mx, self.my)
+    }
+
+    /// Pressed and released inside `r` this frame.
+    pub fn clicked(&mut self, r: Rect) -> bool {
+        let hit = matches!((self.press, self.release), (Some(p), Some(q)) if r.contains(p.0, p.1) && r.contains(q.0, q.1));
+        if self.hovered(r) {
+            self.hover_hand = true;
+        }
+        hit
+    }
+
+    /// Mouse went down inside `r` this frame (for immediate actions).
+    pub fn pressed(&self, r: Rect) -> bool {
+        matches!(self.press, Some(p) if r.contains(p.0, p.1)) && self.release.is_none()
+    }
+
+    pub fn button(&mut self, c: &mut Canvas, r: Rect, label: &str, primary: bool, accent: Rgb) -> bool {
+        let hit = self.clicked(r);
+        let hov = self.hovered(r);
+        let (bg, fg) = if primary {
+            (if hov { lighten(accent, 18) } else { accent }, theme::WHITE)
+        } else {
+            (if hov && self.down { theme::PRESS } else if hov { theme::HOVER } else { theme::CARD }, theme::INK)
+        };
+        c.round(r, 8, bg);
+        if !primary {
+            c.stroke(r, 8, theme::BORDER);
+        }
+        c.text_centered(label, r, 14, true, fg);
+        hit
+    }
+
+    pub fn icon_button(&mut self, c: &mut Canvas, r: Rect, icon: Icon, enabled: bool) -> bool {
+        let hov = enabled && self.hovered(r);
+        if hov {
+            c.round(r, 7, if self.down { theme::PRESS } else { theme::HOVER });
+        }
+        let col = if enabled { theme::SUBINK } else { rgb(196, 198, 204) };
+        c.icon(icon, r.x + (r.w - 20) / 2, r.y + (r.h - 20) / 2, 20, col);
+        enabled && self.clicked(r)
+    }
+
+    /// iOS-style switch. `pos` is its animated knob position (0..=1000).
+    pub fn toggle(&mut self, c: &mut Canvas, x: i32, y: i32, on: &mut bool, pos: &mut Tween, anim: bool) -> bool {
+        let r = Rect::new(x, y, 46, 28);
+        let changed = self.clicked(r);
+        if changed {
+            *on = !*on;
+        }
+        pos.to(if *on { 1000 } else { 0 });
+        if !anim {
+            pos.jump(pos.target);
+        }
+        let t = pos.cur;
+        let off = theme::TRACK;
+        let col = blend(off, theme::GREEN, t);
+        c.round(r, 14, col);
+        let kx = x + 3 + (18 * t / 1000);
+        c.shadow(Rect::new(kx, y + 3, 22, 22), 11);
+        c.circle(kx + 11, y + 14, 11, theme::WHITE);
+        changed
+    }
+
+    /// Horizontal slider, value 0..=100. Returns true while it changes.
+    pub fn slider(&mut self, c: &mut Canvas, id: u32, r: Rect, value: &mut u32, accent: Rgb) -> bool {
+        let hit = Rect::new(r.x - 8, r.y - 10, r.w + 16, r.h + 20);
+        if self.pressed(hit) {
+            self.drag = Some(id);
+        }
+        if self.hovered(hit) {
+            self.hover_hand = true;
+        }
+        let mut changed = false;
+        if self.drag == Some(id) && self.down {
+            let v = ((self.mx - r.x).clamp(0, r.w) * 100 / r.w.max(1)) as u32;
+            if v != *value {
+                *value = v;
+                changed = true;
+            }
+        }
+        let cy = r.y + r.h / 2;
+        c.round(Rect::new(r.x, cy - 3, r.w, 6), 3, theme::TRACK);
+        let fx = r.x + r.w * (*value as i32) / 100;
+        c.round(Rect::new(r.x, cy - 3, (fx - r.x).max(6), 6), 3, accent);
+        c.shadow(Rect::new(fx - 10, cy - 10, 20, 20), 10);
+        c.circle(fx, cy, 10, theme::WHITE);
+        c.stroke(Rect::new(fx - 10, cy - 10, 20, 20), 10, theme::BORDER);
+        changed
+    }
+
+    /// A sidebar / list row. Returns true when clicked.
+    pub fn row(&mut self, c: &mut Canvas, r: Rect, icon: Option<Icon>, label: &str, selected: bool, accent: Rgb, draw_bg: bool) -> bool {
+        let hit = self.clicked(r);
+        if draw_bg {
+            if selected {
+                c.round(r, 8, accent);
+            } else if self.hovered(r) {
+                c.round(r, 8, theme::HOVER);
+            }
+        }
+        let fg = if selected && draw_bg { theme::WHITE } else { theme::INK };
+        let mut tx = r.x + 12;
+        if let Some(ic) = icon {
+            c.icon(ic, r.x + 10, r.y + (r.h - 20) / 2, 20, if selected && draw_bg { theme::WHITE } else { accent });
+            tx = r.x + 40;
+        }
+        let label = ellipsize(label, 14, false, r.x + r.w - tx - 8);
+        c.text(&label, tx, r.y + (r.h - line_height(14)) / 2, 14, false, fg);
+        hit
+    }
+
+    /// Single-line text field. `focused` toggles when clicked. Handles keys
+    /// passed in `key`. Returns true when Enter is pressed.
+    pub fn text_field(&mut self, c: &mut Canvas, r: Rect, text: &mut String, focused: &mut bool, key: Option<u8>, accent: Rgb, now_ms: u64) -> bool {
+        if self.clicked(r) {
+            *focused = true;
+        } else if self.release.is_some() && !self.hovered(r) {
+            *focused = false;
+        }
+        let mut enter = false;
+        if *focused {
+            match key {
+                Some(b'\n') => enter = true,
+                Some(0x08) => {
+                    text.pop();
+                }
+                Some(b) if (0x20..0x7f).contains(&b) && text.len() < 200 => text.push(b as char),
+                _ => {}
+            }
+        }
+        c.round(r, 8, theme::CARD);
+        c.stroke(r, 8, if *focused { accent } else { theme::BORDER });
+        let ty = r.y + (r.h - line_height(14)) / 2;
+        let end = c.text(text, r.x + 10, ty, 14, false, theme::INK);
+        if *focused && (now_ms / 500) % 2 == 0 {
+            c.fill(Rect::new(end + 1, ty + 1, 2, line_height(14) - 2), accent);
+        }
+        enter
+    }
+}
+
+pub fn lighten(c: Rgb, d: u32) -> Rgb {
+    let ch = |s: u32| (((c >> s) & 0xff) + d).min(255);
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// Blend two colours, `t` in 0..=1000.
+pub fn blend(a: Rgb, b: Rgb, t: i32) -> Rgb {
+    mix(a, b, (t.clamp(0, 1000) * 255 / 1000) as u32)
+}

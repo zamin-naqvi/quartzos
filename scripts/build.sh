@@ -13,7 +13,7 @@ CARGO_FLAGS=()
 echo "[build] user programs (user/)"
 ( cd user && cargo build --release )
 USER_BIN="user/target/x86_64-unknown-none/release"
-USER_PROGRAMS=(shell hello selftest fault spin echod ping)
+USER_PROGRAMS=(shell hello selftest fault spin echod ping files settings notes)
 
 # Boot image: bin/<program> plus the files in rootfs/, as a POSIX ustar
 # archive. The kernel embeds it (kernel/build.rs) and serves it read-only.

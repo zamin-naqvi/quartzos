@@ -21,7 +21,10 @@
 
 #![no_std]
 
-pub const ABI_VERSION: u32 = 1;
+/// v1: processes, memory, IPC, boot filesystem.
+/// v2: OBJECT_WAIT, writable `home/` filesystem (FS_WRITE/FS_DELETE/FS_MKDIR),
+///     window protocol (see [`win`]).
+pub const ABI_VERSION: u32 = 2;
 
 /// Syscall numbers.
 pub mod nr {
@@ -76,11 +79,168 @@ pub mod nr {
     pub const SHM_CREATE: u64 = 28;
     /// `(h, size_out_ptr) -> addr` — map a shared-memory object.
     pub const SHM_MAP: u64 = 29;
-    /// `(buf, cap) -> total_len` — newline-separated list of boot-image paths.
-    pub const BOOTFS_LIST: u64 = 40;
-    /// `(path_ptr, path_len, buf, cap, offset) -> n` — read a boot-image
-    /// file. With `cap == 0`, returns the file size.
-    pub const BOOTFS_READ: u64 = 41;
+    /// `(handles_ptr, count, timeout_ms) -> index` — block until one of up to
+    /// [`MAX_WAIT`] channel/port handles is ready (a message or connection is
+    /// pending, or a channel's peer closed). `timeout_ms` = [`WAIT_FOREVER`]
+    /// never times out; 0 polls. Timeout returns `WouldBlock`. (v2)
+    pub const OBJECT_WAIT: u64 = 30;
+    /// `(buf, cap) -> total_len` — newline-separated list of every file path
+    /// (boot image + `home/`). Directories in `home/` end with `/`.
+    pub const FS_LIST: u64 = 40;
+    pub const BOOTFS_LIST: u64 = FS_LIST; // v1 name
+    /// `(path_ptr, path_len, buf, cap, offset) -> n` — read a file. With
+    /// `cap == 0`, returns the file size.
+    pub const FS_READ: u64 = 41;
+    pub const BOOTFS_READ: u64 = FS_READ; // v1 name
+    /// `(path_ptr, path_len, data_ptr, data_len, flags) -> 0` — create or
+    /// replace a file under `home/` (flags: [`FS_APPEND`]). (v2)
+    pub const FS_WRITE: u64 = 42;
+    /// `(path_ptr, path_len) -> 0` — delete a file or directory (recursively)
+    /// under `home/`. (v2)
+    pub const FS_DELETE: u64 = 43;
+    /// `(path_ptr, path_len) -> 0` — create a directory under `home/`. (v2)
+    pub const FS_MKDIR: u64 = 44;
+}
+
+pub const WAIT_FOREVER: u64 = u64::MAX;
+pub const MAX_WAIT: usize = 32;
+/// `FS_WRITE` flag: append instead of replacing.
+pub const FS_APPEND: u64 = 1;
+/// Writable files live under this prefix. They are kept in memory (no disk
+/// driver yet) and are lost at reboot.
+pub const HOME: &str = "home/";
+pub const MAX_FILE: usize = 4 * 1024 * 1024;
+
+/// Window protocol (v2), spoken over a channel connected to the port
+/// [`win::PORT`]. Every message starts with a little-endian `u32` opcode.
+/// Right after connecting, the desktop sends `SETTINGS`, and again whenever a
+/// setting changes.
+///
+/// App -> desktop:
+/// * `CREATE  {w: u32, h: u32, flags: u32, title: utf8...}` with a shared-memory
+///   handle attached holding `w*h` pixels (`u32`, 0x00RRGGBB, row-major).
+///   Replied with `CREATED {id: u32}`.
+/// * `PRESENT {id}` — the buffer changed; redraw.
+/// * `TITLE   {id, title: utf8...}`
+/// * `CURSOR  {id, shape: u32}` — pointer shape over this window's content.
+/// * `CLOSE   {id}`
+/// * `GET_SETTINGS {}` — replied with `SETTINGS`.
+/// * `SET_SETTING  {key: u32, value: u32}` — change a desktop setting (the
+///   Settings app). The desktop broadcasts `SETTINGS` to every client.
+///
+/// Desktop -> app:
+/// * `CREATED {id}`
+/// * `MOUSE   {id, kind: u32, x: i32, y: i32, buttons: u32}` (content coords)
+/// * `KEY     {id, byte: u32}` (console protocol bytes: ASCII, 0x08, \n, ESC [ A..D)
+/// * `FOCUS   {id, focused: u32}`
+/// * `CLOSE_REQUESTED {id}` — the user clicked the close button.
+/// * `SETTINGS {accent: u32 (0xRRGGBB), animations: u32, transitions: u32,
+///   cursor_theme: u32, brightness: u32 (30..100), volume: u32, wallpaper: u32}`
+pub mod win {
+    pub const PORT: &str = "quartz.window";
+
+    pub const CREATE: u32 = 1;
+    pub const PRESENT: u32 = 2;
+    pub const TITLE: u32 = 3;
+    pub const CURSOR: u32 = 4;
+    pub const CLOSE: u32 = 5;
+    pub const GET_SETTINGS: u32 = 6;
+    pub const SET_SETTING: u32 = 7;
+
+    pub const CREATED: u32 = 100;
+    pub const MOUSE: u32 = 101;
+    pub const KEY: u32 = 102;
+    pub const FOCUS: u32 = 103;
+    pub const CLOSE_REQUESTED: u32 = 104;
+    pub const SETTINGS: u32 = 105;
+
+    pub const MOUSE_MOVE: u32 = 0;
+    pub const MOUSE_DOWN: u32 = 1;
+    pub const MOUSE_UP: u32 = 2;
+    pub const MOUSE_LEAVE: u32 = 3;
+    pub const MOUSE_WHEEL: u32 = 4;
+
+    pub const CURSOR_ARROW: u32 = 0;
+    pub const CURSOR_HAND: u32 = 1;
+    pub const CURSOR_TEXT: u32 = 2;
+
+    /// Setting keys for `SET_SETTING`.
+    pub const S_ACCENT: u32 = 1;
+    pub const S_ANIMATIONS: u32 = 2;
+    pub const S_TRANSITIONS: u32 = 3;
+    pub const S_CURSOR_THEME: u32 = 4;
+    pub const S_BRIGHTNESS: u32 = 5;
+    pub const S_VOLUME: u32 = 6;
+    pub const S_WALLPAPER: u32 = 7;
+
+    /// Largest window buffer (pixels per side).
+    pub const MAX_DIM: u32 = 1600;
+
+    /// Desktop settings as broadcast in `SETTINGS`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Settings {
+        pub accent: u32,
+        pub animations: bool,
+        pub transitions: bool,
+        pub cursor_theme: u32,
+        pub brightness: u32,
+        pub volume: u32,
+        pub wallpaper: u32,
+    }
+
+    impl Default for Settings {
+        fn default() -> Self {
+            Settings {
+                accent: 0x0A84FF,
+                animations: true,
+                transitions: true,
+                cursor_theme: 0,
+                brightness: 100,
+                volume: 70,
+                wallpaper: 0,
+            }
+        }
+    }
+
+    impl Settings {
+        pub fn encode(&self) -> [u8; 32] {
+            let mut b = [0u8; 32];
+            let v = [
+                SETTINGS,
+                self.accent,
+                self.animations as u32,
+                self.transitions as u32,
+                self.cursor_theme,
+                self.brightness,
+                self.volume,
+                self.wallpaper,
+            ];
+            for (i, x) in v.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            b
+        }
+        pub fn decode(m: &[u8]) -> Option<Settings> {
+            let r = |i: usize| m.get(i * 4..i * 4 + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+            if r(0)? != SETTINGS {
+                return None;
+            }
+            Some(Settings {
+                accent: r(1)?,
+                animations: r(2)? != 0,
+                transitions: r(3)? != 0,
+                cursor_theme: r(4)?,
+                brightness: r(5)?,
+                volume: r(6)?,
+                wallpaper: r(7)?,
+            })
+        }
+    }
+
+    /// Read the little-endian u32 at word index `i`.
+    pub fn word(m: &[u8], i: usize) -> Option<u32> {
+        m.get(i * 4..i * 4 + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    }
 }
 
 /// Error codes. Syscalls return `-(code as i64)`.

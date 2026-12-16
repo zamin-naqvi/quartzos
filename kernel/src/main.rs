@@ -17,6 +17,7 @@ mod aspace;
 mod assets;
 mod bootfs;
 mod cpu;
+mod cursor;
 mod desktop;
 mod elf;
 mod font;
@@ -29,6 +30,7 @@ mod interrupts;
 mod ipc;
 mod kbd;
 mod kstack;
+mod memfs;
 mod mouse;
 mod pmm;
 mod process;
@@ -207,6 +209,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
 /// so it panics with the reason.
 fn self_test_processes() {
     let n = bootfs::init();
+    memfs::init();
     serial_println!("bootfs: {} files in the boot image", n);
     for e in bootfs::entries() {
         serial_println!("bootfs:   {:<24} {:>7} bytes", e.path, e.data.len());

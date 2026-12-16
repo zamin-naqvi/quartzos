@@ -50,3 +50,21 @@ name = "ping"
 path = "src/bin/ping.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "files"
+path = "src/bin/files.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "settings"
+path = "src/bin/settings.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "notes"
+path = "src/bin/notes.rs"
+test = false
+bench = false

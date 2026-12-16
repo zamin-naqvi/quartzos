@@ -126,6 +126,13 @@ impl Port {
     }
 }
 
+/// Block until one of `handles` (channels or ports) is ready, or `timeout_ms`
+/// passes (`WouldBlock`). Returns the index of a ready handle.
+pub fn wait(handles: &[u64], timeout_ms: u64) -> Result<usize> {
+    sys::check(unsafe { sys::syscall3(nr::OBJECT_WAIT, handles.as_ptr() as u64, handles.len() as u64, timeout_ms) })
+        .map(|i| i as usize)
+}
+
 /// Connect to a named service.
 pub fn connect(name: &str) -> Result<Channel> {
     sys::check(unsafe { sys::syscall2(nr::PORT_CONNECT, name.as_ptr() as u64, name.len() as u64) })

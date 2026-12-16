@@ -698,6 +698,57 @@ impl Canvas {
         }
     }
 
+    /// Composite a program's window buffer (shared memory: `bw`x`bh` pixels of
+    /// 0x00RRGGBB, row-major, spread over 4 KiB `frames`) into the rect
+    /// (x, y, w, h), scaling nearest-neighbour if the sizes differ (window
+    /// animations). The bottom `radius` rows are clipped to rounded corners.
+    pub fn blit_shm(&mut self, x: i32, y: i32, w: i32, h: i32, frames: &[u64], bw: u32, bh: u32, radius: i32) {
+        if w <= 0 || h <= 0 || bw == 0 || bh == 0 {
+            return;
+        }
+        let native = self.rs == 16 && self.gs == 8 && self.bs == 0;
+        let px_per_frame = 1024usize;
+        let read = |idx: usize| -> u32 {
+            let f = frames[idx / px_per_frame];
+            let p = crate::vmm::phys_to_virt(f) as *const u32;
+            unsafe { p.add(idx % px_per_frame).read() }
+        };
+        for j in 0..h {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let sy = (j as u64 * bh as u64 / h as u64) as usize;
+            // rounded bottom corners: horizontal inset for this row
+            let from_bottom = h - 1 - j;
+            let inset = if from_bottom < radius {
+                let dy = radius - from_bottom;
+                let r2 = radius * radius;
+                let mut k = 0;
+                while k < radius && (radius - k) * (radius - k) + dy * dy > r2 {
+                    k += 1;
+                }
+                k
+            } else {
+                0
+            };
+            let row = py as usize * self.w;
+            for i in inset..(w - inset) {
+                let px = x + i;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let sx = (i as u64 * bw as u64 / w as u64) as usize;
+                let v = read(sy * bw as usize + sx) & 0x00ff_ffff;
+                self.buf[row + px as usize] = if native {
+                    v
+                } else {
+                    self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+                };
+            }
+        }
+    }
+
     /// Copy only a sub-rectangle of the backbuffer to the framebuffer.
     /// Used to restore clean UI under the moving cursor (damage repaint).
     pub fn present_region(&self, x: i32, y: i32, w: i32, h: i32) {

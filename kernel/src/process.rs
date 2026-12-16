@@ -396,8 +396,13 @@ pub fn wait(caller: u64, pid: u64, blocking: bool) -> Result<ExitStatus, Error> 
     }
 }
 
-/// Exit status of a finished child of the kernel, without reaping (used by
-/// the desktop terminal, which owns the shell).
+/// Is a process the kernel started still running?
+pub fn kernel_child_running(pid: u64) -> bool {
+    TABLE.lock().procs.get(&pid).is_some_and(|p| p.exit.is_none())
+}
+
+/// Exit status of a finished child of the kernel, reaping it (used by the
+/// desktop for the shell and the programs it launches).
 pub fn kernel_child_exited(pid: u64) -> Option<ExitStatus> {
     let mut t = TABLE.lock();
     let st = t.procs.get(&pid)?.exit?;

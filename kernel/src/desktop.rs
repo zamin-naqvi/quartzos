@@ -13,8 +13,13 @@ use alloc::{format, vec};
 
 use boot_protocol::Framebuffer;
 
+use alloc::sync::Arc;
+use quartz_abi::win;
+
+use crate::cursor;
 use crate::gfx::Canvas;
 use crate::icon::{self, Icon};
+use crate::ipc::{Endpoint, Object, Port, RecvError, Shm};
 use crate::terminal::{Sys, Terminal};
 use crate::{apic, assets, font, kbd, mouse, pmm, rtc, sched};
 
@@ -48,13 +53,23 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 7;
+const NAPPS: usize = 8;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 348;
 const CC_W: i32 = 320;
 const CC_H: i32 = 360;
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes"];
+
+/// Apps that are separate user-space programs. Launching one spawns the
+/// program, which opens its own window over the window protocol. The built-in
+/// window with the same id (if any) is only a fallback if the program can't
+/// start.
+const PROGRAMS: [(usize, &str); 3] = [(1, "bin/files"), (3, "bin/settings"), (7, "bin/notes")];
+
+fn program_of(app: usize) -> Option<&'static str> {
+    PROGRAMS.iter().find(|(a, _)| *a == app).map(|(_, p)| *p)
+}
 
 /// Map an app to its Papirus `APP_ICONS` index (About uses the logo → None).
 fn app_icon(app: usize) -> Option<usize> {
@@ -65,12 +80,40 @@ fn app_icon(app: usize) -> Option<usize> {
         3 => Some(3),
         5 => Some(4),
         6 => Some(5),
+        7 => Some(6),
         _ => None,
     }
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 6] = [0, 1, 5, 6, 2, 3];
+const DOCK: [usize; 7] = [0, 1, 7, 5, 6, 2, 3];
+
+/// A window owned by a user-space program (window protocol client).
+struct ExtWin {
+    client: u64,
+    id: u32,
+    shm: Arc<Shm>,
+    bw: u32,
+    bh: u32,
+    title: String,
+    cursor: u32,
+    /// The launcher app this window belongs to (for the dock and transitions).
+    app: Option<usize>,
+}
+
+struct Client {
+    cid: u64,
+    ep: Arc<Endpoint>,
+    pid: u64,
+}
+
+fn wmsg(words: &[u32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        v.extend_from_slice(&w.to_le_bytes());
+    }
+    v
+}
 
 const SETTINGS_CATS: [&str; 6] = ["Appearance", "Display", "Sound", "Network", "System", "About"];
 const FILE_VIEWS: [&str; 3] = ["All files", "Programs", "Documents"];
@@ -127,7 +170,28 @@ struct Shell {
     w: i32,
     h: i32,
     sys: Sys,
-    wins: [Win; NAPPS],
+    /// `wins[0..NAPPS]` are the built-in apps; later slots hold windows of
+    /// user-space programs, with their details in `ext`.
+    wins: Vec<Win>,
+    ext: Vec<Option<ExtWin>>,
+    port: Option<Arc<Port>>,
+    clients: Vec<Client>,
+    next_cid: u64,
+    /// Programs the desktop started: (pid, app).
+    launches: Vec<(u64, usize)>,
+    /// Shared-element transition source for the next window of `app`:
+    /// (app, x, y, w, h, time).
+    pending_src: Option<(usize, f32, f32, f32, f32, u64)>,
+    transitions: bool,
+    cursor_theme: u32,
+    cursor_shape: cursor::Shape,
+    cursors: Vec<cursor::Sprite>,
+    prev_down: bool,
+    capture: Option<usize>,
+    hover_ext: Option<usize>,
+    last_mouse: (i32, i32),
+    settings_sent: Option<win::Settings>,
+    last_reap: u64,
     z: Vec<usize>,
     drag: Option<(usize, i32, i32)>,
     term: Terminal,
@@ -166,9 +230,8 @@ struct Shell {
     blink: bool,
     hover_sig: u64,
     cursor_prev: Option<(i32, i32)>,
-    cursor_rgba: Vec<u8>,
-    cursor_w: usize,
-    cursor_h: usize,
+    /// Shape changed: redraw the pointer even if it didn't move.
+    cursor_force: bool,
     mx: i32,
     my: i32,
 }
@@ -215,7 +278,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             // the diff may have painted over the cursor's old spot; clean it,
             // then force a fresh cursor draw
             if let Some((ox, oy)) = shell.cursor_prev {
-                cv.present_region(ox, oy, shell.cursor_w as i32, shell.cursor_h as i32);
+                cv.present_region(ox, oy, cursor::SIZE as i32, cursor::SIZE as i32);
             }
             shell.dirty = false;
             shell.cursor_prev = None;
@@ -230,7 +293,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
 impl Shell {
     fn new(w: i32, h: i32, sys: Sys) -> Self {
         let cx = w / 2;
-        let mut wins = [
+        let mut wins = vec![
             Win::new(cx - 360, 96, 700, 440),
             Win::new(cx - 320, 120, 640, 420),
             Win::new(cx - 270, 110, 540, 400),
@@ -238,7 +301,15 @@ impl Shell {
             Win::new(cx - 230, 120, 460, 360),
             Win::new(cx - 170, 130, 340, 470),
             Win::new(cx - 210, 120, 420, 420),
+            Win::new(cx - 210, 120, 420, 420), // Notes: program only
         ];
+        let port = match Port::create(win::PORT) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                crate::serial_println!("desktop: cannot register {}: {:?}", win::PORT, e);
+                None
+            }
+        };
         // terminal opens on boot
         wins[0].open = true;
         wins[0].aw = wins[0].nw as f32;
@@ -250,7 +321,23 @@ impl Shell {
             w,
             h,
             sys,
+            ext: (0..NAPPS).map(|_| None).collect(),
             wins,
+            port,
+            clients: Vec::new(),
+            next_cid: 1,
+            launches: Vec::new(),
+            pending_src: None,
+            transitions: true,
+            cursor_theme: 0,
+            cursor_shape: cursor::Shape::Arrow,
+            cursors: Vec::new(),
+            prev_down: false,
+            capture: None,
+            hover_ext: None,
+            last_mouse: (0, 0),
+            settings_sent: None,
+            last_reap: 0,
             z: vec![0],
             drag: None,
             term: Terminal::new(),
@@ -289,46 +376,414 @@ impl Shell {
             blink: false,
             hover_sig: 0,
             cursor_prev: None,
-            cursor_rgba: Vec::new(),
-            cursor_w: 0,
-            cursor_h: 0,
+            cursor_force: false,
             mx: w / 2,
             my: h / 2,
         }
     }
 
-    /// Bake the mouse cursor (Phosphor arrow: dark outline + white fill) into a
-    /// small straight-alpha RGBA sprite, once. Moving the mouse then only blits
-    /// this sprite — no full-screen repaint.
+    /// Render the pointer sprites (arrow, hand, text) for the current theme.
+    /// Moving the mouse then only blits a sprite — no full-screen repaint.
     fn build_cursor(&mut self) {
-        let pad = 3i32;
-        let s = 19i32;
-        let w = (s + pad * 2) as usize;
-        let h = w;
-        let mut spr = vec![0u8; w * h * 4];
-        for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
-            icon::stamp_rgba(&mut spr, w, h, Icon::Cursor, pad + ox, pad + oy, s, (22, 22, 26));
-        }
-        icon::stamp_rgba(&mut spr, w, h, Icon::Cursor, pad, pad, s, WHITE);
-        self.cursor_rgba = spr;
-        self.cursor_w = w;
-        self.cursor_h = h;
+        let a = self.accent;
+        self.cursors = [cursor::Shape::Arrow, cursor::Shape::Hand, cursor::Shape::Text]
+            .iter()
+            .map(|&s| cursor::build(s, self.cursor_theme, a))
+            .collect();
+        self.cursor_prev = None;
+    }
+
+    fn sprite(&self) -> &cursor::Sprite {
+        let i = match self.cursor_shape {
+            cursor::Shape::Arrow => 0,
+            cursor::Shape::Hand => 1,
+            cursor::Shape::Text => 2,
+        };
+        &self.cursors[i]
     }
 
     /// Repaint only the cursor: restore clean UI where it was, then blit it at the
     /// new position. Runs every loop; costs ~a few hundred pixels.
     fn present_cursor(&mut self, cv: &mut Canvas) {
-        let (cw, ch) = (self.cursor_w as i32, self.cursor_h as i32);
-        let nx = self.mx - 3;
-        let ny = self.my - 2;
+        let s = cursor::SIZE as i32;
+        let hot = self.sprite().hot;
+        let nx = self.mx - hot.0;
+        let ny = self.my - hot.1;
         if let Some((ox, oy)) = self.cursor_prev {
-            if ox == nx && oy == ny {
+            if ox == nx && oy == ny && !self.cursor_force {
                 return;
             }
-            cv.present_region(ox, oy, cw, ch);
+            cv.present_region(ox, oy, s, s);
         }
-        cv.present_overlay(nx, ny, &self.cursor_rgba, self.cursor_w, self.cursor_h);
+        self.cursor_force = false;
+        let spr = &self.cursors[match self.cursor_shape {
+            cursor::Shape::Arrow => 0,
+            cursor::Shape::Hand => 1,
+            cursor::Shape::Text => 2,
+        }];
+        cv.present_overlay(nx, ny, &spr.rgba, cursor::SIZE, cursor::SIZE);
         self.cursor_prev = Some((nx, ny));
+    }
+
+    /// Choose the pointer shape for what is under it.
+    fn pick_cursor(&self) -> cursor::Shape {
+        use cursor::Shape::*;
+        let (mx, my) = (self.mx, self.my);
+        if self.locked {
+            return Arrow;
+        }
+        if self.lib_open {
+            return if self.lib_hit(mx, my).is_some() { Hand } else { Arrow };
+        }
+        if dock_hit(mx, my, self.w, self.h).is_some() {
+            return Hand;
+        }
+        if let Some(i) = self.top_at(mx, my) {
+            let (x, y, ww, _) = self.wins[i].rect();
+            if my < y + TITLE_H {
+                return if mx >= x + ww - 82 { Hand } else { Arrow };
+            }
+            if let Some(e) = &self.ext[i] {
+                return match e.cursor {
+                    win::CURSOR_HAND => Hand,
+                    win::CURSOR_TEXT => Text,
+                    _ => Arrow,
+                };
+            }
+            if i == 0 {
+                return Text;
+            }
+            return Arrow;
+        }
+        let (lx, lw) = self.left_pill();
+        let (rx, rw) = self.right_pill();
+        if inside(mx, my, lx, 10, lw, 34) || inside(mx, my, rx, 10, rw, 34) {
+            return Hand;
+        }
+        Arrow
+    }
+
+    /// Topmost visible window under (x, y).
+    fn top_at(&self, x: i32, y: i32) -> Option<usize> {
+        for &i in self.z.iter().rev() {
+            let w = &self.wins[i];
+            if !w.open || w.min || w.closing {
+                continue;
+            }
+            let (wx, wy, ww, wh) = w.rect();
+            if inside(x, y, wx, wy, ww, wh) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn title(&self, i: usize) -> &str {
+        match self.ext.get(i).and_then(|e| e.as_ref()) {
+            Some(e) => &e.title,
+            None => APP_NAMES.get(i).copied().unwrap_or("Window"),
+        }
+    }
+
+    fn settings_now(&self) -> win::Settings {
+        let (r, g, b) = self.accent;
+        win::Settings {
+            accent: (r as u32) << 16 | (g as u32) << 8 | b as u32,
+            animations: self.animations,
+            transitions: self.transitions,
+            cursor_theme: self.cursor_theme,
+            brightness: (self.brightness * 100.0) as u32,
+            volume: (self.volume * 100.0) as u32,
+            wallpaper: 0,
+        }
+    }
+
+    fn send_to(&self, cid: u64, data: Vec<u8>) {
+        if let Some(c) = self.clients.iter().find(|c| c.cid == cid) {
+            let _ = c.ep.send(data, None);
+        }
+    }
+
+    /// Is any window of launcher app `app` open (its built-in window, or a
+    /// window of its program)?
+    fn app_running(&self, app: usize) -> bool {
+        self.wins[app].open || !self.app_windows(app).is_empty()
+    }
+
+    /// Windows of a program app, top of z-order last.
+    fn app_windows(&self, app: usize) -> Vec<usize> {
+        self.z
+            .iter()
+            .copied()
+            .filter(|&i| self.ext[i].as_ref().is_some_and(|e| e.app == Some(app)) && self.wins[i].open)
+            .collect()
+    }
+
+    /// Launch or focus a launcher app. `src` is the on-screen rect of the
+    /// icon that was clicked (for the shared-element transition).
+    fn launch(&mut self, app: usize, src: Option<(i32, i32, i32, i32)>) {
+        let Some(prog) = program_of(app) else {
+            self.open_app(app, src);
+            return;
+        };
+        let wins = self.app_windows(app);
+        if let Some(&top) = wins.last() {
+            if self.wins[top].min {
+                self.wins[top].min = false;
+                raise(&mut self.z, top);
+            } else if self.z.last() == Some(&top) {
+                self.wins[top].min = true;
+            } else {
+                raise(&mut self.z, top);
+            }
+            return;
+        }
+        // Still starting? Don't launch twice.
+        if self.launches.iter().any(|&(pid, a)| a == app && crate::process::kernel_child_running(pid)) {
+            return;
+        }
+        match crate::process::spawn(prog, &[], None, 0) {
+            Ok(pid) => {
+                self.launches.push((pid, app));
+                if let Some((x, y, w, h)) = src {
+                    self.pending_src = Some((app, x as f32, y as f32, w as f32, h as f32, apic::now_ms()));
+                }
+            }
+            Err(e) => {
+                self.notify(APP_NAMES[app], &format!("could not start {prog}: {}", e.name()));
+                if app != 7 {
+                    self.open_app(app, src); // built-in fallback
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ window protocol server
+
+    fn service_windows(&mut self, now: u64) {
+        // New connections.
+        if let Some(port) = self.port.clone() {
+            while let Ok(ep) = port.accept(false) {
+                let cid = self.next_cid;
+                self.next_cid += 1;
+                let pid = ep.peer_pid();
+                // Every client starts with the current settings.
+                let _ = ep.send(self.settings_now().encode().to_vec(), None);
+                self.clients.push(Client { cid, ep, pid });
+            }
+        }
+        // Messages.
+        let mut i = 0;
+        while i < self.clients.len() {
+            let ep = self.clients[i].ep.clone();
+            let cid = self.clients[i].cid;
+            let mut gone = false;
+            for _ in 0..64 {
+                match ep.recv(quartz_abi::MAX_MESSAGE, false) {
+                    Ok(m) => self.handle_wmsg(cid, m),
+                    Err(RecvError::PeerClosed) => {
+                        gone = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if gone {
+                self.clients.remove(i);
+                for w in 0..self.ext.len() {
+                    if self.ext[w].as_ref().is_some_and(|e| e.client == cid) {
+                        self.close_app(w);
+                        if !self.animations {
+                            self.wins[w].open = false;
+                        }
+                    }
+                }
+                self.dirty = true;
+            } else {
+                i += 1;
+            }
+        }
+        // Broadcast settings changes (from Settings app, Control Center, ...).
+        let s = self.settings_now();
+        if self.settings_sent != Some(s) {
+            self.settings_sent = Some(s);
+            for c in &self.clients {
+                let _ = c.ep.send(s.encode().to_vec(), None);
+            }
+        }
+        // Collect exited programs the desktop started.
+        if now.wrapping_sub(self.last_reap) >= 500 {
+            self.last_reap = now;
+            let mut k = 0;
+            while k < self.launches.len() {
+                let (pid, app) = self.launches[k];
+                if let Some(st) = crate::process::kernel_child_exited(pid) {
+                    if st.kind == quartz_abi::exit_kind::FAULT {
+                        self.notify(APP_NAMES[app], &format!("crashed (exception {})", st.code));
+                    }
+                    self.launches.remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    fn handle_wmsg(&mut self, cid: u64, m: crate::ipc::Message) {
+        let d = &m.data;
+        let Some(op) = win::word(d, 0) else { return };
+        let ext_of = |s: &Shell, id: u32| -> Option<usize> {
+            s.ext.iter().position(|e| e.as_ref().is_some_and(|e| e.client == cid && e.id == id))
+        };
+        match op {
+            win::CREATE => {
+                let (Some(bw), Some(bh)) = (win::word(d, 1), win::word(d, 2)) else { return };
+                let Some(Object::Shm(shm)) = m.handle else { return };
+                if bw == 0 || bh == 0 || bw > win::MAX_DIM || bh > win::MAX_DIM || shm.size() < bw as u64 * bh as u64 * 4 {
+                    return;
+                }
+                let title = String::from_utf8_lossy(d.get(16..).unwrap_or(&[])).into_owned();
+                let pid = self.clients.iter().find(|c| c.cid == cid).map_or(0, |c| c.pid);
+                let app = self.launches.iter().find(|(p, _)| *p == pid).map(|(_, a)| *a);
+                // Slot: reuse a free program slot, else append.
+                let slot = (NAPPS..self.wins.len()).find(|&i| self.ext[i].is_none() && !self.wins[i].open);
+                let slot = slot.unwrap_or_else(|| {
+                    self.wins.push(Win::new(0, 0, 0, 0));
+                    self.ext.push(None);
+                    self.wins.len() - 1
+                });
+                let id = slot as u32;
+                let nw = bw as i32;
+                let nh = bh as i32 + TITLE_H;
+                let count = self.ext.iter().filter(|e| e.is_some()).count() as i32;
+                let nx = (self.w - nw) / 2 + (count % 5) * 26;
+                let ny = ((self.h - nh) / 2 - 20 + (count % 5) * 26).max(54);
+                let mut w = Win::new(nx, ny, nw, nh);
+                w.open = true;
+                let src = self.pending_src.take().filter(|s| Some(s.0) == app && apic::now_ms() - s.5 < 5000);
+                match src {
+                    Some((_, sx, sy, sw, sh, _)) if self.transitions && self.animations => {
+                        w.ax = sx;
+                        w.ay = sy;
+                        w.aw = sw;
+                        w.ah = sh;
+                    }
+                    _ => {
+                        w.aw = nw as f32 * 0.86;
+                        w.ah = nh as f32 * 0.86;
+                        w.ax = (nx + nw / 2) as f32 - w.aw / 2.0;
+                        w.ay = (ny + nh / 2) as f32 - w.ah / 2.0;
+                    }
+                }
+                self.wins[slot] = w;
+                self.ext[slot] = Some(ExtWin { client: cid, id, shm, bw, bh, title, cursor: 0, app });
+                raise(&mut self.z, slot);
+                self.send_to(cid, wmsg(&[win::CREATED, id]));
+                self.dirty = true;
+            }
+            win::PRESENT => self.dirty = true,
+            win::TITLE => {
+                if let Some(s) = win::word(d, 1).and_then(|id| ext_of(self, id)) {
+                    if let Some(e) = self.ext[s].as_mut() {
+                        e.title = String::from_utf8_lossy(d.get(8..).unwrap_or(&[])).into_owned();
+                    }
+                    self.dirty = true;
+                }
+            }
+            win::CURSOR => {
+                if let (Some(s), Some(shape)) = (win::word(d, 1).and_then(|id| ext_of(self, id)), win::word(d, 2)) {
+                    if let Some(e) = self.ext[s].as_mut() {
+                        e.cursor = shape;
+                    }
+                }
+            }
+            win::CLOSE => {
+                if let Some(s) = win::word(d, 1).and_then(|id| ext_of(self, id)) {
+                    self.close_app(s);
+                    if !self.animations {
+                        self.wins[s].open = false;
+                    }
+                    if self.capture == Some(s) {
+                        self.capture = None;
+                    }
+                    self.dirty = true;
+                }
+            }
+            win::GET_SETTINGS => {
+                let s = self.settings_now();
+                self.send_to(cid, s.encode().to_vec());
+            }
+            win::SET_SETTING => {
+                let (Some(key), Some(v)) = (win::word(d, 1), win::word(d, 2)) else { return };
+                match key {
+                    win::S_ACCENT => {
+                        self.accent = (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
+                        if self.cursor_theme == 2 {
+                            self.build_cursor();
+                        }
+                    }
+                    win::S_ANIMATIONS => self.animations = v != 0,
+                    win::S_TRANSITIONS => self.transitions = v != 0,
+                    win::S_CURSOR_THEME => {
+                        self.cursor_theme = v.min(cursor::THEME_NAMES.len() as u32 - 1);
+                        self.build_cursor();
+                    }
+                    win::S_BRIGHTNESS => self.brightness = (v.clamp(30, 100) as f32) / 100.0,
+                    win::S_VOLUME => self.volume = (v.min(100) as f32) / 100.0,
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Forward pointer and keyboard input to program windows.
+    fn forward_input(&mut self, down: bool) {
+        let (mx, my) = (self.mx, self.my);
+        let content = |s: &Shell, i: usize| -> Option<(u32, u64, i32, i32)> {
+            let e = s.ext[i].as_ref()?;
+            let (x, y, _, _) = s.wins[i].rect();
+            Some((e.id, e.client, mx - x, my - y - TITLE_H))
+        };
+        let over = self.top_at(mx, my).filter(|&i| {
+            let (_, y, _, _) = self.wins[i].rect();
+            self.ext[i].is_some() && my >= y + TITLE_H
+        });
+        // press / release
+        if down && !self.prev_down {
+            if let Some(i) = over {
+                if let Some((id, cid, x, y)) = content(self, i) {
+                    self.capture = Some(i);
+                    self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_DOWN, x as u32, y as u32, 1]));
+                }
+            }
+        } else if !down && self.prev_down {
+            if let Some(i) = self.capture.take() {
+                if let Some((id, cid, x, y)) = content(self, i) {
+                    self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_UP, x as u32, y as u32, 0]));
+                }
+            }
+        }
+        self.prev_down = down;
+        // motion
+        if (mx, my) != self.last_mouse {
+            self.last_mouse = (mx, my);
+            let target = self.capture.or(over);
+            if self.hover_ext != target {
+                if let Some(old) = self.hover_ext {
+                    if let Some((id, cid, x, y)) = content(self, old) {
+                        self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_LEAVE, x as u32, y as u32, 0]));
+                    }
+                }
+                self.hover_ext = target;
+            }
+            if let Some(i) = target {
+                if let Some((id, cid, x, y)) = content(self, i) {
+                    self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_MOVE, x as u32, y as u32, down as u32]));
+                }
+            }
+        }
     }
 
     fn notify(&mut self, title: &str, body: &str) {
@@ -364,13 +819,29 @@ impl Shell {
         (10, 54, self.w - 20, self.dock_top() - 54 - 8)
     }
 
+    /// The launcher app a window belongs to.
+    fn win_app(&self, i: usize) -> Option<usize> {
+        match &self.ext[i] {
+            Some(e) => e.app,
+            None if i < NAPPS => Some(i),
+            None => None,
+        }
+    }
+
     fn target_rect(&self, app: usize) -> (f32, f32, f32, f32) {
         let w = &self.wins[app];
         if w.closing {
+            // Shared-element close: fly back into the dock icon.
+            if self.transitions {
+                if let Some(a) = self.win_app(app).filter(|a| DOCK.contains(a)) {
+                    let (ix, iy, s) = self.dock_icon_rect(a);
+                    return (ix as f32 + s as f32 / 2.0, iy as f32 + s as f32 / 2.0, 0.0, 0.0);
+                }
+            }
             return ((w.nx + w.nw / 2) as f32, (w.ny + w.nh / 2) as f32, 0.0, 0.0);
         }
         if w.min {
-            let (ix, iy, s) = self.dock_icon_rect(app);
+            let (ix, iy, s) = self.dock_icon_rect(self.win_app(app).unwrap_or(usize::MAX));
             return (ix as f32, iy as f32, s as f32, s as f32);
         }
         if w.maxed {
@@ -408,6 +879,13 @@ impl Shell {
         let click = mouse::take_click();
         let down = mouse::left_down();
 
+        self.service_windows(now);
+        let shape = self.pick_cursor();
+        if shape != self.cursor_shape {
+            self.cursor_shape = shape;
+            self.cursor_force = true;
+        }
+
         if self.locked {
             let key = kbd::pop_char().is_some();
             while kbd::pop_char().is_some() {}
@@ -425,14 +903,19 @@ impl Shell {
             return;
         }
 
-        // keyboard -> focused terminal
-        let term_focused = self.z.last() == Some(&0) && !self.lib_open && !self.wins[0].min;
+        // keyboard -> focused window (terminal, or a program window)
+        let top = self.z.last().copied().filter(|&t| self.wins[t].open && !self.wins[t].min && !self.lib_open);
+        let term_focused = top == Some(0);
+        let ext_focus = top.and_then(|t| self.ext[t].as_ref().map(|e| (e.client, e.id)));
         while let Some(c) = kbd::pop_char() {
             if term_focused {
                 self.term.feed(c);
                 self.dirty = true;
+            } else if let Some((cid, id)) = ext_focus {
+                self.send_to(cid, wmsg(&[win::KEY, id, c as u32]));
             }
         }
+        self.forward_input(down);
         // exchange keystrokes/output with the shell process
         if self.term.poll() && self.wins[0].open {
             self.dirty = true;
@@ -507,7 +990,7 @@ impl Shell {
         if !self.ripples.is_empty() {
             return true;
         }
-        for app in 0..NAPPS {
+        for app in 0..self.wins.len() {
             let w = &self.wins[app];
             if !w.open {
                 continue;
@@ -583,7 +1066,7 @@ impl Shell {
                 n
             }
         };
-        for app in 0..NAPPS {
+        for app in 0..self.wins.len() {
             if !self.wins[app].open {
                 continue;
             }
@@ -600,6 +1083,12 @@ impl Shell {
             }
             self.wins[app] = wn;
         }
+        for i in NAPPS..self.wins.len() {
+            if !self.wins[i].open && self.ext[i].is_some() {
+                self.ext[i] = None;
+                self.z.retain(|&a| a != i);
+            }
+        }
     }
 
     fn handle_click(&mut self, now: u64) {
@@ -609,7 +1098,8 @@ impl Shell {
         if self.lib_open {
             if let Some(app) = self.lib_hit(mx, my) {
                 self.lib_open = false;
-                self.open_app(app);
+                let src = self.lib_tile_rect(app);
+                self.launch(app, Some(src));
             } else {
                 self.lib_open = false;
             }
@@ -678,9 +1168,17 @@ impl Shell {
                 raise(&mut self.z, app);
                 // window controls top-right: min, max, close
                 if inside(mx, my, x + ww - 30, y + 10, 20, 20) {
-                    self.close_app(app);
+                    if let Some(e) = &self.ext[app] {
+                        let (cid, id) = (e.client, e.id);
+                        self.send_to(cid, wmsg(&[win::CLOSE_REQUESTED, id]));
+                    } else {
+                        self.close_app(app);
+                    }
                 } else if inside(mx, my, x + ww - 54, y + 10, 20, 20) {
-                    self.wins[app].maxed = !self.wins[app].maxed;
+                    // program windows have a fixed buffer size: no maximize
+                    if self.ext[app].is_none() {
+                        self.wins[app].maxed = !self.wins[app].maxed;
+                    }
                 } else if inside(mx, my, x + ww - 78, y + 10, 20, 20) {
                     self.wins[app].min = true;
                 } else if my < y + TITLE_H {
@@ -688,7 +1186,7 @@ impl Shell {
                         self.wins[app].maxed = false;
                     }
                     self.drag = Some((app, mx - x, my - y));
-                } else {
+                } else if self.ext[app].is_none() {
                     self.app_click(app, x, y, ww, hh, mx, my);
                 }
                 return;
@@ -697,7 +1195,10 @@ impl Shell {
 
         // dock
         if let Some(app) = dock_hit(mx, my, self.w, self.h) {
-            if self.wins[app].open && !self.wins[app].min {
+            if program_of(app).is_some() && !self.wins[app].open {
+                let (ix, iy, s) = self.dock_icon_rect(app);
+                self.launch(app, Some((ix, iy, s, s)));
+            } else if self.wins[app].open && !self.wins[app].min {
                 // already open: bring to front (or minimize if frontmost)
                 if self.z.last() == Some(&app) {
                     self.wins[app].min = true;
@@ -705,13 +1206,15 @@ impl Shell {
                     raise(&mut self.z, app);
                 }
             } else {
-                self.open_app(app);
+                let (ix, iy, s) = self.dock_icon_rect(app);
+                self.open_app(app, Some((ix, iy, s, s)));
             }
         }
         let _ = now;
     }
 
-    fn open_app(&mut self, app: usize) {
+    fn open_app(&mut self, app: usize, src: Option<(i32, i32, i32, i32)>) {
+        let morph = self.transitions && self.animations;
         let w = &mut self.wins[app];
         let was = w.open && !w.min;
         if w.min {
@@ -720,11 +1223,22 @@ impl Shell {
         if !w.open {
             w.open = true;
             w.closing = false;
-            // start small at center for the pop-in
-            w.ax = (w.nx + w.nw / 2) as f32;
-            w.ay = (w.ny + w.nh / 2) as f32;
-            w.aw = (w.nw as f32) * 0.82;
-            w.ah = (w.nh as f32) * 0.82;
+            match src {
+                // Shared-element transition: the window grows out of the icon
+                // that was clicked.
+                Some((sx, sy, sw, sh)) if morph => {
+                    w.ax = sx as f32;
+                    w.ay = sy as f32;
+                    w.aw = sw as f32;
+                    w.ah = sh as f32;
+                }
+                _ => {
+                    w.aw = (w.nw as f32) * 0.86;
+                    w.ah = (w.nh as f32) * 0.86;
+                    w.ax = (w.nx + w.nw / 2) as f32 - w.aw / 2.0;
+                    w.ay = (w.ny + w.nh / 2) as f32 - w.ah / 2.0;
+                }
+            }
         }
         raise(&mut self.z, app);
         if !was {
@@ -938,7 +1452,7 @@ impl Shell {
     }
 
     fn left_pill(&self) -> (i32, i32) {
-        let name = self.z.last().map(|&t| APP_NAMES[t]).unwrap_or("QuartzOS");
+        let name = self.z.last().map(|&t| self.title(t)).unwrap_or("QuartzOS");
         let tw = font::measure(name, F_MENU, true);
         (14, 44 + tw + 16)
     }
@@ -1008,7 +1522,7 @@ impl Shell {
         cv.mica(lx, 10, lw, 34, 13, &self.blur, FROST, 165);
         cv.stroke_round(lx, 10, lw, 34, 13, WHITE, 85, 1.0);
         cv.blit_rgba_scaled((lx + 12) as usize, 18, 18, 18, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H);
-        let name = self.z.last().map(|&t| APP_NAMES[t]).unwrap_or("QuartzOS");
+        let name = self.z.last().map(|&t| self.title(t)).unwrap_or("QuartzOS");
         font::draw(cv, name, lx + 40, 18, INK, F_MENU, true);
 
         // right pill
@@ -1151,11 +1665,36 @@ impl Shell {
         ctl(cv, x + ww - 54, if focused { (48, 199, 136) } else { (214, 214, 218) }, Icon::Expand, hovered);
         ctl(cv, x + ww - 30, if focused { (255, 95, 86) } else { (214, 214, 218) }, Icon::Close, hovered);
 
-        font::draw_centered(cv, APP_NAMES[app], x, y + 10, ww, if focused { INK } else { DIM }, F_BODY, true);
+        font::draw_centered(cv, self.title(app), x, y + 10, ww, if focused { INK } else { DIM }, F_BODY, true);
 
-        if ww >= 160 && hh >= 110 {
+        // Shared-element morph: while the window is still small (growing out
+        // of / shrinking into its icon), show the app icon instead of content.
+        let grow = ww as f32 / w.nw.max(1) as f32;
+        if grow < 0.72 && self.transitions {
+            if let Some(a) = self.win_app(app) {
+                let s = (ww.min(hh) as f32 * 0.5) as i32;
+                if s > 8 {
+                    self.draw_app_tile(cv, a, x + (ww - s) / 2, y + TITLE_H / 2 + (hh - s) / 2, s);
+                }
+            }
+            return;
+        }
+
+        if let Some(e) = &self.ext[app] {
+            cv.blit_shm(x + 1, y + TITLE_H + 1, ww - 2, hh - TITLE_H - 2, e.shm.frames(), e.bw, e.bh, 10);
+        } else if ww >= 160 && hh >= 110 {
             self.render_app(cv, app, x, y + TITLE_H, ww, hh - TITLE_H, now);
         }
+    }
+
+    /// On-screen rect of an app's tile in the App Library.
+    fn lib_tile_rect(&self, app: usize) -> (i32, i32, i32, i32) {
+        let cols = NAPPS.min(5) as i32;
+        let (cell, tile) = (140, 86);
+        let gx = self.w / 2 - cols * cell / 2;
+        let col = app as i32 % cols;
+        let row = app as i32 / cols;
+        (gx + col * cell + (cell - tile) / 2, 170 + row * (cell + 20), tile, tile)
     }
 
     fn render_app(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, w: i32, h: i32, now: u64) {
@@ -1463,7 +2002,7 @@ impl Shell {
             let iy = dy + pad;
             let grow = if inside(self.mx, self.my, ix, iy - 8, icon_s, icon_s + 8) { 6 } else { 0 };
             self.draw_app_tile(cv, app, ix - grow, iy - grow - grow / 2, icon_s + grow * 2);
-            if self.wins[app].open {
+            if self.app_running(app) {
                 cv.fill_circle(ix + icon_s / 2, dy + dh - 3, 2, (70, 70, 78));
             }
         }

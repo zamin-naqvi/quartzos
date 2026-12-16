@@ -1,0 +1,13 @@
+{enter}
+{wait:2}
+{click:856,747}
+{wait:3}
+{click:380,268}
+{wait:1}
+{click:734,341}
+{wait:1}
+{click:380,228}
+{wait:1}
+{click:598,305}
+{wait:2}
+{shot:shot-settings2}

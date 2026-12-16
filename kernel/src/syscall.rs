@@ -178,6 +178,65 @@ fn copy_in_str(ptr: u64, len: u64, limit: usize) -> Result<String, Error> {
     String::from_utf8(v).map_err(|_| Error::InvalidArgument)
 }
 
+// ------------------------------------------------------------- OBJECT_WAIT
+
+fn object_wait(ptr: u64, count: u64, timeout_ms: u64) -> Result<u64, Error> {
+    let n = count as usize;
+    if n == 0 || n > quartz_abi::MAX_WAIT {
+        return Err(Error::InvalidArgument);
+    }
+    let raw = copy_in(ptr, n as u64 * 8, quartz_abi::MAX_WAIT * 8)?;
+    let pid = sched::current_pid();
+    let mut objs = Vec::with_capacity(n);
+    for c in raw.chunks_exact(8) {
+        let h = u64::from_le_bytes(c.try_into().unwrap());
+        match process::get_handle(pid, h)? {
+            o @ (Object::Channel(_) | Object::Port(_)) => objs.push(o),
+            Object::Shm(_) => return Err(Error::WrongHandleType),
+        }
+    }
+    let forever = timeout_ms == quartz_abi::WAIT_FOREVER;
+    let deadline = crate::apic::now_ms().saturating_add(if forever { 0 } else { timeout_ms });
+    let tid = sched::current_tid();
+    loop {
+        if sched::kill_pending() {
+            return Err(Error::Interrupted);
+        }
+        let remaining = deadline.saturating_sub(crate::apic::now_ms());
+        let poll_only = !forever && remaining == 0;
+        // Mark ourselves blocked *before* checking, with interrupts off, so a
+        // wakeup between the check and the switch can't be lost.
+        let ready = crate::sync::without_interrupts(|| {
+            if !poll_only {
+                if forever {
+                    sched::prepare_block();
+                } else {
+                    sched::prepare_block_timeout(remaining);
+                }
+            }
+            for (i, o) in objs.iter().enumerate() {
+                let r = match o {
+                    Object::Channel(e) => e.ready_or_register(tid),
+                    Object::Port(p) => p.ready_or_register(tid),
+                    Object::Shm(_) => false,
+                };
+                if r {
+                    sched::cancel_block();
+                    return Some(i);
+                }
+            }
+            None
+        });
+        if let Some(i) = ready {
+            return Ok(i as u64);
+        }
+        if poll_only {
+            return Err(Error::WouldBlock);
+        }
+        sched::block();
+    }
+}
+
 // ---------------------------------------------------------------- dispatch
 
 extern "C" fn dispatch(f: &mut Frame) {
@@ -370,19 +429,30 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             }
             Ok(va)
         }
-        nr::BOOTFS_LIST => {
+        nr::OBJECT_WAIT => object_wait(a[0], a[1], a[2]),
+        nr::FS_LIST => {
             let mut s = String::new();
             for e in crate::bootfs::entries() {
                 s.push_str(&e.path);
+                s.push('\n');
+            }
+            for p in crate::memfs::list() {
+                s.push_str(&p);
                 s.push('\n');
             }
             let n = s.len().min(a[1] as usize);
             copy_out(a[0], &s.as_bytes()[..n])?;
             Ok(s.len() as u64)
         }
-        nr::BOOTFS_READ => {
+        nr::FS_READ => {
             let path = copy_in_str(a[0], a[1], 256)?;
-            let data = crate::bootfs::get(&path).ok_or(Error::NotFound)?;
+            let owned;
+            let data: &[u8] = if let Some(d) = crate::memfs::read(&path) {
+                owned = d;
+                &owned
+            } else {
+                crate::bootfs::get(&path).ok_or(Error::NotFound)?
+            };
             if a[3] == 0 {
                 return Ok(data.len() as u64);
             }
@@ -390,6 +460,19 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             let n = (data.len() - off).min(a[3] as usize).min(1 << 20);
             copy_out(a[2], &data[off..off + n])?;
             Ok(n as u64)
+        }
+        nr::FS_WRITE => {
+            let path = copy_in_str(a[0], a[1], 256)?;
+            let data = copy_in(a[2], a[3], quartz_abi::MAX_FILE)?;
+            crate::memfs::write(&path, &data, a[4] & quartz_abi::FS_APPEND != 0).map(|_| 0)
+        }
+        nr::FS_DELETE => {
+            let path = copy_in_str(a[0], a[1], 256)?;
+            crate::memfs::delete(&path).map(|_| 0)
+        }
+        nr::FS_MKDIR => {
+            let path = copy_in_str(a[0], a[1], 256)?;
+            crate::memfs::mkdir(&path).map(|_| 0)
         }
         _ => Err(Error::UnknownSyscall),
     }

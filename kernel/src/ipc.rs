@@ -66,9 +66,16 @@ pub struct Channel {
 pub struct Endpoint {
     chan: Arc<Channel>,
     side: usize,
+    /// For the server end of a port connection: the pid that connected.
+    peer_pid: u64,
 }
 
 pub fn channel_pair() -> (Arc<Endpoint>, Arc<Endpoint>) {
+    make_pair(0)
+}
+
+/// A pair whose side-1 endpoint records server_peer_pid (port connections).
+fn make_pair(server_peer_pid: u64) -> (Arc<Endpoint>, Arc<Endpoint>) {
     let chan = Arc::new(Channel {
         st: IrqMutex::new(ChanState {
             q: [VecDeque::new(), VecDeque::new()],
@@ -77,9 +84,13 @@ pub fn channel_pair() -> (Arc<Endpoint>, Arc<Endpoint>) {
         }),
     });
     (
-        Arc::new(Endpoint { chan: chan.clone(), side: 0 }),
-        Arc::new(Endpoint { chan, side: 1 }),
+        Arc::new(Endpoint { chan: chan.clone(), side: 0, peer_pid: 0 }),
+        Arc::new(Endpoint { chan, side: 1, peer_pid: server_peer_pid }),
     )
+}
+
+fn connected_pair(client_pid: u64) -> (Arc<Endpoint>, Arc<Endpoint>) {
+    make_pair(client_pid)
 }
 
 fn wake_all(list: &mut Vec<Tid>) {
@@ -159,6 +170,25 @@ impl Endpoint {
         }
     }
 
+    /// For OBJECT_WAIT: true if a receive would not block (a message is queued
+    /// or the peer closed); otherwise register `tid` to be woken.
+    pub fn ready_or_register(&self, tid: Tid) -> bool {
+        let me = self.side;
+        let mut st = self.chan.st.lock();
+        if !st.q[me].is_empty() || st.closed[1 - me] {
+            return true;
+        }
+        if !st.waiters[me].contains(&tid) {
+            st.waiters[me].push(tid);
+        }
+        false
+    }
+
+    /// Pid of the process that connected (server ends from a port), else 0.
+    pub fn peer_pid(&self) -> u64 {
+        self.peer_pid
+    }
+
     /// Messages waiting to be received on this side.
     pub fn pending(&self) -> usize {
         self.chan.st.lock().q[self.side].len()
@@ -235,7 +265,7 @@ impl Port {
         .ok_or(Error::NotFound)?;
         // `port` is dropped after the registry lock is released (its Drop may
         // need that lock).
-        let (client, server) = channel_pair();
+        let (client, server) = connected_pair(sched::current_pid());
         let mut st = port.st.lock();
         if st.pending.len() >= PORT_BACKLOG {
             return Err(Error::QueueFull);
@@ -245,6 +275,18 @@ impl Port {
         drop(st);
         wake_all(&mut w);
         Ok(client)
+    }
+
+    /// For OBJECT_WAIT: true if a connection is pending; otherwise register.
+    pub fn ready_or_register(&self, tid: Tid) -> bool {
+        let mut st = self.st.lock();
+        if !st.pending.is_empty() {
+            return true;
+        }
+        if !st.waiters.contains(&tid) {
+            st.waiters.push(tid);
+        }
+        false
     }
 
     pub fn accept(&self, blocking: bool) -> Result<Arc<Endpoint>, Error> {

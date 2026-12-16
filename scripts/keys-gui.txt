@@ -1,0 +1,13 @@
+{enter}
+{wait:2}
+{click:496,747}
+{wait:3}
+{shot:shot-files}
+{click:856,747}
+{wait:3}
+{shot:shot-settings}
+{click:568,747}
+{wait:3}
+Hello from Notes
+{wait:1}
+{shot:shot-notes}
