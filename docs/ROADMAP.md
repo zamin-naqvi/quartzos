@@ -160,8 +160,7 @@ including graphical apps.
 3. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs); then
    the compositor can render on several cores.
 4. **Window resizing** in the protocol (new buffer on resize).
-5. Phase 8 drivers: ~~PCI enumeration~~, ~~AHCI~~, xHCI + USB HID (needed to
-   use a real PC booted from a USB stick, which has no PS/2), NVMe.
+5. Phase 8 drivers: ~~PCI enumeration~~, ~~AHCI~~, ~~xHCI + USB HID~~, USB hubs, NVMe.
 6. Phase 9: a real on-disk filesystem (today `home/` is persisted as
    whole-tree snapshots), a VFS, installing programs to disk.
 7. GPU: virtio-gpu first (QEMU), then VMware SVGA (VirtualBox).
@@ -183,7 +182,11 @@ including graphical apps.
 - ✅ ACPI power: shutdown (S5) and restart, from the Control Center or the
   shell's `shutdown`/`restart`.
 - ✅ PS/2 keyboard and mouse (with wheel), UEFI GOP framebuffer.
-- ⬜ USB (xHCI + HID), NVMe, interrupts for disks, audio, network.
+- ✅ USB: xHCI host controller driver (firmware handoff, root-port
+  enumeration, hot-plug) with HID keyboards (boot protocol, key repeat) and
+  mice/tablets (report descriptors parsed; relative and absolute). Works on
+  machines with no PS/2 controller (tested in QEMU with `i8042=off`).
+- ⬜ USB hubs, mass storage; NVMe; interrupts for disks; audio; network.
 
 **Deliverable:** initial hardware support.
 

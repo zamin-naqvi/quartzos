@@ -51,6 +51,12 @@ fn read_data() -> u8 {
     unsafe { Port::<u8>::new(DATA).read() }
 }
 
+/// Is there an i8042 PS/2 controller? A missing one floats the status port
+/// to 0xFF (many newer PCs have none; input then comes over USB).
+pub fn present() -> bool {
+    (0..4).any(|_| status() != 0xFF)
+}
+
 /// Initialize the controller and keyboard so key presses generate IRQ 1.
 pub fn init() {
     // Drain any stale bytes.
@@ -202,6 +208,14 @@ pub fn on_scancode(code: u8) {
             INPUT.lock().push(ch);
         }
         _ => {}
+    }
+}
+
+/// Queue already-decoded console-protocol bytes (USB keyboards).
+pub fn push_bytes(bytes: &[u8]) {
+    let mut q = INPUT.lock();
+    for &b in bytes {
+        q.push(b);
     }
 }
 

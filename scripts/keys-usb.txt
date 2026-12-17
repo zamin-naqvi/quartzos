@@ -1,0 +1,13 @@
+{usb-enter}
+{wait:2}
+{usb-type:echo typed on a USB keyboard}
+{usb-enter}
+{wait:1}
+{usb-click:640,747}
+{wait:3}
+{usb-type:7*6=}
+{wait:1}
+{shot:shot-usb}
+{wait:1}
+{wait:3}
+{regs}

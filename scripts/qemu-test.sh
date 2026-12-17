@@ -25,16 +25,26 @@ if [ "$HOME_IMG" != none ]; then
   [ -f "$HOME_IMG" ] || truncate -s 64M "$HOME_IMG"
   HOME_ARGS=(-drive "if=none,id=home,format=raw,file=$HOME_IMG" -device ide-hd,drive=home,bus=ahci.1)
 fi
+# USB=1 adds an xHCI controller with a USB keyboard, tablet and mouse.
+# The machine then has no PS/2 controller (i8042=off), like a PC without
+# PS/2: all keyboard and pointer input reaches the guest over USB.
+USB_ARGS=()
+MACHINE=q35
+if [ "${USB:-0}" = 1 ]; then
+  MACHINE=q35,i8042=off
+  USB_ARGS=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=ukbd
+            -device usb-tablet,bus=xhci.0,id=utab -device usb-mouse,bus=xhci.0,id=umouse)
+fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 
-qemu-system-x86_64 -machine q35 $ACCEL -cpu max -m 1024M -smp 4 \
+qemu-system-x86_64 -machine $MACHINE $ACCEL -cpu max -m 1024M -smp 4 \
   -drive if=pflash,format=raw,unit=0,file=$CODE,readonly=on \
   -drive if=pflash,format=raw,unit=1,file=/tmp/qtest_vars.fd \
   -device ahci,id=ahci \
   -drive if=none,id=disk,format=raw,file=build/disk.img \
   -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
-  "${HOME_ARGS[@]}" \
+  "${HOME_ARGS[@]}" "${USB_ARGS[@]}" \
   -serial file:build/serial.log -display none -vga std \
   -qmp "unix:${SOCK},server,nowait" &
 QPID=$!
@@ -62,7 +72,10 @@ def cmd(o):
     s.sendall((json.dumps(o) + "\n").encode())
     while True:
         m = json.loads(f.readline())
-        if 'return' in m or 'error' in m:
+        if 'error' in m:
+            print('qmp error:', o.get('execute'), m['error'], file=sys.stderr)
+            return m
+        if 'return' in m:
             return m
 f.readline(); cmd({"execute": "qmp_capabilities"})
 
@@ -97,6 +110,27 @@ def typ(text):
             key(['shift', SHIFTED[ch]])
         elif ch in QC:
             key([QC[ch]])
+def usb_keys(codes):
+    # press in order, release in reverse, on the USB keyboard only
+    evs = lambda down: [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": c}}} for c in codes]
+    cmd({"execute": "input-send-event", "arguments": {"events": evs(True)}})
+    time.sleep(0.03)
+    cmd({"execute": "input-send-event", "arguments": {"events": list(reversed(evs(False)))}})
+    time.sleep(0.06)
+def usb_type(text):
+    for ch in text:
+        if ch.isalpha():
+            usb_keys(['shift', ch.lower()] if ch.isupper() else [ch])
+        elif ch.isdigit():
+            usb_keys([ch])
+        elif ch in SHIFTED:
+            usb_keys(['shift', SHIFTED[ch]])
+        elif ch in QC:
+            usb_keys([QC[ch]])
+def usb_btn(dev, down):
+    cmd({"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"button": "left", "down": down}}]}})
+    time.sleep(0.08)
 cur = [640, 400]  # the kernel centers the pointer at boot
 def move_to(tx, ty):
     while abs(cur[0] - tx) > 1 or abs(cur[1] - ty) > 1:
@@ -113,7 +147,29 @@ def click():
             {"type": "btn", "data": {"button": "left", "down": down}}]}})
         time.sleep(0.1)
 for k in keys:
-    if k.startswith("{click:"):
+    if k.startswith("{usb-type:"):
+        usb_type(k[10:-1])
+    elif k == "{usb-enter}":
+        usb_keys(['ret'])
+    elif k == "{regs}":
+        r = cmd({"execute": "human-monitor-command", "arguments": {"command-line": "info registers -a"}})
+        import re as _re
+        print('regs:', ' '.join(_re.findall(r'RIP=[0-9a-f]+|CPU#\d+|HLT=\d', r.get('return', ''))), file=sys.stderr)
+    elif k.startswith("{usb-click:"):
+        # absolute tablet: QEMU's range is 0..0x7fff over the screen
+        x, y = [int(v) for v in k[11:-1].split(",")]
+        cmd({"execute": "input-send-event", "arguments": {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": x * 0x7fff // 1279}},
+            {"type": "abs", "data": {"axis": "y", "value": y * 0x7fff // 799}}]}})
+        time.sleep(0.15)
+        usb_btn("utab", True); usb_btn("utab", False)
+    elif k.startswith("{usb-move:"):
+        dx, dy = [int(v) for v in k[10:-1].split(",")]
+        cmd({"execute": "input-send-event", "arguments": {"events": [
+            {"type": "rel", "data": {"axis": "x", "value": dx}},
+            {"type": "rel", "data": {"axis": "y", "value": dy}}]}})
+        time.sleep(0.1)
+    elif k.startswith("{click:"):
         x, y = [int(v) for v in k[7:-1].split(",")]
         move_to(x, y); click()
     elif k in ("{wheel-down}", "{wheel-up}"):

@@ -48,7 +48,9 @@ mod sync;
 mod syscall;
 mod terminal;
 mod text;
+mod usbhid;
 mod vmm;
+mod xhci;
 
 use boot_protocol::{BootInfo, MemoryKind, BOOT_MAGIC, BOOT_PROTOCOL_REVISION};
 use core::panic::PanicInfo;
@@ -137,9 +139,13 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
             lapic_per_ms,
             sched::TICK_HZ
         );
-        kbd::init();
-        mouse::init();
-        serial_println!("mouse: PS/2, wheel {}", if mouse::has_wheel() { "enabled (IntelliMouse)" } else { "not available" });
+        if kbd::present() {
+            kbd::init();
+            mouse::init();
+            serial_println!("mouse: PS/2, wheel {}", if mouse::has_wheel() { "enabled (IntelliMouse)" } else { "not available" });
+        } else {
+            serial_println!("ps/2: no controller; keyboard and mouse must be USB");
+        }
         x86_64::instructions::interrupts::enable();
 
         // Confirm timer interrupts fire: ~TICK_HZ/10 ticks should elapse over 100 ms.
@@ -212,6 +218,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         sched::init();
         if homestore::active() {
             sched::spawn_kernel("homesync", homestore::sync_main);
+        }
+        if xhci::present() {
+            sched::spawn_kernel("usb", xhci::usb_main);
         }
         sched::start();
         desktop::run(&boot_info.framebuffer, cores, total_mib);

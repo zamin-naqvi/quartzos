@@ -160,20 +160,44 @@ pub fn on_byte(byte: u8) {
             let flags = st.bytes[0];
             let dx = st.bytes[1] as i8 as i32;
             let dy = st.bytes[2] as i8 as i32;
-
-            let nx = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, MAX_X.load(Ordering::Relaxed));
-            // Screen Y grows downward; mouse Y grows upward.
-            let ny = (MOUSE_Y.load(Ordering::Relaxed) - dy).clamp(0, MAX_Y.load(Ordering::Relaxed));
-            MOUSE_X.store(nx, Ordering::Relaxed);
-            MOUSE_Y.store(ny, Ordering::Relaxed);
-
-            let left = flags & 0x01 != 0;
-            if left && !LEFT_DOWN.load(Ordering::Relaxed) {
-                CLICK_LATCH.store(true, Ordering::Relaxed); // press edge
-            }
-            LEFT_DOWN.store(left, Ordering::Relaxed);
+            // Screen Y grows downward; PS/2 mouse Y grows upward.
+            move_by(dx, -dy, flags & 0x01 != 0, 0);
         }
     }
+}
+
+fn set_left(left: bool) {
+    if left && !LEFT_DOWN.load(Ordering::Relaxed) {
+        CLICK_LATCH.store(true, Ordering::Relaxed); // press edge
+    }
+    LEFT_DOWN.store(left, Ordering::Relaxed);
+}
+
+/// Relative motion in screen directions (y grows downwards), from any
+/// pointing device (PS/2, USB mouse). `wheel` > 0 scrolls towards the user.
+pub fn move_by(dx: i32, dy: i32, left: bool, wheel: i32) {
+    let nx = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, MAX_X.load(Ordering::Relaxed));
+    let ny = (MOUSE_Y.load(Ordering::Relaxed) + dy).clamp(0, MAX_Y.load(Ordering::Relaxed));
+    MOUSE_X.store(nx, Ordering::Relaxed);
+    MOUSE_Y.store(ny, Ordering::Relaxed);
+    if wheel != 0 {
+        WHEEL.fetch_add(wheel, Ordering::Relaxed);
+    }
+    set_left(left);
+}
+
+/// Absolute position from a tablet-style device: `x`, `y` in `0..=max`.
+pub fn move_to_abs(x: u32, y: u32, max_x: u32, max_y: u32, left: bool, wheel: i32) {
+    let w = MAX_X.load(Ordering::Relaxed) as i64;
+    let h = MAX_Y.load(Ordering::Relaxed) as i64;
+    let nx = (x.min(max_x) as i64 * w / max_x.max(1) as i64) as i32;
+    let ny = (y.min(max_y) as i64 * h / max_y.max(1) as i64) as i32;
+    MOUSE_X.store(nx, Ordering::Relaxed);
+    MOUSE_Y.store(ny, Ordering::Relaxed);
+    if wheel != 0 {
+        WHEEL.fetch_add(wheel, Ordering::Relaxed);
+    }
+    set_left(left);
 }
 
 /// Current cursor position.

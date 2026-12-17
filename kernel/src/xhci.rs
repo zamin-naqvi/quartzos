@@ -1,0 +1,847 @@
+//! xHCI (USB 3) host controller driver: enough to use USB keyboards, mice
+//! and tablets, so QuartzOS works on PCs without PS/2.
+//!
+//! One kernel thread (`usb`) owns every controller. It takes the controller
+//! from the firmware (BIOS handoff), resets it, sets up the command and event
+//! rings, enumerates devices on the root ports (port reset, Enable Slot,
+//! Address Device, descriptors, Configure Endpoint) and then polls the event
+//! ring every scheduler tick for HID reports and plug/unplug events.
+//!
+//! Limits, by design for now: no USB hubs (devices must be on a root port),
+//! only HID keyboards and pointing devices are configured, completion is
+//! polled (no MSI), one event-ring segment and 255 TRBs per ring.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
+
+use crate::usbhid::{Keyboard, Pointer};
+use crate::{apic, pci, pmm, sched, serial_println, vmm};
+
+const TRBS: usize = 256;
+
+// TRB types
+const TRB_NORMAL: u32 = 1;
+const TRB_SETUP: u32 = 2;
+const TRB_DATA: u32 = 3;
+const TRB_STATUS: u32 = 4;
+const TRB_LINK: u32 = 6;
+const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
+const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_CONFIGURE_EP: u32 = 12;
+const TRB_EVALUATE_CTX: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_SET_TR_DEQUEUE: u32 = 16;
+const EV_TRANSFER: u32 = 32;
+const EV_CMD_COMPLETE: u32 = 33;
+const EV_PORT_CHANGE: u32 = 34;
+
+const CC_SUCCESS: u32 = 1;
+const CC_SHORT_PACKET: u32 = 13;
+const CC_STALL: u32 = 6;
+
+// PORTSC
+const PORT_CCS: u32 = 1 << 0;
+const PORT_PED: u32 = 1 << 1;
+const PORT_PR: u32 = 1 << 4;
+const PORT_PRC: u32 = 1 << 21;
+const PORT_CHANGES: u32 = 0x00fe_0000; // CSC..CEC, write 1 to clear
+
+fn frame() -> Option<(u64, u64)> {
+    let p = pmm::alloc_frame()?;
+    let v = vmm::phys_to_virt(p);
+    unsafe { core::ptr::write_bytes(v as *mut u8, 0, 4096) };
+    Some((p, v))
+}
+
+fn rd32(a: u64) -> u32 {
+    unsafe { core::ptr::read_volatile(a as *const u32) }
+}
+fn wr32(a: u64, v: u32) {
+    unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+}
+fn wr64(a: u64, v: u64) {
+    wr32(a, v as u32);
+    wr32(a + 4, (v >> 32) as u32);
+}
+
+/// Wait until `f` holds or `ms` pass, yielding the CPU between checks.
+fn wait_until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = apic::now_ms();
+    loop {
+        if f() {
+            return true;
+        }
+        if apic::now_ms().saturating_sub(t0) > ms {
+            return f();
+        }
+        sched::yield_now();
+    }
+}
+
+/// A transfer or command ring: one 4 KiB frame of TRBs ending in a Link TRB.
+struct Ring {
+    phys: u64,
+    virt: u64,
+    idx: usize,
+    cycle: bool,
+}
+
+impl Ring {
+    fn new() -> Option<Ring> {
+        let (phys, virt) = frame()?;
+        let link = virt + ((TRBS - 1) * 16) as u64;
+        unsafe {
+            core::ptr::write_volatile(link as *mut u64, phys);
+            core::ptr::write_volatile((link + 12) as *mut u32, TRB_LINK << 10 | 1 << 1); // toggle cycle
+        }
+        Some(Ring { phys, virt, idx: 0, cycle: true })
+    }
+
+    /// Enqueue a TRB; returns its physical address.
+    fn push(&mut self, param: u64, status: u32, control: u32) -> u64 {
+        let at = self.virt + (self.idx * 16) as u64;
+        let phys = self.phys + (self.idx * 16) as u64;
+        unsafe {
+            core::ptr::write_volatile(at as *mut u64, param);
+            core::ptr::write_volatile((at + 8) as *mut u32, status);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile((at + 12) as *mut u32, control | self.cycle as u32);
+        }
+        self.idx += 1;
+        if self.idx == TRBS - 1 {
+            let link = self.virt + ((TRBS - 1) * 16) as u64 + 12;
+            unsafe { core::ptr::write_volatile(link as *mut u32, TRB_LINK << 10 | 1 << 1 | self.cycle as u32) };
+            self.idx = 0;
+            self.cycle = !self.cycle;
+        }
+        phys
+    }
+
+    /// Dequeue pointer for Set TR Dequeue (next TRB to be used).
+    fn dequeue(&self) -> u64 {
+        self.phys + (self.idx * 16) as u64 | self.cycle as u64
+    }
+
+    fn free(&self) {
+        pmm::free_frame(self.phys);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Event {
+    param: u64,
+    status: u32,
+    control: u32,
+}
+
+impl Event {
+    fn kind(&self) -> u32 {
+        (self.control >> 10) & 0x3f
+    }
+    fn code(&self) -> u32 {
+        self.status >> 24
+    }
+    fn slot(&self) -> u8 {
+        (self.control >> 24) as u8
+    }
+    fn ep(&self) -> u8 {
+        ((self.control >> 16) & 0x1f) as u8
+    }
+}
+
+enum HidKind {
+    Keyboard(Keyboard),
+    Pointer(Pointer),
+}
+
+struct HidEp {
+    dci: u8,
+    ring: Ring,
+    buf: (u64, u64),
+    maxp: u16,
+    kind: HidKind,
+}
+
+struct Device {
+    slot: u8,
+    port: u8,
+    ep0: Ring,
+    in_ctx: (u64, u64),
+    out_ctx: u64,
+    data: (u64, u64),
+    hid: Vec<HidEp>,
+    name: String,
+}
+
+struct Xhci {
+    name: String,
+    base: u64,
+    op: u64,
+    rt: u64,
+    db: u64,
+    ports: u8,
+    slots: u8,
+    ctx: u64, // context size (32 or 64)
+    ac64: bool,
+    dcbaa: u64,
+    cmd: Ring,
+    ev_phys: u64,
+    ev_virt: u64,
+    ev_idx: usize,
+    ev_cycle: bool,
+    usb3: Vec<(u8, u8)>, // (first port, count) of USB 3 ports
+    devices: Vec<Device>,
+    /// Ports reported by Port Status Change events while busy.
+    port_events: Vec<u8>,
+}
+
+impl Xhci {
+    fn portsc(&self, port: u8) -> u64 {
+        self.op + 0x400 + 0x10 * (port as u64 - 1)
+    }
+
+    fn doorbell(&self, slot: u8, target: u32) {
+        fence(Ordering::SeqCst);
+        wr32(self.db + 4 * slot as u64, target);
+    }
+
+    fn is_usb3(&self, port: u8) -> bool {
+        self.usb3.iter().any(|&(first, n)| port >= first && port < first.saturating_add(n))
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        let at = self.ev_virt + (self.ev_idx * 16) as u64;
+        let control = rd32(at + 12);
+        if (control & 1 != 0) != self.ev_cycle {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let e = Event { param: unsafe { core::ptr::read_volatile(at as *const u64) }, status: rd32(at + 8), control };
+        self.ev_idx += 1;
+        if self.ev_idx == TRBS {
+            self.ev_idx = 0;
+            self.ev_cycle = !self.ev_cycle;
+        }
+        // advance the dequeue pointer and clear Event Handler Busy
+        wr64(self.rt + 0x20 + 0x18, (self.ev_phys + (self.ev_idx * 16) as u64) | 1 << 3);
+        Some(e)
+    }
+
+    /// Handle events that are not what a synchronous wait is looking for.
+    fn dispatch(&mut self, e: Event) {
+        match e.kind() {
+            EV_TRANSFER => self.hid_event(e),
+            EV_PORT_CHANGE => {
+                let port = (e.param >> 24) as u8;
+                if !self.port_events.contains(&port) {
+                    self.port_events.push(port);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Wait for an event matching `want`, dispatching everything else.
+    fn wait_event(&mut self, ms: u64, want: impl Fn(&Event) -> bool) -> Option<Event> {
+        let t0 = apic::now_ms();
+        loop {
+            while let Some(e) = self.next_event() {
+                if want(&e) {
+                    return Some(e);
+                }
+                self.dispatch(e);
+            }
+            if apic::now_ms().saturating_sub(t0) > ms {
+                return None;
+            }
+            sched::yield_now();
+        }
+    }
+
+    fn command(&mut self, param: u64, control: u32) -> Result<Event, String> {
+        let trb = self.cmd.push(param, 0, control);
+        self.doorbell(0, 0);
+        let e = self.wait_event(2000, |e| e.kind() == EV_CMD_COMPLETE && e.param == trb).ok_or("command timed out")?;
+        if e.code() != CC_SUCCESS {
+            return Err(format!("command {} failed with code {}", (control >> 10) & 0x3f, e.code()));
+        }
+        Ok(e)
+    }
+
+    // -------------------------------------------------------- control
+
+    fn control(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16) -> Result<usize, String> {
+        let dev = &mut self.devices[di];
+        let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
+        let input = req_type & 0x80 != 0;
+        let trt = if len == 0 { 0 } else if input { 3 } else { 2 };
+        dev.ep0.push(setup, 8, TRB_SETUP << 10 | 1 << 6 | trt << 16);
+        if len > 0 {
+            dev.ep0.push(dev.data.0, len as u32, TRB_DATA << 10 | (input as u32) << 16);
+        }
+        let status_in = len == 0 || !input;
+        let trb = dev.ep0.push(0, 0, TRB_STATUS << 10 | 1 << 5 | (status_in as u32) << 16);
+        let slot = dev.slot;
+        self.doorbell(slot, 1);
+        let e = self
+            .wait_event(1000, |e| e.kind() == EV_TRANSFER && e.slot() == slot && e.ep() == 1 && e.param == trb)
+            .ok_or("control transfer timed out")?;
+        match e.code() {
+            CC_SUCCESS | CC_SHORT_PACKET => Ok(len as usize),
+            CC_STALL => {
+                self.recover_ep0(di)?;
+                Err(String::from("request stalled"))
+            }
+            c => Err(format!("control transfer failed with code {c}")),
+        }
+    }
+
+    /// After a STALL: reset EP0 and move its dequeue pointer past the
+    /// failed TRBs.
+    fn recover_ep0(&mut self, di: usize) -> Result<(), String> {
+        let slot = self.devices[di].slot as u32;
+        self.command(0, TRB_RESET_EP << 10 | 1 << 16 | slot << 24)?;
+        let deq = self.devices[di].ep0.dequeue();
+        self.command(deq, TRB_SET_TR_DEQUEUE << 10 | 1 << 16 | slot << 24)?;
+        Ok(())
+    }
+
+    fn data(&self, di: usize, len: usize) -> Vec<u8> {
+        let v = self.devices[di].data.1;
+        let mut out = vec![0u8; len.min(4096)];
+        unsafe { core::ptr::copy_nonoverlapping(v as *const u8, out.as_mut_ptr(), out.len()) };
+        out
+    }
+
+    fn get_descriptor(&mut self, di: usize, ty: u8, index: u8, iface: u16, len: u16, req_type: u8) -> Result<Vec<u8>, String> {
+        self.control(di, req_type, 6, (ty as u16) << 8 | index as u16, iface, len)?;
+        Ok(self.data(di, len as usize))
+    }
+
+    // ---------------------------------------------------------- setup
+
+    fn new(dev: &pci::Device, n: usize) -> Result<Xhci, String> {
+        let bar = dev.bar_mem(0).ok_or("no MMIO BAR")?;
+        dev.enable_mmio_dma();
+        // Intel chipsets with both EHCI and xHCI: route every switchable
+        // port to the xHCI controller.
+        if dev.vendor == 0x8086 {
+            let usb3 = dev.read32(0xdc);
+            dev.write32(0xd8, usb3);
+            let usb2 = dev.read32(0xd4);
+            dev.write32(0xd0, usb2);
+        }
+        let mut base = vmm::map_mmio(bar, 0x1_0000);
+        let caplen = rd32(base) & 0xff;
+        let hcs1 = rd32(base + 4);
+        let hcs2 = rd32(base + 8);
+        let hcc1 = rd32(base + 0x10);
+        let dboff = (rd32(base + 0x14) & !3) as u64;
+        let rtsoff = (rd32(base + 0x18) & !0x1f) as u64;
+        let slots = (hcs1 & 0xff).min(255) as u8;
+        let ports = (hcs1 >> 24) as u8;
+        let need = (dboff + 4 * 256).max(rtsoff + 0x40).max(caplen as u64 + 0x400 + 0x10 * ports as u64);
+        if need > 0x1_0000 {
+            base = vmm::map_mmio(bar, need);
+        }
+        let op = base + caplen as u64;
+        let mut x = Xhci {
+            name: format!("xhci{n}"),
+            base,
+            op,
+            rt: base + rtsoff,
+            db: base + dboff,
+            ports,
+            slots,
+            ctx: if hcc1 & 4 != 0 { 64 } else { 32 },
+            ac64: hcc1 & 1 != 0,
+            dcbaa: 0,
+            cmd: Ring::new().ok_or("out of memory")?,
+            ev_phys: 0,
+            ev_virt: 0,
+            ev_idx: 0,
+            ev_cycle: true,
+            usb3: Vec::new(),
+            devices: Vec::new(),
+            port_events: Vec::new(),
+        };
+
+        // Extended capabilities: firmware handoff, port protocols.
+        let mut xecp = ((hcc1 >> 16) & 0xffff) as u64 * 4;
+        while xecp != 0 {
+            let cap = base + xecp;
+            let v = rd32(cap);
+            match v & 0xff {
+                1 => {
+                    // USB legacy support: ask the firmware to let go
+                    unsafe { core::ptr::write_volatile((cap + 3) as *mut u8, 1) };
+                    let ok = wait_until(1000, || rd32(cap) & (1 << 16) == 0);
+                    if !ok {
+                        serial_println!("usb : {}: firmware did not release the controller; taking it anyway", x.name);
+                        unsafe { core::ptr::write_volatile((cap + 2) as *mut u8, 0) };
+                    }
+                    // disable SMIs, clear their status
+                    wr32(cap + 4, 0xe000_0000);
+                }
+                2 => {
+                    let major = v >> 24;
+                    let ports = rd32(cap + 8);
+                    if major == 3 {
+                        x.usb3.push(((ports & 0xff) as u8, ((ports >> 8) & 0xff) as u8));
+                    }
+                }
+                _ => {}
+            }
+            let next = ((v >> 8) & 0xff) as u64;
+            xecp = if next == 0 { 0 } else { xecp + next * 4 };
+        }
+
+        // Stop and reset.
+        wr32(op, rd32(op) & !1);
+        if !wait_until(500, || rd32(op + 4) & 1 != 0) {
+            return Err("controller would not halt".into());
+        }
+        wr32(op, 1 << 1);
+        if !wait_until(1000, || rd32(op) & (1 << 1) == 0 && rd32(op + 4) & (1 << 11) == 0) {
+            return Err("controller reset timed out".into());
+        }
+
+        wr32(op + 0x38, slots as u32);
+        let (dcbaa_p, dcbaa_v) = frame().ok_or("out of memory")?;
+        x.dcbaa = dcbaa_v;
+        let scratch = ((hcs2 >> 21) & 0x1f) << 5 | (hcs2 >> 27) & 0x1f;
+        if scratch > 0 {
+            let (arr_p, arr_v) = frame().ok_or("out of memory")?;
+            for i in 0..scratch.min(512) as u64 {
+                let (p, _) = frame().ok_or("out of memory")?;
+                unsafe { core::ptr::write_volatile((arr_v + i * 8) as *mut u64, p) };
+            }
+            unsafe { core::ptr::write_volatile(dcbaa_v as *mut u64, arr_p) };
+        }
+        wr64(op + 0x30, dcbaa_p);
+        wr64(op + 0x18, x.cmd.phys | 1);
+
+        // Event ring: one segment, one ERST entry.
+        let (ev_p, ev_v) = frame().ok_or("out of memory")?;
+        let (erst_p, erst_v) = frame().ok_or("out of memory")?;
+        unsafe {
+            core::ptr::write_volatile(erst_v as *mut u64, ev_p);
+            core::ptr::write_volatile((erst_v + 8) as *mut u32, TRBS as u32);
+        }
+        x.ev_phys = ev_p;
+        x.ev_virt = ev_v;
+        let ir = x.rt + 0x20;
+        wr32(ir + 8, 1);
+        wr64(ir + 0x18, ev_p);
+        wr64(ir + 0x10, erst_p);
+        if !x.ac64 && [dcbaa_p, ev_p, erst_p, x.cmd.phys].iter().any(|&p| p >> 32 != 0) {
+            return Err("controller needs memory below 4 GiB".into());
+        }
+
+        wr32(op, 1); // run
+        if !wait_until(500, || rd32(op + 4) & 1 == 0) {
+            return Err("controller would not start".into());
+        }
+        serial_println!(
+            "usb : {} at {bar:#x}: {} ports ({} USB 3), {} slots, {}-byte contexts{}",
+            x.name,
+            ports,
+            x.usb3.iter().map(|p| p.1 as u32).sum::<u32>(),
+            slots,
+            x.ctx,
+            if scratch > 0 { format!(", {scratch} scratchpad pages") } else { String::new() }
+        );
+        Ok(x)
+    }
+
+    /// Reset a port if needed; returns its speed once enabled.
+    fn reset_port(&mut self, port: u8) -> Option<u32> {
+        let reg = self.portsc(port);
+        let sc = rd32(reg);
+        if sc & PORT_CCS == 0 {
+            return None;
+        }
+        if sc & PORT_PED == 0 || !self.is_usb3(port) {
+            wr32(reg, (sc & !(PORT_PED | PORT_CHANGES)) | PORT_PR);
+            if !wait_until(500, || rd32(reg) & PORT_PRC != 0) {
+                serial_println!("usb : {}: port {port}: reset timed out", self.name);
+                return None;
+            }
+            let sc = rd32(reg);
+            wr32(reg, (sc & !(PORT_PED | PORT_CHANGES)) | PORT_PRC);
+            wait_until(100, || rd32(reg) & PORT_PED != 0);
+        }
+        let sc = rd32(reg);
+        // clear the remaining change bits
+        wr32(reg, (sc & !PORT_PED) | (sc & PORT_CHANGES));
+        (sc & PORT_PED != 0).then_some((sc >> 10) & 0xf)
+    }
+
+    fn in_slot(&self, di: usize) -> u64 {
+        self.devices[di].in_ctx.1 + self.ctx
+    }
+    fn in_ep(&self, di: usize, dci: u8) -> u64 {
+        self.devices[di].in_ctx.1 + self.ctx * (1 + dci as u64)
+    }
+
+    fn attach(&mut self, port: u8) -> Result<(), String> {
+        if self.devices.iter().any(|d| d.port == port) {
+            return Ok(());
+        }
+        // Debounce, then reset.
+        sched::sleep_ms(100);
+        let speed = self.reset_port(port).ok_or("port did not enable")?;
+        sched::sleep_ms(20);
+        let e = self.command(0, TRB_ENABLE_SLOT << 10)?;
+        let slot = e.slot();
+        if slot == 0 || slot > self.slots {
+            return Err("no device slot".into());
+        }
+        let (in_p, in_v) = frame().ok_or("out of memory")?;
+        let (out_p, _) = frame().ok_or("out of memory")?;
+        let data = frame().ok_or("out of memory")?;
+        let ep0 = Ring::new().ok_or("out of memory")?;
+        unsafe { core::ptr::write_volatile((self.dcbaa + 8 * slot as u64) as *mut u64, out_p) };
+        let speed_name = match speed {
+            1 => "full speed",
+            2 => "low speed",
+            3 => "high speed",
+            4 => "SuperSpeed",
+            _ => "unknown speed",
+        };
+        self.devices.push(Device { slot, port, ep0, in_ctx: (in_p, in_v), out_ctx: out_p, data, hid: Vec::new(), name: String::new() });
+        let di = self.devices.len() - 1;
+        let r = self.setup_device(di, port, speed);
+        match r {
+            Ok(()) => {
+                serial_println!("usb : {}: port {port} ({speed_name}): {}", self.name, self.devices[di].name);
+                Ok(())
+            }
+            Err(e) => {
+                self.detach_index(di);
+                Err(e)
+            }
+        }
+    }
+
+    fn setup_device(&mut self, di: usize, port: u8, speed: u32) -> Result<(), String> {
+        let slot = self.devices[di].slot;
+        let mut mps: u32 = match speed {
+            2 | 1 => 8,
+            3 => 64,
+            _ => 512,
+        };
+        // Address Device with slot + EP0 contexts.
+        let ep0_deq = self.devices[di].ep0.phys | 1;
+        let write_ep0 = |x: &Xhci, mps: u32| {
+            let ep = x.in_ep(di, 1);
+            unsafe {
+                core::ptr::write_bytes(ep as *mut u8, 0, x.ctx as usize);
+                wr32(ep + 4, 3 << 1 | 4 << 3 | mps << 16); // CErr 3, control
+                wr64(ep + 8, ep0_deq);
+                wr32(ep + 16, 8); // average TRB length
+            }
+        };
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic + 4, 0b11); // add slot + EP0
+        let sc = self.in_slot(di);
+        wr32(sc, speed << 20 | 1 << 27);
+        wr32(sc + 4, (port as u32) << 16);
+        write_ep0(self, mps);
+        self.command(self.devices[di].in_ctx.0, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24)?;
+        sched::sleep_ms(10);
+
+        // Device descriptor; fix EP0's packet size if it differs.
+        let d8 = self.get_descriptor(di, 1, 0, 0, 8, 0x80)?;
+        let real = if speed >= 4 { 1u32 << d8[7].min(9) } else { d8[7] as u32 };
+        if real != mps && real >= 8 {
+            mps = real;
+            unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+            wr32(ic + 4, 0b10);
+            write_ep0(self, mps);
+            self.command(self.devices[di].in_ctx.0, TRB_EVALUATE_CTX << 10 | (slot as u32) << 24)?;
+        }
+        let dd = self.get_descriptor(di, 1, 0, 0, 18, 0x80)?;
+        let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
+        let product = if dd[15] != 0 { self.string(di, dd[15]) } else { None };
+
+        // Configuration 1.
+        let c9 = self.get_descriptor(di, 2, 0, 0, 9, 0x80)?;
+        let total = u16::from_le_bytes([c9[2], c9[3]]).min(4096);
+        let cfg = self.get_descriptor(di, 2, 0, 0, total, 0x80)?;
+        let config_value = cfg[5];
+
+        // HID interfaces with an interrupt IN endpoint.
+        struct Iface {
+            num: u8,
+            sub: u8,
+            proto: u8,
+            report_len: u16,
+            ep: Option<(u8, u16, u8)>,
+        }
+        let mut ifaces: Vec<Iface> = Vec::new();
+        let mut cur: Option<usize> = None;
+        let mut i = 0;
+        while i + 2 <= cfg.len() {
+            let len = cfg[i] as usize;
+            if len < 2 || i + len > cfg.len() {
+                break;
+            }
+            let d = &cfg[i..i + len];
+            match d[1] {
+                4 if len >= 9 => {
+                    cur = None;
+                    if d[3] == 0 && d[5] == 3 {
+                        ifaces.push(Iface { num: d[2], sub: d[6], proto: d[7], report_len: 0, ep: None });
+                        cur = Some(ifaces.len() - 1);
+                    }
+                }
+                0x21 if len >= 9 => {
+                    if let Some(c) = cur {
+                        ifaces[c].report_len = u16::from_le_bytes([d[7], d[8]]);
+                    }
+                }
+                5 if len >= 7 => {
+                    if let Some(c) = cur {
+                        if d[2] & 0x80 != 0 && d[3] & 3 == 3 && ifaces[c].ep.is_none() {
+                            ifaces[c].ep = Some((d[2] & 0x0f, u16::from_le_bytes([d[4], d[5]]) & 0x7ff, d[6]));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+
+        // Decide what each interface is.
+        let mut hid: Vec<(u8, u8, u16, u8, HidKind)> = Vec::new(); // iface, dci, maxp, interval, kind
+        for f in &ifaces {
+            let Some((epn, maxp, binterval)) = f.ep else { continue };
+            let kind = if f.sub == 1 && f.proto == 1 {
+                Some(HidKind::Keyboard(Keyboard::default()))
+            } else {
+                let mut ptr = None;
+                if f.report_len > 0 {
+                    if let Ok(rd) = self.get_descriptor(di, 0x22, 0, f.num as u16, f.report_len.min(4096), 0x81) {
+                        ptr = Pointer::parse(&rd);
+                    }
+                }
+                if ptr.is_none() && f.sub == 1 && f.proto == 2 {
+                    ptr = Some(Pointer::boot_mouse());
+                }
+                ptr.map(HidKind::Pointer)
+            };
+            let Some(kind) = kind else { continue };
+            let interval = if speed >= 3 {
+                (binterval.clamp(1, 16) - 1) as u32
+            } else {
+                // frames (ms) -> 2^n microframes
+                let mut n = 3;
+                while n < 10 && (1u32 << (n + 1)) <= binterval as u32 * 8 {
+                    n += 1;
+                }
+                n
+            };
+            hid.push((f.num, epn * 2 + 1, maxp.max(1), interval as u8, kind));
+        }
+        if hid.is_empty() {
+            let what = product.clone().unwrap_or_else(|| format!("device {vid:04x}:{pid:04x}"));
+            self.devices[di].name = format!("{what} (no keyboard or pointer interface; not used)");
+            return Ok(());
+        }
+
+        // Configure the endpoints.
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        let max_dci = hid.iter().map(|h| h.1).max().unwrap_or(1);
+        let mut add = 1u32;
+        for h in &hid {
+            add |= 1 << h.1;
+        }
+        wr32(ic + 4, add);
+        let sc = self.in_slot(di);
+        wr32(sc, speed << 20 | (max_dci as u32) << 27);
+        wr32(sc + 4, (port as u32) << 16);
+        let mut eps = Vec::new();
+        for (num, dci, maxp, interval, kind) in hid {
+            let ring = Ring::new().ok_or("out of memory")?;
+            let buf = frame().ok_or("out of memory")?;
+            let ep = self.in_ep(di, dci);
+            wr32(ep, (interval as u32) << 16);
+            wr32(ep + 4, 3 << 1 | 7 << 3 | (maxp as u32) << 16); // interrupt IN
+            wr64(ep + 8, ring.phys | 1);
+            wr32(ep + 16, maxp as u32 | (maxp as u32) << 16);
+            eps.push((num, HidEp { dci, ring, buf, maxp, kind }));
+        }
+        let cfg_r = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24);
+        if let Err(e) = cfg_r {
+            for (_, h) in &eps {
+                h.ring.free();
+                pmm::free_frame(h.buf.0);
+            }
+            return Err(e);
+        }
+        self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        let mut kinds = Vec::new();
+        for (num, h) in &eps {
+            match h.kind {
+                HidKind::Keyboard(_) => {
+                    let _ = self.control(di, 0x21, 0x0b, 0, *num as u16, 0); // boot protocol
+                    let _ = self.control(di, 0x21, 0x0a, 0, *num as u16, 0); // report only on change
+                    kinds.push("keyboard");
+                }
+                HidKind::Pointer(p) => kinds.push(if p.is_absolute() { "tablet" } else { "mouse" }),
+            }
+        }
+        let what = product.unwrap_or_else(|| format!("device {vid:04x}:{pid:04x}"));
+        self.devices[di].name = format!("{what} [{}]", kinds.join(", "));
+        for (_, h) in eps {
+            self.devices[di].hid.push(h);
+        }
+        for k in 0..self.devices[di].hid.len() {
+            self.queue_in(di, k);
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, di: usize, index: u8) -> Option<String> {
+        let langs = self.get_descriptor(di, 3, 0, 0, 4, 0x80).ok()?;
+        let lang = if langs[0] >= 4 { u16::from_le_bytes([langs[2], langs[3]]) } else { 0x0409 };
+        let head = self.get_descriptor(di, 3, index, lang, 2, 0x80).ok()?;
+        let n = (head[0] as u16).max(2);
+        let s = self.get_descriptor(di, 3, index, lang, n, 0x80).ok()?;
+        let units: Vec<u16> = s[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).filter(|c| !c.is_control()).collect();
+        let t = String::from(text.trim());
+        (!t.is_empty()).then_some(t)
+    }
+
+    fn queue_in(&mut self, di: usize, k: usize) {
+        let slot = self.devices[di].slot;
+        let h = &mut self.devices[di].hid[k];
+        h.ring.push(h.buf.0, h.maxp as u32, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
+        let dci = h.dci as u32;
+        self.doorbell(slot, dci);
+    }
+
+    fn hid_event(&mut self, e: Event) {
+        let Some(di) = self.devices.iter().position(|d| d.slot == e.slot()) else { return };
+        let Some(k) = self.devices[di].hid.iter().position(|h| h.dci == e.ep()) else { return };
+        let now = apic::now_ms();
+        let code = e.code();
+        if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+            let h = &mut self.devices[di].hid[k];
+            let len = (h.maxp as usize).saturating_sub((e.status & 0xff_ffff) as usize).min(64);
+            let mut buf = [0u8; 64];
+            unsafe { core::ptr::copy_nonoverlapping(h.buf.1 as *const u8, buf.as_mut_ptr(), len) };
+            match &mut h.kind {
+                HidKind::Keyboard(kb) => kb.report(&buf[..len], now),
+                HidKind::Pointer(p) => p.report(&buf[..len]),
+            }
+            self.queue_in(di, k);
+        } else if code == CC_STALL {
+            // Halted endpoint: reset it and continue polling.
+            let slot = self.devices[di].slot as u32;
+            let dci = self.devices[di].hid[k].dci as u32;
+            if self.command(0, TRB_RESET_EP << 10 | dci << 16 | slot << 24).is_ok() {
+                let deq = self.devices[di].hid[k].ring.dequeue();
+                if self.command(deq, TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot << 24).is_ok() {
+                    self.queue_in(di, k);
+                }
+            }
+        }
+        // other codes: the device is probably gone; the port change cleans up
+    }
+
+    fn detach_index(&mut self, di: usize) {
+        let d = self.devices.remove(di);
+        let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24);
+        unsafe { core::ptr::write_volatile((self.dcbaa + 8 * d.slot as u64) as *mut u64, 0) };
+        d.ep0.free();
+        for h in &d.hid {
+            h.ring.free();
+            pmm::free_frame(h.buf.0);
+        }
+        pmm::free_frame(d.in_ctx.0);
+        pmm::free_frame(d.out_ctx);
+        pmm::free_frame(d.data.0);
+    }
+
+    fn port_changed(&mut self, port: u8) {
+        if port == 0 || port > self.ports {
+            return;
+        }
+        let reg = self.portsc(port);
+        let sc = rd32(reg);
+        // acknowledge the change bits (keep PED: writing 1 would disable)
+        wr32(reg, (sc & !PORT_PED) | (sc & PORT_CHANGES));
+        let present = self.devices.iter().position(|d| d.port == port);
+        if sc & PORT_CCS == 0 {
+            if let Some(di) = present {
+                serial_println!("usb : {}: port {port}: {} disconnected", self.name, self.devices[di].name);
+                self.detach_index(di);
+            }
+        } else if present.is_none() {
+            if let Err(e) = self.attach(port) {
+                serial_println!("usb : {}: port {port}: {e}", self.name);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        while let Some(e) = self.next_event() {
+            self.dispatch(e);
+        }
+        while let Some(p) = self.port_events.pop() {
+            self.port_changed(p);
+        }
+        let now = apic::now_ms();
+        for d in &mut self.devices {
+            for h in &mut d.hid {
+                if let HidKind::Keyboard(kb) = &mut h.kind {
+                    kb.tick(now);
+                }
+            }
+        }
+        let _ = self.base;
+    }
+}
+
+/// Are there xHCI controllers? (Decides whether to start the USB thread.)
+pub fn present() -> bool {
+    !pci::find(0x0c, 0x03, 0x30).is_empty()
+}
+
+/// The `usb` kernel thread.
+pub fn usb_main() {
+    let mut hcs = Vec::new();
+    for (n, dev) in pci::find(0x0c, 0x03, 0x30).iter().enumerate() {
+        match Xhci::new(dev, n) {
+            Ok(x) => hcs.push(x),
+            Err(e) => serial_println!("usb : xhci{n}: {e}"),
+        }
+    }
+    // Initial scan: every connected root port.
+    for x in &mut hcs {
+        for port in 1..=x.ports {
+            if rd32(x.portsc(port)) & PORT_CCS != 0 {
+                if let Err(e) = x.attach(port) {
+                    serial_println!("usb : {}: port {port}: {e}", x.name);
+                }
+            }
+        }
+        x.port_events.clear();
+    }
+    let n: usize = hcs.iter().map(|x| x.devices.len()).sum();
+    serial_println!("usb : {} controller(s), {n} device(s)", hcs.len());
+    loop {
+        for x in &mut hcs {
+            x.tick();
+        }
+        sched::sleep_ms(4);
+    }
+}
