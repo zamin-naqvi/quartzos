@@ -123,6 +123,13 @@ Added in ABI v2:
   fill, undo; saves 24-bit BMP files to `home/Pictures`), **Clock** (analog and
   digital clock, stopwatch with laps, countdown timer with a notification)
   and **Monitor** (CPU graph, memory, sortable process table).
+- ✅ **Camera** (live viewfinder, shutter sound, timer, filters, zoom, mirror,
+  grid, 480p/720p), **Photos** (library, viewer, editor), **Music** (WAV
+  player and voice recorder).
+- ✅ Desktop widgets (Clock, Calendar, System, Notes, Storage): edit mode,
+  drag, resize, saved layout.
+- ✅ Resizable and maximizable windows, right-click menus everywhere, the
+  QuartzOS icon set.
 - ✅ C/C++ SDK (`sdk/c`): header, crt0, libc subset, C++ runtime; C and C++
   example programs in the boot image.
 - ✅ Mouse wheel (IntelliMouse) forwarded to apps.
@@ -189,7 +196,15 @@ including graphical apps.
   enumeration, hot-plug) with HID keyboards (boot protocol, key repeat) and
   mice/tablets (report descriptors parsed; relative and absolute). Works on
   machines with no PS/2 controller (tested in QEMU with `i8042=off`).
-- ⬜ USB hubs, mass storage; NVMe; interrupts for disks; audio; network.
+- ✅ USB hubs (USB 2 and 3, transaction translators), tested with a keyboard
+  behind a hub.
+- ✅ USB video class cameras: descriptor parsing, probe/commit, bulk and
+  isochronous streaming, frame reassembly (MJPEG and YUY2). The VirtualBox
+  VM passes the host webcam through (Extension Pack, `scripts/vbox-webcam.ps1`).
+- ✅ Intel HD Audio: codec path discovery, speakers/headphones and microphone,
+  a kernel mixer for all programs, system volume.
+- ⬜ USB mass storage; NVMe; interrupts for disks, USB and audio (all polled
+  today); network.
 
 **Deliverable:** initial hardware support.
 

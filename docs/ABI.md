@@ -143,6 +143,13 @@ A process may hold at most 32768 user pages (128 MiB) including image and stack.
 | 16 | `FUTEX_WAKE` | `addr, count` | number of threads woken (at most `count`). |
 | 17 | `TIME_NOW` | `out_ptr` | 0 and fills `DateTime` from the real-time clock, as the firmware keeps it (no time zones yet). |
 | 18 | `CPU_TIMES` | `out_ptr` | 0 and fills `CpuTimes`: ticks since boot in total, in the idle thread, and in kernel threads. CPU use over an interval is `1 - Δidle / Δtotal`; a process's share is `ΔProcInfo::cpu_ticks / Δtotal`. |
+| 50 | `AUDIO_WRITE` | `ptr, count` | samples taken. Queues interleaved stereo `i16` at 48 kHz for playback (mixed with other programs, scaled by the system volume); at most 0.5 s is queued per process. `NotFound` without a sound device. |
+| 51 | `AUDIO_READ` | `ptr, cap` | samples copied (48 kHz stereo `i16`) from the microphone. The first call starts recording; it stops when nobody has read for 1.5 s. |
+| 52 | `AUDIO_INFO` | `out_ptr` | 0 and fills `AudioInfo`. |
+| 53 | `CAMERA_INFO` | `out_ptr` | 0 and fills `CameraInfo`. |
+| 54 | `CAMERA_START` | `width, height` | 0. Streams at the closest supported size up to 1280x720, MJPEG preferred over YUY2. `NotFound` without a camera. |
+| 55 | `CAMERA_STOP` | — | 0. (Streaming also stops 3 s after the last `CAMERA_FRAME`.) |
+| 56 | `CAMERA_FRAME` | `buf, cap, info_ptr, after_seq` | length of the newest frame, copied if its sequence number isn't `after_seq`; `WouldBlock` otherwise; `BufferTooSmall` (with `FrameInfo` filled) if `cap` is too small. Frames are whole JPEG images (MJPEG; Huffman tables may be omitted, as in the UVC MJPEG format) or packed YUY2. |
 | 19 | `POWER` | `action` | `1` save `home/` and power off, `2` save and restart. Does not return on success; `NotFound` if no power-off method worked. Any process may call it (there are no users yet). |
 
 All threads of a process share its address space, handles and heap. Futex
@@ -264,6 +271,23 @@ struct DateTime {           // 8 bytes (v3)
 }
 
 struct CpuTimes { total: u64, idle: u64, kernel: u64 }   // 24 bytes (v3)
+
+struct AudioInfo {          // 24 bytes (v3)
+    flags: u32,             // bit0 playback, bit1 recording available, bit2 recording now
+    rate: u32, channels: u32, volume: u32 /* 0-100 */,
+    queued: u32,            // this process's samples not yet played
+    level: u32,             // microphone peak 0-1000
+}
+
+struct CameraInfo {         // 136 bytes (v3)
+    flags: u32,             // bit0 camera attached, bit1 streaming
+    format: u32,            // 1 MJPEG, 2 YUY2
+    width: u32, height: u32,
+    seq: u64, dropped: u64,
+    name: [u8; 48], error: [u8; 64],   // NUL-padded
+}
+
+struct FrameInfo { seq: u64, format: u32, width: u32, height: u32, len: u32 }   // 24 bytes
 ```
 
 ## Console protocol v1

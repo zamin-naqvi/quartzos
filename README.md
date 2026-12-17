@@ -69,8 +69,8 @@ KVM=1 ./scripts/run.sh      # enable KVM acceleration
 its own address space, talking to the kernel through a documented syscall ABI
 ([docs/ABI.md](docs/ABI.md)) and to each other through channels, named ports
 and shared memory. The desktop Terminal runs `bin/shell` as a user process.
-Graphical apps (Files, Notes, Settings, Calculator, Calendar, Paint, Clock,
-Monitor) are
+Graphical apps (Files, Notes, Settings, Calculator, Calendar, Paint, Camera,
+Photos, Music, Clock, Monitor) are
 separate processes too, using
 the window protocol; programs can be written in Rust (`user/libquartz`) or
 C/C++ (`sdk/c`). `home/` is saved to a data disk (SATA/AHCI) and survives

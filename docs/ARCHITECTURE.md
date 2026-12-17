@@ -193,6 +193,11 @@ The pieces, and where they live in `kernel/src/`:
 | `pci.rs` | PCI configuration space (ports 0xCF8/0xCFC) and a full bus scan, logged at boot. |
 | `ahci.rs` | SATA disks behind AHCI controllers: port takeover, IDENTIFY, polled READ/WRITE DMA EXT (64 KiB per command), FLUSH CACHE. ATAPI drives are skipped. |
 | `homestore.rs` | Keeps `home/` on a data disk as checksummed snapshots in two alternating slots (header written last, cache flushed around it), so a crash or power cut always leaves a complete copy. Only empty disks or disks it formatted are touched. A kernel thread saves ~1 s after changes stop. |
+| `xhci.rs` | USB 3 host controller: firmware handoff, command/event rings, enumeration on root ports and behind hubs, HID and video-class endpoints. One `usb` kernel thread owns it. |
+| `usbhid.rs` | USB keyboards (boot protocol, repeat) and pointers (report descriptors parsed; relative mice and absolute tablets). |
+| `uvc.rs` | USB video class: descriptors, stream negotiation, payload reassembly into frames, the newest-frame store behind `CAMERA_FRAME`. |
+| `hda.rs` | Intel HD Audio: CORB/RIRB codec control, output and input path discovery, 48 kHz stereo DMA streams, the mixer thread (`audio`). |
+| `widgets.rs` | Desktop widgets: layout, persistence, drawing from live data. |
 | `power.rs` | ACPI shutdown (S5 from the DSDT's `\_S5_`, PM1 control from the FADT) and restart (FADT reset register, keyboard controller, triple fault), each after saving `home/`. |
 | `desktop.rs` (window server) | Serves the window protocol on port `quartz.window`: program windows are shared-memory buffers composited with the same frosted chrome, shadows and animations as the built-in windows; input goes to the window under the pointer / with focus; settings are broadcast to all clients. |
 | `cursor.rs` | Pointer sprites (arrow, hand, I-beam) rendered once per theme: AA shape, outline, soft shadow. |
