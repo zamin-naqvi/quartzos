@@ -212,9 +212,26 @@ struct CamDev {
     stream: Option<CamStream>,
 }
 
+struct Hub {
+    ports: u8,
+    superspeed: bool,
+    multi_tt: bool,
+    next_poll: u64,
+}
+
 struct Device {
     slot: u8,
+    /// root hub port the device is (ultimately) attached to
     port: u8,
+    /// USB 3 route string: hub port per tier below the root port
+    route: u32,
+    /// tier below the root port (0 = on a root port)
+    depth: u8,
+    speed: u32,
+    /// (hub slot, hub port) of the transaction translator for low/full-speed
+    /// devices behind a high-speed hub
+    tt: Option<(u8, u8)>,
+    hub: Option<Hub>,
     cam: Option<CamDev>,
     ep0: Ring,
     in_ctx: (u64, u64),
@@ -536,13 +553,18 @@ impl Xhci {
     }
 
     fn attach(&mut self, port: u8) -> Result<(), String> {
-        if self.devices.iter().any(|d| d.port == port) {
+        if self.devices.iter().any(|d| d.port == port && d.depth == 0) {
             return Ok(());
         }
         // Debounce, then reset.
         sched::sleep_ms(100);
         let speed = self.reset_port(port).ok_or("port did not enable")?;
         sched::sleep_ms(20);
+        self.enumerate(port, 0, 0, speed, None)
+    }
+
+    /// Give a newly reset device a slot and an address, then configure it.
+    fn enumerate(&mut self, root: u8, route: u32, depth: u8, speed: u32, tt: Option<(u8, u8)>) -> Result<(), String> {
         let e = self.command(0, TRB_ENABLE_SLOT << 10)?;
         let slot = e.slot();
         if slot == 0 || slot > self.slots {
@@ -560,12 +582,28 @@ impl Xhci {
             4 => "SuperSpeed",
             _ => "unknown speed",
         };
-        self.devices.push(Device { slot, port, cam: None, ep0, in_ctx: (in_p, in_v), out_ctx: out_p, data, hid: Vec::new(), name: String::new() });
+        self.devices.push(Device {
+            slot,
+            port: root,
+            route,
+            depth,
+            speed,
+            tt,
+            hub: None,
+            cam: None,
+            ep0,
+            in_ctx: (in_p, in_v),
+            out_ctx: out_p,
+            data,
+            hid: Vec::new(),
+            name: String::new(),
+        });
         let di = self.devices.len() - 1;
-        let r = self.setup_device(di, port, speed);
+        let r = self.setup_device(di, root, speed);
+        let place = if depth == 0 { format!("port {root}") } else { format!("port {root}, hub route {route:#x}") };
         match r {
             Ok(()) => {
-                serial_println!("usb : {}: port {port} ({speed_name}): {}", self.name, self.devices[di].name);
+                serial_println!("usb : {}: {place} ({speed_name}): {}", self.name, self.devices[di].name);
                 Ok(())
             }
             Err(e) => {
@@ -573,6 +611,20 @@ impl Xhci {
                 Err(e)
             }
         }
+    }
+
+    /// Slot context dwords 0-2 for device `di`, with `entries` contexts.
+    fn write_slot(&self, di: usize, entries: u32) {
+        let d = &self.devices[di];
+        let sc = self.in_slot(di);
+        let (is_hub, ports, mtt) = match &d.hub {
+            Some(h) => (1u32, h.ports as u32, h.multi_tt as u32),
+            None => (0, 0, 0),
+        };
+        wr32(sc, (d.route & 0xf_ffff) | d.speed << 20 | mtt << 25 | is_hub << 26 | entries << 27);
+        wr32(sc + 4, (d.port as u32) << 16 | ports << 24);
+        let (tts, ttp) = d.tt.unwrap_or((0, 0));
+        wr32(sc + 8, tts as u32 | (ttp as u32) << 8);
     }
 
     fn setup_device(&mut self, di: usize, port: u8, speed: u32) -> Result<(), String> {
@@ -596,9 +648,8 @@ impl Xhci {
         let ic = self.devices[di].in_ctx.1;
         unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
         wr32(ic + 4, 0b11); // add slot + EP0
-        let sc = self.in_slot(di);
-        wr32(sc, speed << 20 | 1 << 27);
-        wr32(sc + 4, (port as u32) << 16);
+        let _ = port;
+        self.write_slot(di, 1);
         write_ep0(self, mps);
         self.command(self.devices[di].in_ctx.0, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24)?;
         sched::sleep_ms(10);
@@ -622,6 +673,9 @@ impl Xhci {
         let total = u16::from_le_bytes([c9[2], c9[3]]).min(4096);
         let cfg = self.get_descriptor(di, 2, 0, 0, total, 0x80)?;
         let config_value = cfg[5];
+        if dd[4] == 9 {
+            return self.setup_hub(di, config_value, product.unwrap_or_else(|| format!("hub {vid:04x}:{pid:04x}")));
+        }
 
         // HID interfaces with an interrupt IN endpoint.
         struct Iface {
@@ -720,9 +774,7 @@ impl Xhci {
             add |= 1 << h.1;
         }
         wr32(ic + 4, add);
-        let sc = self.in_slot(di);
-        wr32(sc, speed << 20 | (max_dci as u32) << 27);
-        wr32(sc + 4, (port as u32) << 16);
+        self.write_slot(di, max_dci as u32);
         let mut eps = Vec::new();
         for (num, dci, maxp, interval, kind) in hid {
             let ring = Ring::new().ok_or("out of memory")?;
@@ -775,6 +827,136 @@ impl Xhci {
         let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).filter(|c| !c.is_control()).collect();
         let t = String::from(text.trim());
         (!t.is_empty()).then_some(t)
+    }
+
+    // -------------------------------------------------------------- hubs
+
+    fn setup_hub(&mut self, di: usize, config_value: u8, what: String) -> Result<(), String> {
+        let superspeed = self.devices[di].speed >= 4;
+        self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        if superspeed {
+            // SET_HUB_DEPTH: the hub's tier below the root port
+            let depth = self.devices[di].depth as u16;
+            let _ = self.control(di, 0x20, 12, depth, 0, 0);
+        }
+        let ty = if superspeed { 0x2a } else { 0x29 };
+        let hd = self.get_descriptor(di, ty, 0, 0, 12, 0xa0)?;
+        let ports = hd[2].min(15);
+        let power_good_ms = hd[5] as u64 * 2;
+        // one shared transaction translator (multi-TT needs the hub's
+        // alternate setting 1; single-TT works with every high-speed hub)
+        let multi_tt = false;
+        self.devices[di].hub = Some(Hub { ports, superspeed, multi_tt, next_poll: 0 });
+        // tell the controller this slot is a hub
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic + 4, 1);
+        self.write_slot(di, 1);
+        self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | (self.devices[di].slot as u32) << 24)?;
+        for port in 1..=ports {
+            let _ = self.control(di, 0x23, 3, 8, port as u16, 0); // SET_FEATURE(PORT_POWER)
+        }
+        sched::sleep_ms(power_good_ms.max(20) + 20);
+        self.devices[di].name = format!("{what} [hub, {ports} ports]");
+        Ok(())
+    }
+
+    /// (status, change) of a hub port.
+    fn hub_port_status(&mut self, di: usize, port: u8) -> Option<(u16, u16)> {
+        self.control(di, 0xa3, 0, 0, port as u16, 4).ok()?;
+        let d = self.data(di, 4);
+        Some((u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([d[2], d[3]])))
+    }
+
+    fn child_route(&self, di: usize, port: u8) -> (u32, u8) {
+        let d = &self.devices[di];
+        (d.route | (port.min(15) as u32) << (4 * d.depth as u32), d.depth + 1)
+    }
+
+    /// Look at every port of every hub (every 250 ms).
+    fn poll_hubs(&mut self, now: u64) {
+        let hubs: Vec<usize> = (0..self.devices.len()).filter(|&i| self.devices[i].hub.as_ref().is_some_and(|h| now >= h.next_poll)).collect();
+        for di in hubs {
+            if di >= self.devices.len() {
+                break;
+            }
+            let (ports, ss) = match self.devices[di].hub.as_mut() {
+                Some(h) => {
+                    h.next_poll = now + 250;
+                    (h.ports, h.superspeed)
+                }
+                None => continue,
+            };
+            for port in 1..=ports {
+                let Some((st, ch)) = self.hub_port_status(di, port) else { continue };
+                if ch & 1 != 0 {
+                    let _ = self.control(di, 0x23, 1, 16, port as u16, 0); // C_PORT_CONNECTION
+                }
+                for (bit, feat) in [(1u16, 17u16), (2, 18), (3, 19), (4, 20)] {
+                    if ch & (1 << bit) != 0 {
+                        let _ = self.control(di, 0x23, 1, feat, port as u16, 0);
+                    }
+                }
+                let (route, depth) = self.child_route(di, port);
+                let root = self.devices[di].port;
+                let child = self.devices.iter().position(|d| d.port == root && d.route == route && d.depth == depth);
+                let connected = st & 1 != 0;
+                match (connected, child) {
+                    (false, Some(c)) => {
+                        serial_println!("usb : {}: {} disconnected", self.name, self.devices[c].name);
+                        self.detach_index(c);
+                    }
+                    (true, None) => {
+                        if let Err(e) = self.hub_attach(di, port, ss) {
+                            serial_println!("usb : {}: hub port {port}: {e}", self.name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn hub_attach(&mut self, di: usize, port: u8, ss: bool) -> Result<(), String> {
+        sched::sleep_ms(100); // debounce
+        let _ = self.control(di, 0x23, 3, 4, port as u16, 0); // SET_FEATURE(PORT_RESET)
+        let t0 = apic::now_ms();
+        let mut st = 0u16;
+        loop {
+            sched::sleep_ms(10);
+            if let Some((s, c)) = self.hub_port_status(di, port) {
+                st = s;
+                if c & (1 << 4) != 0 {
+                    let _ = self.control(di, 0x23, 1, 20, port as u16, 0); // C_PORT_RESET
+                    break;
+                }
+            }
+            if apic::now_ms().saturating_sub(t0) > 500 {
+                return Err("port reset timed out".into());
+            }
+        }
+        if st & 2 == 0 {
+            return Err("port did not enable".into());
+        }
+        sched::sleep_ms(20);
+        let hub_speed = self.devices[di].speed;
+        let speed = if ss {
+            4
+        } else if st & (1 << 9) != 0 {
+            2
+        } else if st & (1 << 10) != 0 {
+            3
+        } else {
+            1
+        };
+        // low/full-speed devices behind a high-speed hub go through its TT
+        let tt = if speed <= 2 && hub_speed == 3 { Some((self.devices[di].slot, port)) } else { self.devices[di].tt };
+        let (route, depth) = self.child_route(di, port);
+        if depth > 5 {
+            return Err("hubs nested too deep".into());
+        }
+        let root = self.devices[di].port;
+        self.enumerate(root, route, depth, speed, tt)
     }
 
     // ------------------------------------------------------------ camera
@@ -841,9 +1023,8 @@ impl Xhci {
         let ic = self.devices[di].in_ctx.1;
         unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
         wr32(ic + 4, 1 | 1 << dci);
-        let sc = self.in_slot(di);
-        wr32(sc, speed << 20 | (dci as u32) << 27);
-        wr32(sc + 4, (port as u32) << 16);
+        let _ = (port, speed);
+        self.write_slot(di, dci as u32);
         let ep = self.in_ep(di, dci);
         let esit = alt.maxp as u32 * (alt.mult as u32 + 1);
         if alt.isoch {
@@ -930,10 +1111,7 @@ impl Xhci {
         unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
         wr32(ic, 1 << st.dci);
         wr32(ic + 4, 1);
-        let sc = self.in_slot(di);
-        let speed = self.devices[di].cam.as_ref().map_or(0, |c| c.speed);
-        wr32(sc, speed << 20 | 1 << 27);
-        wr32(sc + 4, (self.devices[di].port as u32) << 16);
+        self.write_slot(di, 1);
         let _ = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | slot << 24);
         if st.alt != 0 {
             let vs = self.devices[di].cam.as_ref().map_or(0, |c| c.cam.vs_iface) as u16;
@@ -1060,6 +1238,15 @@ impl Xhci {
     }
 
     fn detach_index(&mut self, di: usize) {
+        if self.devices[di].hub.is_some() {
+            let (root, route, depth) = (self.devices[di].port, self.devices[di].route, self.devices[di].depth);
+            let mask = if depth == 0 { 0 } else { (1u32 << (4 * depth as u32)) - 1 };
+            while let Some(c) = self.devices.iter().position(|d| d.port == root && d.depth > depth && d.route & mask == route) {
+                serial_println!("usb : {}: {} disconnected", self.name, self.devices[c].name);
+                self.detach_index(c);
+            }
+        }
+        let di = di.min(self.devices.len() - 1);
         if self.devices[di].cam.is_some() {
             self.cam_stop(di);
             uvc::PRESENT.store(false, Ordering::Release);
@@ -1085,7 +1272,7 @@ impl Xhci {
         let sc = rd32(reg);
         // acknowledge the change bits (keep PED: writing 1 would disable)
         wr32(reg, (sc & !PORT_PED) | (sc & PORT_CHANGES));
-        let present = self.devices.iter().position(|d| d.port == port);
+        let present = self.devices.iter().position(|d| d.port == port && d.depth == 0);
         if sc & PORT_CCS == 0 {
             if let Some(di) = present {
                 serial_println!("usb : {}: port {port}: {} disconnected", self.name, self.devices[di].name);
@@ -1106,6 +1293,7 @@ impl Xhci {
             self.port_changed(p);
         }
         let now = apic::now_ms();
+        self.poll_hubs(now);
         self.cam_poll(now);
         for d in &mut self.devices {
             for h in &mut d.hid {

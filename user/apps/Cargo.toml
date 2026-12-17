@@ -113,3 +113,9 @@ name = "photos"
 path = "src/bin/photos.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "music"
+path = "src/bin/music.rs"
+test = false
+bench = false

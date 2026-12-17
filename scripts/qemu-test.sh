@@ -32,7 +32,8 @@ USB_ARGS=()
 MACHINE=q35
 if [ "${USB:-0}" = 1 ]; then
   MACHINE=q35,i8042=off
-  USB_ARGS=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=ukbd
+  # the keyboard sits behind a hub, to exercise hub support
+  USB_ARGS=(-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1 -device usb-kbd,bus=xhci.0,port=1.1,id=ukbd
             -device usb-tablet,bus=xhci.0,id=utab -device usb-mouse,bus=xhci.0,id=umouse)
 fi
 ACCEL="-accel tcg"
