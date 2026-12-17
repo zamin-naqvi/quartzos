@@ -32,6 +32,14 @@ pub struct Canvas {
     /// Empty when not scaled.
     xs: Vec<(u32, u32)>,
     ys: Vec<(u32, u32)>,
+    /// The pointer: drawn straight to the framebuffer over `shadow` (what
+    /// the screen shows), so it can move while a frame is still being drawn.
+    cur_rgba: Vec<u8>,
+    cur_size: usize,
+    cur_hot: (i32, i32),
+    /// Top-left of the pointer on screen, if drawn.
+    cur_at: Option<(i32, i32)>,
+    cur_force: bool,
 }
 
 #[inline]
@@ -176,7 +184,7 @@ fn isqrt(n: i32) -> i32 {
 /// App background colours (`libquartz::gui::theme` BG, SIDEBAR, and the
 /// Settings page grey) that turn into window glass, as 0x00RRGGBB.
 /// Blur radius for the frosted layer (Settings > Appearance > Blur).
-pub static BLUR_RADIUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(9);
+pub static BLUR_RADIUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(20);
 
 pub const GLASS_KEYS: [u32; 4] = [0xFAFAFC, 0xF3F4F7, 0xF7F7F9, 0xECEDF1];
 
@@ -188,6 +196,43 @@ fn lerp_px(a: u32, b: u32, w: u32) -> u32 {
     let rb = (((a & 0x00ff_00ff) * iw + (b & 0x00ff_00ff) * w) >> 8) & 0x00ff_00ff;
     let g = (((a >> 8) & 0x00ff_00ff) * iw + ((b >> 8) & 0x00ff_00ff) * w) & 0xff00_ff00;
     rb | g
+}
+
+/// Distance between two 0xRRGGBB colours (largest channel difference).
+#[inline]
+fn chan_dist(a: u32, b: u32) -> u32 {
+    let d = |s: u32| (((a >> s) & 0xff) as i32 - ((b >> s) & 0xff) as i32).unsigned_abs();
+    d(0).max(d(8)).max(d(16))
+}
+
+/// Window glass for one pixel. `p` is the app pixel (packed, `v` the same
+/// as 0xRRGGBB), `t` how much of it is app background (0..=255, from the top
+/// byte libquartz keeps), `b` the blurred wallpaper there and `ga` the
+/// opacity of the background colour (0..=256). Plain background blends
+/// straight to glass; mixed pixels (text edges, soft shadows) swap only their
+/// background share for glass, so anti-aliased text gets no light halo.
+#[inline]
+fn glass_px(p: u32, v: u32, t: u32, b: u32, ga: u32, keys: &[u32; 4]) -> u32 {
+    if t >= 255 && GLASS_KEYS.contains(&v) {
+        return lerp_px(b, p, ga);
+    }
+    let mut best = 0;
+    let mut bd = u32::MAX;
+    for (i, &k) in GLASS_KEYS.iter().enumerate() {
+        let d = chan_dist(k, v);
+        if d < bd {
+            bd = d;
+            best = i;
+        }
+    }
+    let k = keys[best];
+    let wgt = ((t.min(255) * (256 - ga.min(256))) >> 8) as i32;
+    let lane = |sh: u32| -> u32 {
+        let pc = ((p >> sh) & 0xff) as i32;
+        let d = ((b >> sh) & 0xff) as i32 - ((k >> sh) & 0xff) as i32;
+        (pc + ((d * wgt) >> 8)).clamp(0, 255) as u32
+    };
+    lane(0) | lane(8) << 8 | lane(16) << 16
 }
 
 /// UI scale (in 1/1000) for a screen: about 800 logical rows, so a
@@ -232,6 +277,11 @@ impl Canvas {
             ph,
             xs: if s != 1000 { map(pw, w) } else { Vec::new() },
             ys: if s != 1000 { map(ph, h) } else { Vec::new() },
+            cur_rgba: Vec::new(),
+            cur_size: 0,
+            cur_hot: (0, 0),
+            cur_at: None,
+            cur_force: false,
         }
     }
 
@@ -475,22 +525,73 @@ impl Canvas {
     }
 
     /// Nearest-neighbour scaled RGBA blit (for shrinking the logo to an icon).
+    /// Draw a straight-alpha RGBA image scaled to `dw` x `dh`: averaged over
+    /// the source pixels each target pixel covers when shrinking, bilinear
+    /// when growing, so icons stay smooth at any size.
     pub fn blit_rgba_scaled(&mut self, dx: usize, dy: usize, dw: usize, dh: usize, src: &[u8], sw: usize, sh: usize) {
+        if dw == 0 || dh == 0 || sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+            return;
+        }
+        let px = |x: usize, y: usize| -> (u32, u32, u32, u32) {
+            let i = (y.min(sh - 1) * sw + x.min(sw - 1)) * 4;
+            (src[i] as u32, src[i + 1] as u32, src[i + 2] as u32, src[i + 3] as u32)
+        };
+        let shrink = dw < sw || dh < sh;
         for y in 0..dh {
+            let ty = dy + y;
+            if ty >= self.h {
+                break;
+            }
             for x in 0..dw {
-                let sx = x * sw / dw;
-                let sy = y * sh / dh;
-                let i = (sy * sw + sx) * 4;
-                if i + 3 < src.len() {
-                    let a = src[i + 3];
-                    if a > 0 {
-                        self.blend(dx + x, dy + y, (src[i], src[i + 1], src[i + 2]), a);
+                let tx = dx + x;
+                if tx >= self.w {
+                    break;
+                }
+                let (r, g, b, a) = if shrink {
+                    let (x0, x1) = (x * sw / dw, ((x + 1) * sw).div_ceil(dw).max(x * sw / dw + 1));
+                    let (y0, y1) = (y * sh / dh, ((y + 1) * sh).div_ceil(dh).max(y * sh / dh + 1));
+                    let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                    for yy in y0..y1.min(sh) {
+                        for xx in x0..x1.min(sw) {
+                            let (pr, pg, pb, pa) = px(xx, yy);
+                            r += pr * pa;
+                            g += pg * pa;
+                            b += pb * pa;
+                            a += pa;
+                            n += 1;
+                        }
                     }
+                    if a == 0 || n == 0 {
+                        continue;
+                    }
+                    (r / a, g / a, b / a, a / n)
+                } else {
+                    // bilinear, sample centres aligned
+                    let fx = (((2 * x + 1) * sw * 128 / dw) as i64 - 128).max(0) as usize;
+                    let fy = (((2 * y + 1) * sh * 128 / dh) as i64 - 128).max(0) as usize;
+                    let (x0, wx) = (fx >> 8, (fx & 255) as u32);
+                    let (y0, wy) = (fy >> 8, (fy & 255) as u32);
+                    let q = [px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1)];
+                    let wts = [(256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy];
+                    let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                    for k in 0..4 {
+                        let wa = wts[k] * q[k].3 >> 8;
+                        r += q[k].0 * wa;
+                        g += q[k].1 * wa;
+                        b += q[k].2 * wa;
+                        a += wa;
+                    }
+                    if a == 0 {
+                        continue;
+                    }
+                    (r / a, g / a, b / a, a >> 8)
+                };
+                if a > 0 {
+                    self.blend(tx, ty, (r.min(255) as u8, g.min(255) as u8, b.min(255) as u8), a.min(255) as u8);
                 }
             }
         }
     }
-
     /// Separable box blur of a region, in place. Used for frosted-glass panels:
     /// blur the backdrop, then overlay a translucent white on top.
     pub fn box_blur(&mut self, rx: usize, ry: usize, rw: usize, rh: usize, radius: i32, passes: usize) {
@@ -783,37 +884,26 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let mix = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
-        // Integer-only hot loop: the kernel target has no FPU (soft-float).
+        let tp = self.pack(tint);
+        let aw = a as u32 + (a as u32 >> 7); // 0..=256
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
         for j in 0..h {
             let py = y + j;
             if py < 0 || py >= self.h as i32 {
                 continue;
             }
             let corner_row = r > 0 && (j < r || j >= h - r);
-            for i in 0..w {
-                let px = x + i;
-                if px < 0 || px >= self.w as i32 {
-                    continue;
-                }
-                let cov: u32 = if corner_row && (i < r || i >= w - r) {
-                    corner_cov(i, j, w, h, r)
-                } else {
-                    255
-                };
+            let row = py as usize * self.w;
+            for px in x0..x1 {
+                let i = px - x;
+                let cov: u32 = if corner_row && (i < r || i >= w - r) { corner_cov(i, j, w, h, r) } else { 255 };
                 if cov == 0 {
                     continue;
                 }
-                let idx = py as usize * self.w + px as usize;
-                let s = self.unpack(blur[idx]);
-                let mixed = (mix(tint.0, s.0), mix(tint.1, s.1), mix(tint.2, s.2));
-                if cov >= 255 {
-                    self.buf[idx] = self.pack(mixed);
-                } else {
-                    let o = self.unpack(self.buf[idx]);
-                    let lp = |d: u8, s: u8| ((d as u32 * (255 - cov) + s as u32 * cov) / 255) as u8;
-                    self.buf[idx] = self.pack((lp(o.0, mixed.0), lp(o.1, mixed.1), lp(o.2, mixed.2)));
-                }
+                let idx = row + px as usize;
+                let mixed = lerp_px(blur[idx], tp, aw);
+                self.buf[idx] = if cov >= 255 { mixed } else { lerp_px(self.buf[idx], mixed, cov + (cov >> 7)) };
             }
         }
     }
@@ -866,18 +956,21 @@ impl Canvas {
             return;
         }
         let native = self.rs == 16 && self.gs == 8 && self.bs == 0;
-        let px_per_frame = 1024usize;
-        let read = |idx: usize| -> u32 {
-            let f = frames[idx / px_per_frame];
-            let p = crate::vmm::phys_to_virt(f) as *const u32;
-            unsafe { p.add(idx % px_per_frame).read() }
-        };
+        let scaled = w as u32 != bw || h as u32 != bh;
+        let xmap: Vec<u32> = if scaled { (0..w).map(|i| (i as u64 * bw as u64 / w as u64) as u32).collect() } else { Vec::new() };
+        let keys = GLASS_KEYS.map(|k| if native { k } else { self.pack(((k >> 16) as u8, (k >> 8) as u8, k as u8)) });
+        let nframes = frames.len();
+        let cx0 = (-x).max(0);
+        let cx1 = (self.w as i32 - x).min(w);
         for j in 0..h {
+            if j & 63 == 0 {
+                self.pump_cursor();
+            }
             let py = y + j;
             if py < 0 || py >= self.h as i32 {
                 continue;
             }
-            let sy = (j as u64 * bh as u64 / h as u64) as usize;
+            let sy = if scaled { (j as u64 * bh as u64 / h as u64) as usize } else { j as usize };
             // rounded bottom corners: horizontal inset for this row
             let from_bottom = h - 1 - j;
             let inset = if from_bottom < radius {
@@ -892,20 +985,23 @@ impl Canvas {
                 0
             };
             let row = py as usize * self.w;
-            for i in inset..(w - inset) {
-                let px = x + i;
-                if px < 0 || px >= self.w as i32 {
-                    continue;
+            let srow = sy * bw as usize;
+            for i in cx0.max(inset)..cx1.min(w - inset) {
+                let sx = if scaled { xmap[i as usize] as usize } else { i as usize };
+                let idx = srow + sx;
+                let fi = idx >> 10;
+                if fi >= nframes {
+                    break;
                 }
-                let sx = (i as u64 * bw as u64 / w as u64) as usize;
-                let v = read(sy * bw as usize + sx) & 0x00ff_ffff;
+                let raw = unsafe { (crate::vmm::phys_to_virt(frames[fi]) as *const u32).add(idx & 1023).read() };
+                let v = raw & 0x00ff_ffff;
                 let p = if native { v } else { self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8)) };
+                let o = row + (x + i) as usize;
                 let out = match glass {
-                    // the app's plain background colours become frosted glass
-                    Some((blur, a)) if GLASS_KEYS.contains(&v) => lerp_px(blur[row + px as usize], p, a),
+                    Some((blur, ga)) if raw >> 24 != 0 => glass_px(p, v, raw >> 24, blur[o], ga, &keys),
                     _ => p,
                 };
-                let d = &mut self.buf[row + px as usize];
+                let d = &mut self.buf[o];
                 *d = if fade >= 256 { out } else { lerp_px(*d, out, fade) };
             }
         }
@@ -1009,7 +1105,7 @@ impl Canvas {
         }
         if self.scaled() {
             let w = self.w;
-            self.emit(x0 as usize, x1 as usize, y0 as usize, y1 as usize, |x, y| self.buf[y * w + x]);
+            self.emit(x0 as usize, x1 as usize, y0 as usize, y1 as usize, |x, y| self.shadow[y * w + x]);
             unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
             return;
         }
@@ -1019,7 +1115,7 @@ impl Canvas {
             let src_off = yy as usize * self.w + x0 as usize;
             let dst_off = yy as usize * self.fb_stride + x0 as usize;
             unsafe {
-                core::ptr::copy_nonoverlapping(self.buf.as_ptr().add(src_off), dst.add(dst_off), cols);
+                core::ptr::copy_nonoverlapping(self.shadow.as_ptr().add(src_off), dst.add(dst_off), cols);
             }
         }
         unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
@@ -1039,7 +1135,7 @@ impl Canvas {
             }
             let w = self.w;
             let px = |lx: usize, ly: usize| -> u32 {
-                let base = self.buf[ly * w + lx];
+                let base = self.shadow[ly * w + lx];
                 let (sx, sy) = (lx as i32 - x, ly as i32 - y);
                 if sx < 0 || sy < 0 || sx >= sw as i32 || sy >= sh as i32 {
                     return base;
@@ -1075,7 +1171,7 @@ impl Canvas {
                 let out = if a == 255 {
                     (sprite[si], sprite[si + 1], sprite[si + 2])
                 } else {
-                    let base = self.unpack(self.buf[py as usize * self.w + px as usize]);
+                    let base = self.unpack(self.shadow[py as usize * self.w + px as usize]);
                     let m = |s: u8, d: u8| (((s as u16 * a as u16) + (d as u16 * (255 - a as u16))) / 255) as u8;
                     (m(sprite[si], base.0), m(sprite[si + 1], base.1), m(sprite[si + 2], base.2))
                 };
@@ -1086,11 +1182,13 @@ impl Canvas {
     }
 
     /// Copy the backbuffer to the framebuffer.
-    pub fn present(&self) {
+    pub fn present(&mut self) {
         if self.scaled() {
+            self.shadow.copy_from_slice(&self.buf);
             self.present_region(0, 0, self.w as i32, self.h as i32);
             return;
         }
+        self.shadow.copy_from_slice(&self.buf);
         let src = self.buf.as_ptr();
         let dst = self.fb_addr as *mut u32;
         for y in 0..self.h {
@@ -1099,6 +1197,45 @@ impl Canvas {
             }
         }
         unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
+    /// Use this sprite (straight-alpha RGBA, `size` x `size`) for the pointer.
+    pub fn set_cursor_sprite(&mut self, rgba: &[u8], size: usize, hot: (i32, i32)) {
+        self.cur_rgba.clear();
+        self.cur_rgba.extend_from_slice(rgba);
+        self.cur_size = size;
+        self.cur_hot = hot;
+        self.cur_force = true;
+    }
+
+    /// Move the pointer to where the mouse is now: restore the screen under
+    /// its old spot and draw it at the new one. Cheap when it hasn't moved,
+    /// so drawing code calls it often; the pointer then keeps up with the
+    /// hand even while a heavy frame is being composed.
+    pub fn pump_cursor(&mut self) {
+        if self.cur_rgba.is_empty() {
+            return;
+        }
+        let (mx, my) = crate::mouse::position();
+        let at = (mx - self.cur_hot.0, my - self.cur_hot.1);
+        if self.cur_at == Some(at) && !self.cur_force {
+            return;
+        }
+        let s = self.cur_size as i32;
+        if let Some((ox, oy)) = self.cur_at {
+            self.present_region(ox, oy, s, s);
+        }
+        self.cur_force = false;
+        let spr = core::mem::take(&mut self.cur_rgba);
+        self.present_overlay(at.0, at.1, &spr, self.cur_size, self.cur_size);
+        self.cur_rgba = spr;
+        self.cur_at = Some(at);
+    }
+
+    /// After a present: the pointer may have been painted over; draw it again.
+    pub fn cursor_after_present(&mut self) {
+        self.cur_force = true;
+        self.pump_cursor();
     }
 
     /// Present only the pixels that changed since the last present. Diffs the

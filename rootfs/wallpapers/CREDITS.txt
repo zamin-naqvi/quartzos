@@ -1,9 +1,10 @@
 ﻿Wallpapers: photos from Unsplash (Unsplash License), fetched via picsum.photos
-photo-1015.jpg  Alexey Topolyanskiy  https://unsplash.com/photos/-oWyJoSqBRM
-photo-1016.jpg  Philippe Wuyts  https://unsplash.com/photos/_h7aBovKia4
-photo-1018.jpg  Andrew Ridley  https://unsplash.com/photos/Kt5hRENuotI
-photo-1036.jpg  Wolfgang Lutz  https://unsplash.com/photos/yOujaSETXlo
-photo-1039.jpg  Andrew Coelho  https://unsplash.com/photos/VB-w_3dnyvI
-photo-1043.jpg  Christian Joudrey  https://unsplash.com/photos/mWRR1xj95hg
-photo-1044.jpg  Steve Carter  https://unsplash.com/photos/Ixp4YhCKZkI
-photo-1050.jpg  Joseph Barrientos  https://unsplash.com/photos/xcC5ozHk_N8
+Misericordia.jpg      Quino Al            Playa de la Misericordia, Spain   https://unsplash.com/photos/mBQIfKlvowM  (the default wallpaper)
+Preikestolen.jpg      Alexey Topolyanskiy Preikestolen, Norway              https://unsplash.com/photos/-oWyJoSqBRM
+Kings-Canyon.jpg      Philippe Wuyts      Kings Canyon, Australia           https://unsplash.com/photos/_h7aBovKia4
+Quiraing.jpg          Andrew Ridley       Quiraing, Isle of Skye            https://unsplash.com/photos/Kt5hRENuotI
+Alpine-Camp.jpg       Wolfgang Lutz       a tent in the snowy Alps          https://unsplash.com/photos/yOujaSETXlo
+Salt-Creek-Falls.jpg  Andrew Coelho       Salt Creek Falls, Oregon          https://unsplash.com/photos/VB-w_3dnyvI
+Yosemite.jpg          Christian Joudrey   Yosemite National Park            https://unsplash.com/photos/mWRR1xj95hg
+Crescent-City.jpg     Steve Carter        Crescent City, California         https://unsplash.com/photos/Ixp4YhCKZkI
+Shark-Fin-Cove.jpg    Joseph Barrientos   Shark Fin Cove, California        https://unsplash.com/photos/xcC5ozHk_N8

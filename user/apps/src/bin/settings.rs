@@ -33,13 +33,39 @@ libquartz::entry!(main);
 type Settings = win::Settings;
 
 const INIT_W: i32 = 900;
-const INIT_H: i32 = 610;
+const INIT_H: i32 = 680;
 const SIDE: i32 = 236;
 const HEAD: i32 = 86;
 const CONTENT_BG: Rgb = rgb(247, 247, 249);
 const SEP: Rgb = rgb(234, 235, 239);
 const SEG_BG: Rgb = rgb(236, 237, 241);
 const WALL_PATH: &str = "home/.config/wallpaper.path";
+/// A copy of the built-in wallpaper, for its thumbnail.
+const DEFAULT_WALL: &str = "wallpapers/Misericordia.jpg";
+
+/// "wallpapers/Salt-Creek-Falls.jpg" -> "Salt Creek Falls".
+fn picture_name(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(a, _)| a);
+    stem.replace(['-', '_'], " ")
+}
+
+/// Draw a decoded picture cover-cropped into `tr` with rounded corners.
+fn draw_thumb(c: &mut Canvas, tr: Rect, img: &Image, radius: i32, bg: Rgb) {
+    let (tw, th) = (tr.w, tr.h);
+    let scale = ((tw * 1000) / img.w.max(1)).max((th * 1000) / img.h.max(1));
+    let (dw, dh) = (img.w * scale / 1000, img.h * scale / 1000);
+    let clip = c.clip;
+    let x0 = tr.x.max(clip.x);
+    let y0 = tr.y.max(clip.y);
+    let x1 = (tr.x + tr.w).min(clip.x + clip.w);
+    let y1 = (tr.y + tr.h).min(clip.y + clip.h);
+    if x1 > x0 && y1 > y0 {
+        let stride = c.w;
+        imgcodec::blit_scaled(c.px, stride, (x0, y0, x1 - x0, y1 - y0), img, (0, 0, img.w, img.h), tr.x + (tw - dw) / 2, tr.y + (th - dh) / 2, dw, dh, false);
+    }
+    c.round_corners(tr, radius, bg);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -50,6 +76,10 @@ enum Page {
     Notifications,
     Desktop,
     Pointer,
+    Keyboard,
+    DateTime,
+    Network,
+    Access,
     Lock,
     Storage,
     Apps,
@@ -65,22 +95,30 @@ struct PageInfo {
     keywords: &'static str,
 }
 
-const PAGES: [PageInfo; 11] = [
+const PAGES: [PageInfo; 15] = [
     PageInfo { page: Page::Appearance, name: "Appearance", icon: Icon::Palette, tile: rgb(88, 104, 240), blurb: "Accent colour, wallpaper and glass", keywords: "accent colour color wallpaper background picture photo transparency glass theme" },
     PageInfo { page: Page::Text, name: "Text & Fonts", icon: Icon::TextAa, tile: rgb(96, 104, 118), blurb: "How big and how heavy text is", keywords: "font fonts text size bold typeface inter larger smaller" },
     PageInfo { page: Page::Display, name: "Display", icon: Icon::Monitor, tile: rgb(38, 146, 210), blurb: "Brightness, night light and screen", keywords: "brightness night light warm screen resolution display" },
     PageInfo { page: Page::Sound, name: "Sound", icon: Icon::Speaker, tile: rgb(232, 78, 96), blurb: "Volume, output and microphone", keywords: "sound volume mute output speaker microphone mic input audio test" },
     PageInfo { page: Page::Notifications, name: "Notifications", icon: Icon::Bell, tile: rgb(236, 96, 62), blurb: "Banners and Do Not Disturb", keywords: "notifications do not disturb dnd banners alerts quiet" },
-    PageInfo { page: Page::Desktop, name: "Desktop & Dock", icon: Icon::Desktop, tile: rgb(46, 166, 124), blurb: "Dock, motion, clock and widgets", keywords: "desktop dock size animations transitions motion clock 24-hour 12-hour time widgets" },
+    PageInfo { page: Page::Network, name: "Network", icon: Icon::Wifi, tile: rgb(10, 132, 255), blurb: "Wi-Fi, Bluetooth and wired", keywords: "network wifi wi-fi bluetooth internet ethernet tethering wireless" },
+    PageInfo { page: Page::Desktop, name: "Desktop & Dock", icon: Icon::Desktop, tile: rgb(46, 166, 124), blurb: "Dock, top bar, motion and widgets", keywords: "desktop dock size magnification hover effect animations transitions motion top bar widgets" },
+    PageInfo { page: Page::DateTime, name: "Date & Time", icon: Icon::Clock, tile: rgb(255, 149, 10), blurb: "Clock format and what the top bar shows", keywords: "date time clock 24-hour 12-hour seconds calendar" },
     PageInfo { page: Page::Pointer, name: "Mouse & Pointer", icon: Icon::Mouse, tile: rgb(122, 106, 226), blurb: "Pointer speed and style", keywords: "mouse pointer cursor speed touchpad style" },
-    PageInfo { page: Page::Lock, name: "Lock Screen", icon: Icon::Lock, tile: rgb(84, 92, 108), blurb: "Lock automatically when idle", keywords: "lock screen auto idle security" },
+    PageInfo { page: Page::Keyboard, name: "Keyboard & Trackpad", icon: Icon::Keyboard, tile: rgb(96, 104, 118), blurb: "Key repeat, tapping and scrolling", keywords: "keyboard key repeat trackpad touchpad tap click scrolling natural direction" },
+    PageInfo { page: Page::Access, name: "Accessibility", icon: Icon::Eye, tile: rgb(24, 128, 220), blurb: "Motion, transparency, text and pointer", keywords: "accessibility reduce motion transparency contrast bold larger text pointer size" },
+    PageInfo { page: Page::Lock, name: "Lock Screen", icon: Icon::Lock, tile: rgb(84, 92, 108), blurb: "Lock automatically when idle", keywords: "lock screen auto idle security notifications" },
     PageInfo { page: Page::Storage, name: "Storage", icon: Icon::Drives, tile: rgb(126, 136, 150), blurb: "What is using space in home/", keywords: "storage disk space files home usage" },
     PageInfo { page: Page::Apps, name: "Apps", icon: Icon::Grid, tile: rgb(24, 156, 186), blurb: "Programs running right now", keywords: "apps programs processes running memory cpu" },
     PageInfo { page: Page::About, name: "About", icon: Icon::Info, tile: rgb(108, 116, 130), blurb: "This computer and QuartzOS", keywords: "about version system processor cpu memory computer" },
 ];
 
 /// Sidebar groups (indices into PAGES).
-const GROUPS: [&[usize]; 4] = [&[0, 1, 2], &[3, 4], &[5, 6, 7], &[8, 9, 10]];
+const GROUPS: [&[usize]; 5] = [&[0, 1, 2], &[3, 4, 5], &[6, 7, 8, 9], &[10, 11], &[12, 13, 14]];
+
+/// Not a desktop setting: the Reduce motion switch (sends Animations, inverted).
+const K_REDUCE_MOTION: u32 = 200;
+const NSW: usize = 48;
 
 const ACCENTS: [(u32, &str); 8] = [
     (0x0A84FF, "Blue"),
@@ -116,7 +154,7 @@ struct St {
     page: usize,
     hl: Tween,
     page_in: Tween,
-    switches: [Tween; 24],
+    switches: [Tween; NSW],
     scroll: i32,
     content_h: i32,
     query: String,
@@ -130,6 +168,8 @@ struct St {
     scanned: bool,
     wall_path: String,
     wall_msg: Option<String>,
+    /// Thumbnail of the built-in wallpaper (from its copy in wallpapers/).
+    default_thumb: Thumb,
     // sound
     mic_on: bool,
     mic_buf: Vec<i16>,
@@ -144,7 +184,7 @@ struct St {
     procs: Vec<libquartz::abi::ProcInfo>,
 }
 
-fn main(_args: Args) -> i32 {
+fn main(args: Args) -> i32 {
     let win = match Window::open("Settings", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
@@ -160,7 +200,7 @@ fn main(_args: Args) -> i32 {
         page: 0,
         hl: Tween::new(0),
         page_in: Tween::new(1000),
-        switches: [Tween::new(0); 24],
+        switches: [Tween::new(0); NSW],
         scroll: 0,
         content_h: 0,
         query: String::new(),
@@ -172,6 +212,7 @@ fn main(_args: Args) -> i32 {
         scanned: false,
         wall_path,
         wall_msg: None,
+        default_thumb: Thumb::Pending,
         mic_on: false,
         mic_buf: vec![0i16; 4800],
         level: 0,
@@ -183,11 +224,18 @@ fn main(_args: Args) -> i32 {
         procs: Vec::new(),
     };
     sync_sliders(&mut st, &s);
-    // switches start where the settings are (no animation on open)
-    for k in 0..24u32 {
-        st.switches[k as usize].jump(if switch_value(&s, k) { 1000 } else { 0 });
+    // `settings <page>` opens at that page (the desktop's menu uses it)
+    if let Some(want) = args.get(1) {
+        let want = want.to_lowercase();
+        if let Some(i) = PAGES.iter().position(|p| p.name.to_lowercase().starts_with(&want)) {
+            st.page = i;
+        }
     }
-    if let Some((_, r)) = sidebar(&st.query, 0).first() {
+    // switches start where the settings are (no animation on open)
+    for k in (0..NSW as u32).chain([K_REDUCE_MOTION]) {
+        st.switches[k as usize % NSW].jump(if switch_value(&s, k) { 1000 } else { 0 });
+    }
+    if let Some((_, r)) = sidebar(&st.query, 0).iter().find(|(i, _)| *i == st.page) {
         st.hl.jump(r.y);
     }
     let mut app = App { win, st };
@@ -206,7 +254,7 @@ fn sync_sliders(st: &mut St, s: &Settings) {
         s.night_warmth,
         (s.pointer_speed.clamp(40, 250) - 40) * 100 / 210,
         s.window_glass.min(100),
-        s.blur.min(24) * 100 / 24,
+        s.blur.min(40) * 100 / 40,
         (s.cursor_size.clamp(100, 300) - 100) / 2,
     ];
 }
@@ -223,6 +271,13 @@ fn switch_value(s: &Settings, key: u32) -> bool {
         win::S_CLOCK_24H => s.clock_24h,
         win::S_REDUCE_TRANSPARENCY => s.reduce_transparency,
         win::S_MUTE => s.mute,
+        win::S_BAR_HOVER => s.bar_hover == 1,
+        win::S_NATURAL_SCROLL => s.natural_scroll != 0,
+        win::S_TAP_CLICK => s.tap_click != 0,
+        win::S_SHOW_SECONDS => s.show_seconds != 0,
+        win::S_LOCK_NOTIFS => s.lock_notifs != 0,
+        win::S_BAR_DATE => s.bar_date != 0,
+        K_REDUCE_MOTION => !s.animations,
         _ => false,
     }
 }
@@ -414,12 +469,12 @@ fn sidebar(query: &str, _h: i32) -> Vec<(usize, Rect)> {
             if !q.is_empty() && !p.name.to_lowercase().contains(&q) && !p.keywords.contains(q.as_str()) {
                 continue;
             }
-            out.push((i, Rect::new(12, y, SIDE - 24, 34)));
-            y += 36;
+            out.push((i, Rect::new(12, y, SIDE - 24, 32)));
+            y += 33;
             any = true;
         }
         if any && q.is_empty() {
-            y += 12;
+            y += 10;
         }
     }
     out
@@ -523,6 +578,10 @@ fn draw(st: &mut St, c: &mut Canvas, s: &Settings, acts: &mut Vec<Act>, goto: &m
         Page::Notifications => page_notifications(st, c, &mut lay, s, acts),
         Page::Desktop => page_desktop(st, c, &mut lay, s, acts),
         Page::Pointer => page_pointer(st, c, &mut lay, s, acts),
+        Page::Keyboard => page_keyboard(st, c, &mut lay, s, acts),
+        Page::DateTime => page_datetime(st, c, &mut lay, s, acts),
+        Page::Network => page_network(st, c, &mut lay, s),
+        Page::Access => page_access(st, c, &mut lay, s, acts),
         Page::Lock => page_lock(st, c, &mut lay, s, acts),
         Page::Storage => page_storage(st, c, &mut lay, s, acts),
         Page::Apps => page_apps(st, c, &mut lay, s),
@@ -594,13 +653,14 @@ impl Lay {
 
 /// Title (and optional line below it) at the left of a row.
 fn label(c: &mut Canvas, r: Rect, title: &str, sub: Option<&str>) {
+    let room = (r.w - 16 - 96).max(60);
     match sub {
         Some(sub) => {
-            c.text(title, r.x + 16, r.y + r.h / 2 - 18, 14, false, theme::INK);
-            c.text(sub, r.x + 16, r.y + r.h / 2 + 2, 12, false, theme::DIM);
+            c.text(&gui::ellipsize(title, 14, false, room), r.x + 16, r.y + r.h / 2 - 18, 14, false, theme::INK);
+            c.text(&gui::ellipsize(sub, 12, false, room), r.x + 16, r.y + r.h / 2 + 2, 12, false, theme::DIM);
         }
         None => {
-            c.text(title, r.x + 16, r.y + (r.h - gui::line_height(14)) / 2, 14, false, theme::INK);
+            c.text(&gui::ellipsize(title, 14, false, room), r.x + 16, r.y + (r.h - gui::line_height(14)) / 2, 14, false, theme::INK);
         }
     }
 }
@@ -624,10 +684,14 @@ fn switch(c: &mut Canvas, x: i32, y: i32, t: i32, accent: Rgb, enabled: bool) {
 /// A row with a switch for setting `key`; the whole row is clickable.
 fn switch_row(st: &mut St, c: &mut Canvas, r: Rect, title: &str, sub: Option<&str>, s: &Settings, key: u32, enabled: bool, acts: &mut Vec<Act>) {
     let on = switch_value(s, key);
-    let tw = &mut st.switches[key as usize % 24];
+    let tw = &mut st.switches[key as usize % NSW];
     tw.to(if on { 1000 } else { 0 });
     if enabled && st.ui.clicked(r) {
-        acts.push(Act::Set(key, !on as u32));
+        if key == K_REDUCE_MOTION {
+            acts.push(Act::Set(win::S_ANIMATIONS, on as u32));
+        } else {
+            acts.push(Act::Set(key, !on as u32));
+        }
         tw.to(if on { 0 } else { 1000 });
     }
     label(c, r, title, sub);
@@ -705,8 +769,13 @@ fn page_appearance(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, act
     if !st.scanned {
         scan_pictures(st);
     }
-    // decode one pending thumbnail per frame
-    if let Some(i) = st.thumbs.iter().position(|t| matches!(t, Thumb::Pending)) {
+    // decode one pending thumbnail per frame (the built-in one first)
+    if matches!(st.default_thumb, Thumb::Pending) {
+        st.default_thumb = match fs::read(DEFAULT_WALL).ok().and_then(|d| imgcodec::decode(&d).ok()) {
+            Some(img) => Thumb::Ready(imgcodec::thumbnail(&img, 200)),
+            None => Thumb::Failed,
+        };
+    } else if let Some(i) = st.thumbs.iter().position(|t| matches!(t, Thumb::Pending)) {
         st.thumbs[i] = match fs::read(&st.pics[i]).ok().and_then(|d| imgcodec::decode(&d).ok()) {
             Some(img) => Thumb::Ready(imgcodec::thumbnail(&img, 200)),
             None => Thumb::Failed,
@@ -728,32 +797,20 @@ fn page_appearance(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, act
             c.round(Rect::new(tr.x - 1, tr.y - 1, tr.w + 2, tr.h + 2), 10, theme::WHITE);
         }
         let name;
+        let thumb = if k == 0 { &st.default_thumb } else { &st.thumbs[(k - 1) as usize] };
+        c.round(tr, 10, rgb(226, 228, 233));
+        match thumb {
+            Thumb::Ready(img) => draw_thumb(c, tr, img, 10, if sel { theme::WHITE } else { theme::CARD }),
+            Thumb::Pending => c.icon(Icon::Hourglass, tr.x + (tw - 24) / 2, tr.y + (th - 24) / 2, 24, theme::DIM),
+            Thumb::Failed => c.icon(Icon::Image, tr.x + (tw - 32) / 2, tr.y + (th - 32) / 2, 32, theme::DIM),
+        }
+        if st.ui.hovered(tr) && !sel {
+            c.stroke(tr, 10, rgb(200, 204, 212));
+        }
         if k == 0 {
-            // the built-in photo lives in the kernel; show a calm stand-in
-            c.round(tr, 9, rgb(198, 210, 224));
-            c.icon(Icon::Image, tr.x + (tw - 32) / 2, tr.y + (th - 32) / 2, 32, theme::WHITE);
-            name = String::from("Default");
+            name = String::from("Misericordia (default)");
         } else {
-            let i = (k - 1) as usize;
-            c.round(tr, 9, rgb(226, 228, 233));
-            match &st.thumbs[i] {
-                Thumb::Ready(img) => {
-                    // cover-crop the thumbnail into the tile
-                    let scale = ((tw * 1000) / img.w.max(1)).max((th * 1000) / img.h.max(1));
-                    let (dw, dh) = (img.w * scale / 1000, img.h * scale / 1000);
-                    let clip = c.clip;
-                    let inner = Rect::new(tr.x.max(clip.x), tr.y.max(clip.y), 0, 0);
-                    let x1 = (tr.x + tr.w).min(clip.x + clip.w);
-                    let y1 = (tr.y + tr.h).min(clip.y + clip.h);
-                    if x1 > inner.x && y1 > inner.y {
-                        let stride = c.w;
-                        imgcodec::blit_scaled(c.px, stride, (inner.x, inner.y, x1 - inner.x, y1 - inner.y), img, (0, 0, img.w, img.h), tr.x + (tw - dw) / 2, tr.y + (th - dh) / 2, dw, dh, false);
-                    }
-                }
-                Thumb::Pending => c.icon(Icon::Hourglass, tr.x + (tw - 24) / 2, tr.y + (th - 24) / 2, 24, theme::DIM),
-                Thumb::Failed => c.icon(Icon::Warning, tr.x + (tw - 24) / 2, tr.y + (th - 24) / 2, 24, theme::DIM),
-            }
-            name = st.pics[i].rsplit('/').next().unwrap_or("").to_string();
+            name = picture_name(&st.pics[(k - 1) as usize]);
         }
         let nm = gui::ellipsize(&name, 12, sel, tw);
         c.text(&nm, tr.x, tr.y + th + 8, 12, sel, if sel { theme::INK } else { theme::SUBINK });
@@ -785,10 +842,10 @@ fn page_appearance(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, act
         let mut v = st.sl[*idx];
         if st.ui.slider(c, 10 + k as u32, Rect::new(r.x + 150, r.y + r.h / 2 - 10, r.w - 210, 20), &mut v, col) && on {
             st.sl[*idx] = v;
-            let val = if *key == win::S_BLUR { v * 24 / 100 } else { v };
+            let val = if *key == win::S_BLUR { v * 40 / 100 } else { v };
             acts.push(Act::Set(*key, val));
         }
-        let shown = if *key == win::S_BLUR { format!("{} px", v * 24 / 100) } else { format!("{v}%") };
+        let shown = if *key == win::S_BLUR { format!("{} px", v * 40 / 100) } else { format!("{v}%") };
         value(c, r, &shown);
     }
     lay.note(c, "Window glass lets the wallpaper show through app backgrounds.");
@@ -869,14 +926,20 @@ fn page_sound(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &m
         }
     }
     switch_row(st, c, rows[1], "Mute", None, s, win::S_MUTE, true, acts);
-    label(c, rows[2], "Output device", Some(if can_play { "Intel High Definition Audio" } else { "No sound card was found" }));
+    let hw = process::hw_info();
+    let dev_name = hw.lines().find_map(|l| l.strip_prefix("audio=")).filter(|n| *n != "none").map(String::from);
+    let out_name = match (&dev_name, can_play) {
+        (Some(n), true) => n.clone(),
+        _ => String::from("No sound card was found"),
+    };
+    label(c, rows[2], "Output device", Some(out_name.as_str()));
     if can_play && small_button(&mut st.ui, c, rows[2].x + rows[2].w - 16, rows[2].y + 13, "Play test sound") {
         acts.push(Act::TestSound);
     }
 
     lay.heading(c, "Input");
     let rows = lay.group(c, &[56, 56]);
-    label(c, rows[0], "Microphone", Some(if can_rec { "Intel High Definition Audio input" } else { "No microphone was found" }));
+    label(c, rows[0], "Microphone", Some(if can_rec { "Headset jack (built-in mics need the DSP driver)" } else { "No microphone was found" }));
     if can_rec {
         let lbl = if st.mic_on { "Stop" } else { "Test microphone" };
         if small_button(&mut st.ui, c, rows[0].x + rows[0].w - 16, rows[0].y + 13, lbl) {
@@ -902,6 +965,19 @@ fn page_sound(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &m
             theme::TRACK
         };
         c.round(Rect::new(bx + k * sw, r.y + 22, sw - 3, 12), 3, col);
+    }
+
+    // what the driver found: this is what to photograph if sound is silent
+    let diag: Vec<String> = hw.lines().filter_map(|l| l.strip_prefix("audio_diag=")).map(String::from).collect();
+    if !diag.is_empty() {
+        lay.heading(c, "Details");
+        let heights: Vec<i32> = diag.iter().map(|_| 30).collect();
+        let rows = lay.group(c, &heights);
+        for (k, l) in diag.iter().enumerate() {
+            let r = rows[k];
+            c.text(&gui::ellipsize(l, 12, false, r.w - 32), r.x + 16, r.y + 8, 12, false, theme::SUBINK);
+        }
+        lay.note(c, "The laptop's built-in microphones are digital and sit behind the Smart Sound DSP.");
     }
 }
 
@@ -974,13 +1050,29 @@ fn page_desktop(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
         acts.push(Act::Set(win::S_MIN_EFFECT, i as u32));
     }
 
-    lay.heading(c, "Top bar");
+    lay.heading(c, "Dock hover effect");
     let r = lay.group(c, &[60])[0];
-    label(c, r, "Style", Some("Status icons, the active app and the clock"));
+    let seg = Rect::new(r.x + 16, r.y + 14, r.w - 32, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Magnify", "Lift", "Wave", "Spotlight", "None"], s.dock_hover.min(4) as usize) {
+        acts.push(Act::Set(win::S_DOCK_HOVER, i as u32));
+    }
+    lay.note(c, match s.dock_hover {
+        0 => "Icons grow smoothly near the pointer and make room for each other.",
+        1 => "The icon under the pointer rises out of the dock with a soft light.",
+        2 => "A gentle wave follows the pointer; nothing moves sideways.",
+        3 => "The icon under the pointer comes forward, the others step back.",
+        _ => "Icons stay still.",
+    });
+
+    lay.heading(c, "Top bar");
+    let rows = lay.group(c, &[60, 56]);
+    let r = rows[0];
+    label(c, r, "Style", None);
     let seg = Rect::new(r.x + r.w - 276, r.y + 14, 260, 32);
     if let Some(i) = segmented(&mut st.ui, c, seg, &["Full width", "Floating"], s.topbar.min(1) as usize) {
         acts.push(Act::Set(win::S_TOPBAR, i as u32));
     }
+    switch_row(st, c, rows[1], "Hover animation", Some("Highlights grow under the pointer, the mark magnifies"), s, win::S_BAR_HOVER, s.animations, acts);
 
     lay.heading(c, "Dock size");
     let r = lay.group(c, &[60])[0];
@@ -994,10 +1086,6 @@ fn page_desktop(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
     let rows = lay.group(c, &[56, 56]);
     switch_row(st, c, rows[0], "Animations", Some("Windows, panels and controls move smoothly"), s, win::S_ANIMATIONS, true, acts);
     switch_row(st, c, rows[1], "Shared-element transitions", Some("Icons grow into windows and fly between views"), s, win::S_TRANSITIONS, s.animations, acts);
-
-    lay.heading(c, "Clock");
-    let r = lay.group(c, &[56])[0];
-    switch_row(st, c, r, "24-hour time", Some("Off shows 1:30 PM instead of 13:30"), s, win::S_CLOCK_24H, true, acts);
 
     lay.heading(c, "Widgets");
     let r = lay.group(c, &[56])[0];
@@ -1077,6 +1165,109 @@ fn page_pointer(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
     }
 }
 
+fn page_keyboard(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
+    lay.heading(c, "Keyboard");
+    let r = lay.group(c, &[60])[0];
+    label(c, r, "Key repeat", Some("How fast a held key repeats"));
+    let seg = Rect::new(r.x + r.w - 296, r.y + 14, 280, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Slow", "Normal", "Fast"], s.key_repeat.min(2) as usize) {
+        acts.push(Act::Set(win::S_KEY_REPEAT, i as u32));
+    }
+    lay.note(c, "Applies to the built-in keyboard and to USB keyboards.");
+
+    lay.heading(c, "Trackpad");
+    let rows = lay.group(c, &[56, 56]);
+    switch_row(st, c, rows[0], "Tap to click", Some("A light tap clicks; two fingers right-click"), s, win::S_TAP_CLICK, true, acts);
+    switch_row(st, c, rows[1], "Natural scrolling", Some("Content follows your fingers"), s, win::S_NATURAL_SCROLL, true, acts);
+    lay.note(c, "Pointer speed is under Mouse & Pointer.");
+}
+
+fn page_datetime(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
+    lay.heading(c, "Now");
+    let r = lay.group(c, &[92])[0];
+    let t = process::time_now();
+    let (h, m, sec) = (t.hour, t.min, t.sec);
+    let clock = if s.clock_24h {
+        format!("{:02}:{:02}:{:02}", h, m, sec)
+    } else {
+        format!("{}:{:02}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, m, sec, if h < 12 { "AM" } else { "PM" })
+    };
+    c.text(&clock, r.x + 18, r.y + 16, 28, true, theme::INK);
+    c.text(&format!("{:04}-{:02}-{:02}", t.year, t.month, t.day), r.x + 18, r.y + 56, 13, false, theme::DIM);
+
+    lay.heading(c, "Format");
+    let rows = lay.group(c, &[56, 56, 56]);
+    switch_row(st, c, rows[0], "24-hour time", Some("Off shows 1:30 PM instead of 13:30"), s, win::S_CLOCK_24H, true, acts);
+    switch_row(st, c, rows[1], "Show seconds", Some("In the top bar clock"), s, win::S_SHOW_SECONDS, true, acts);
+    switch_row(st, c, rows[2], "Show the date", Some("Weekday and date next to the time in the top bar"), s, win::S_BAR_DATE, s.topbar == 0, acts);
+    lay.note(c, "The time comes from the computer's clock. Time zones are not supported yet.");
+}
+
+fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, _s: &Settings) {
+    // what is in the machine, from the hardware report
+    let mut wifi = None;
+    let mut wired = None;
+    for line in process::hw_info().lines() {
+        let Some(v) = line.strip_prefix("pci=") else { continue };
+        let f: Vec<&str> = v.split('|').collect();
+        if f.len() < 4 || !f[2].starts_with("02.") {
+            continue;
+        }
+        if f[2].starts_with("02.80") {
+            wifi = Some(String::from(f[3]));
+        } else if wired.is_none() {
+            wired = Some(String::from(f[3]));
+        }
+    }
+    lay.heading(c, "Wi-Fi");
+    let r = lay.group(c, &[64])[0];
+    c.icon(Icon::Wifi, r.x + 16, r.y + 20, 24, theme::DIM);
+    let wl = wifi.unwrap_or_else(|| String::from("No wireless card found"));
+    c.text(&gui::ellipsize(&wl, 14, false, r.w - 200), r.x + 52, r.y + 13, 14, false, theme::INK);
+    c.text("Not available: QuartzOS has no driver for it yet", r.x + 52, r.y + 34, 12, false, theme::DIM);
+
+    lay.heading(c, "Bluetooth");
+    let r = lay.group(c, &[64])[0];
+    c.icon(Icon::Bluetooth, r.x + 16, r.y + 20, 24, theme::DIM);
+    c.text("Bluetooth", r.x + 52, r.y + 13, 14, false, theme::INK);
+    c.text("Not available: no Bluetooth driver yet", r.x + 52, r.y + 34, 12, false, theme::DIM);
+
+    lay.heading(c, "Wired");
+    let r = lay.group(c, &[64])[0];
+    c.icon(Icon::Globe, r.x + 16, r.y + 20, 24, theme::DIM);
+    let wd = wired.unwrap_or_else(|| String::from("Ethernet or phone USB tethering"));
+    c.text(&gui::ellipsize(&wd, 14, false, r.w - 200), r.x + 52, r.y + 13, 14, false, theme::INK);
+    c.text("Not connected: networking is the next big piece of QuartzOS", r.x + 52, r.y + 34, 12, false, theme::DIM);
+    lay.note(c, "Internet through a phone's USB tethering comes first, Wi-Fi after it.");
+}
+
+fn page_access(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
+    lay.heading(c, "Vision");
+    let rows = lay.group(c, &[56, 56, 60]);
+    switch_row(st, c, rows[0], "Reduce transparency", Some("Solid panels and windows instead of glass"), s, win::S_REDUCE_TRANSPARENCY, true, acts);
+    switch_row(st, c, rows[1], "Bold text", Some("Heavier text everywhere"), s, win::S_BOLD_TEXT, true, acts);
+    let r = rows[2];
+    label(c, r, "Text size", None);
+    let seg = Rect::new(r.x + r.w - 316, r.y + 14, 300, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Small", "Default", "Large", "Larger"], s.text_size.min(3) as usize) {
+        acts.push(Act::Set(win::S_TEXT_SIZE, i as u32));
+    }
+
+    lay.heading(c, "Motion");
+    let r = lay.group(c, &[56])[0];
+    switch_row(st, c, r, "Reduce motion", Some("No sliding, growing or genie; things just appear"), s, K_REDUCE_MOTION, true, acts);
+
+    lay.heading(c, "Pointer");
+    let r = lay.group(c, &[56])[0];
+    let mut v = st.sl[6];
+    c.icon(Icon::Cursor, r.x + 16, r.y + 20, 16, theme::DIM);
+    c.icon(Icon::Cursor, r.x + r.w - 44, r.y + 12, 32, theme::DIM);
+    if st.ui.slider(c, 14, Rect::new(r.x + 50, r.y + r.h / 2 - 10, r.w - 110, 20), &mut v, s.accent) {
+        st.sl[6] = v;
+        acts.push(Act::Set(win::S_CURSOR_SIZE, 100 + v * 2));
+    }
+}
+
 fn page_lock(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
     lay.heading(c, "Automatic lock");
     let r = lay.group(c, &[60])[0];
@@ -1088,6 +1279,10 @@ fn page_lock(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mu
         acts.push(Act::Set(win::S_AUTO_LOCK, AUTO_LOCK[i].0));
     }
     lay.note(c, "Counted from the last time you used the keyboard or mouse.");
+
+    lay.heading(c, "On the lock screen");
+    let r = lay.group(c, &[56])[0];
+    switch_row(st, c, r, "Show notifications", Some("The newest three appear under the clock"), s, win::S_LOCK_NOTIFS, true, acts);
 
     lay.heading(c, "Now");
     let r = lay.group(c, &[56])[0];
@@ -1280,7 +1475,7 @@ fn size_str(b: usize) -> String {
 fn scan_pictures(st: &mut St) {
     st.scanned = true;
     let all = fs::list();
-    let mut pics: Vec<String> = all.iter().filter(|p| p.starts_with("wallpapers/") && imgcodec::is_image_name(p)).cloned().collect();
+    let mut pics: Vec<String> = all.iter().filter(|p| p.starts_with("wallpapers/") && *p != DEFAULT_WALL && imgcodec::is_image_name(p)).cloned().collect();
     pics.sort();
     let mut mine: Vec<String> = all
         .into_iter()

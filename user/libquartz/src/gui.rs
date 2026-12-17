@@ -245,8 +245,31 @@ pub fn dial_fine(pos: i32, div: i32) -> (i32, i32) {
     (ax + (bx - ax) * f / div, ay + (by - ay) * f / div)
 }
 
+/// Window background colours the desktop may turn into frosted glass (its
+/// `gfx::GLASS_KEYS`): BG, SIDEBAR, and two page greys.
+#[inline]
+pub fn is_glass_bg(c: Rgb) -> bool {
+    matches!(c & 0x00ff_ffff, 0xFAFAFC | 0xF3F4F7 | 0xF7F7F9 | 0xECEDF1)
+}
+
+/// A colour as stored in the window buffer: the top byte says how much of
+/// the pixel is window background (255 for the glass colours, 0 for
+/// everything else). Blending keeps it in proportion, so the desktop can
+/// swap exactly the background share of an anti-aliased text pixel for
+/// glass, without halos.
+#[inline]
+fn tagged(c: Rgb) -> u32 {
+    let c = c & 0x00ff_ffff;
+    if is_glass_bg(c) {
+        c | 0xff00_0000
+    } else {
+        c
+    }
+}
+
 #[inline]
 fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    let src = tagged(src);
     if a >= 255 {
         return src;
     }
@@ -255,7 +278,7 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
         let c = (src >> s) & 0xff;
         (c * a + d * (255 - a)) / 255
     };
-    ch(16) << 16 | ch(8) << 8 | ch(0)
+    ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
 /// Rounded-rect coverage (0..=255) for pixel (i, j) in a w x h box, radius r.
@@ -299,6 +322,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn clear(&mut self, c: Rgb) {
+        let c = tagged(c);
         self.px.iter_mut().for_each(|p| *p = c);
     }
 
@@ -338,6 +362,23 @@ impl<'a> Canvas<'a> {
                 let cov = corner_cov(i, j, r.w, r.h, rad);
                 if cov > 0 {
                     self.put(r.x + i, r.y + j, c, cov * a / 255);
+                }
+            }
+        }
+    }
+
+    /// Round off the corners of whatever is drawn in `r` (a picture, say) by
+    /// painting `bg` outside a rounded rect of `radius`, anti-aliased.
+    pub fn round_corners(&mut self, r: Rect, radius: i32, bg: Rgb) {
+        let rad = radius.min(r.w / 2).min(r.h / 2);
+        if rad <= 0 {
+            return;
+        }
+        for j in (0..rad).chain(r.h - rad..r.h) {
+            for i in (0..rad).chain(r.w - rad..r.w) {
+                let cov = corner_cov(i, j, r.w, r.h, rad);
+                if cov < 255 {
+                    self.put(r.x + i, r.y + j, bg, 255 - cov);
                 }
             }
         }
@@ -1054,7 +1095,57 @@ pub struct ContextMenu {
     opened_ms: u64,
 }
 
-const CM_ROW: i32 = 30;
+const CM_ROW: i32 = 32;
+
+/// The icon for a menu item, from its label, so every app's menus get
+/// icons without extra work.
+fn menu_icon(label: &str) -> Option<Icon> {
+    let l = label.trim().to_ascii_lowercase();
+    let starts = |p: &str| l.starts_with(p);
+    Some(if starts("open in viewer") || starts("view") || starts("preview") {
+        Icon::Eye
+    } else if starts("open in new tab") || starts("open") || starts("show") {
+        Icon::ArrowSquareOut
+    } else if starts("cut") {
+        Icon::Scissors
+    } else if starts("copy") || starts("duplicate") {
+        Icon::Copy
+    } else if starts("paste") {
+        Icon::Clipboard
+    } else if starts("rename") || starts("edit") {
+        Icon::Pencil
+    } else if starts("delete") || starts("remove") || starts("move to trash") {
+        Icon::Trash
+    } else if starts("new folder") {
+        Icon::FolderPlus
+    } else if starts("new") {
+        Icon::FilePlus
+    } else if starts("refresh") || starts("reload") {
+        Icon::Refresh
+    } else if starts("properties") || starts("info") || starts("get info") {
+        Icon::Info
+    } else if starts("play") {
+        Icon::Play
+    } else if starts("pause") {
+        Icon::Pause
+    } else if starts("set as wallpaper") || starts("wallpaper") {
+        Icon::Image
+    } else if starts("select") {
+        Icon::CheckSquare
+    } else if starts("download") || starts("save") {
+        Icon::Download
+    } else if starts("pin") {
+        Icon::PushPin
+    } else if starts("share") || starts("export") {
+        Icon::ArrowSquareOut
+    } else if starts("sort") {
+        Icon::List
+    } else if starts("close") {
+        Icon::X
+    } else {
+        return None;
+    })
+}
 const CM_SEP: i32 = 9;
 
 impl ContextMenu {
@@ -1089,9 +1180,9 @@ impl ContextMenu {
     }
 
     fn size(&self) -> (i32, i32) {
-        let w = self.items.iter().map(|(l, _, _)| text_width(l, 14, false)).max().unwrap_or(60) + 44;
+        let w = self.items.iter().map(|(l, _, _)| text_width(l, 14, false)).max().unwrap_or(60) + 72;
         let h = self.items.iter().map(|(_, id, _)| if *id == 0 { CM_SEP } else { CM_ROW }).sum::<i32>() + 12;
-        (w.max(160), h)
+        (w.max(190), h)
     }
 
     /// Draw (on top of everything) and return the id of a clicked item.
@@ -1121,7 +1212,10 @@ impl ContextMenu {
                 ui.hover_hand = true;
             }
             let col = if hot { theme::WHITE } else if *enabled { theme::INK } else { theme::DIM };
-            c.text(label, x + 18, yy + (CM_ROW - line_height(14)) / 2, 14, false, col);
+            if let Some(ic) = menu_icon(label) {
+                c.icon(ic, x + 16, yy + (CM_ROW - 18) / 2, 18, if hot { theme::WHITE } else if *enabled { theme::SUBINK } else { theme::DIM });
+            }
+            c.text(label, x + 44, yy + (CM_ROW - line_height(14)) / 2, 14, false, col);
             if let Some((rx, ry)) = self.release {
                 if *enabled && row.contains(rx, ry) {
                     picked = Some(*id);

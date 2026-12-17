@@ -156,8 +156,21 @@ struct App {
     s: St,
 }
 
+/// An item being dragged: where the press started, and whether it has
+/// moved far enough to be a drag (not a click).
+struct FileDrag {
+    path: String,
+    name: String,
+    is_dir: bool,
+    from: (i32, i32),
+    active: bool,
+}
+
 struct St {
     ui: Ui,
+    drag: Option<FileDrag>,
+    /// The folder the dragged item would land in this frame.
+    drop_to: Option<String>,
     panes: Vec<Pane>,
     active: usize,
     split: bool,
@@ -196,6 +209,8 @@ fn main(args: Args) -> i32 {
     win.set_resizable(620, 400);
     let st = St {
         ui: Ui::default(),
+        drag: None,
+        drop_to: None,
         panes: vec![Pane { tabs: vec![Tab::new(&start)], cur: 0 }],
         active: 0,
         split: false,
@@ -983,6 +998,12 @@ impl St {
             self.handle_key(k);
         }
         c.clear(CONTENT_BG);
+        self.drop_to = None;
+        if let Some(d) = &mut self.drag {
+            if !d.active && ((self.ui.mx - d.from.0).abs() > 6 || (self.ui.my - d.from.1).abs() > 6) && self.ui.down {
+                d.active = true;
+            }
+        }
         self.menu.begin(&mut self.ui);
         let modal = !matches!(self.modal, Modal::None);
         if modal {
@@ -999,12 +1020,80 @@ impl St {
         }
         self.status_bar(c);
         self.ui.region = None;
+        self.drag_ghost(c, accent);
         if modal {
             self.draw_modal(c, accent);
         }
         if let Some(id) = self.menu.draw(c, &mut self.ui, accent) {
             self.do_menu(id);
         }
+    }
+
+    fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    /// The dragged item under the pointer, and the drop when it is let go.
+    fn drag_ghost(&mut self, c: &mut Canvas, accent: Rgb) {
+        let Some(d) = &self.drag else { return };
+        if !self.ui.down {
+            // released: move (or copy, for read-only items) into the target
+            let d = self.drag.take().unwrap();
+            if d.active {
+                if let Some(dest) = self.drop_to.take() {
+                    self.drop_into(&d.path, &d.name, &dest);
+                }
+            }
+            return;
+        }
+        if !d.active {
+            return;
+        }
+        let (mx, my) = (self.ui.mx, self.ui.my);
+        let (ic, col) = if d.is_dir { (Icon::Folder, rgb(86, 156, 240)) } else { (Icon::FileText, rgb(120, 128, 140)) };
+        let name = gui::ellipsize(&d.name, 12, true, 150);
+        let tw = gui::text_width(&name, 12, true);
+        let r = Rect::new(mx + 10, my + 8, tw + 44, 30);
+        let saved = c.clip;
+        c.clip = Rect::new(0, 0, c.w, c.h);
+        c.shadow(r, 9);
+        c.round(r, 9, if self.drop_to.is_some() { accent } else { theme::CARD });
+        c.stroke(r, 9, if self.drop_to.is_some() { accent } else { theme::BORDER });
+        let fg = if self.drop_to.is_some() { theme::WHITE } else { theme::INK };
+        c.icon(ic, r.x + 8, r.y + 5, 20, if self.drop_to.is_some() { theme::WHITE } else { col });
+        c.text(&name, r.x + 34, r.y + 8, 12, true, fg);
+        if let Some(t) = &self.drop_to {
+            let label = format!("Move to {}", t.rsplit('/').next().unwrap_or(t));
+            let lw = gui::text_width(&label, 11, false);
+            c.round(Rect::new(r.x, r.y + r.h + 4, lw + 16, 20), 6, rgb(40, 42, 48));
+            c.text(&label, r.x + 8, r.y + r.h + 7, 11, false, theme::WHITE);
+        }
+        c.clip = saved;
+    }
+
+    /// Drop `src` into folder `dest`: a move inside home/, a copy otherwise.
+    fn drop_into(&mut self, src: &str, name: &str, dest: &str) {
+        if dest == src || dest.starts_with(&format!("{src}/")) {
+            return self.say(String::from("A folder can't go inside itself"));
+        }
+        if parent(src) == dest {
+            return;
+        }
+        if !dest.starts_with("home") {
+            return self.say(String::from("You can only drop items inside home/"));
+        }
+        let movable = fs::writable(src);
+        match copy_into(src, dest) {
+            Ok(_) => {
+                if movable {
+                    let _ = fs::delete(src);
+                }
+                let to = dest.rsplit('/').next().unwrap_or(dest);
+                self.say(format!("{} {name} to {to}", if movable { "Moved" } else { "Copied" }));
+            }
+            Err(e) => self.say(format!("Could not move {name}: {e}")),
+        }
+        self.reload_all();
     }
 
     fn sidebar(&mut self, c: &mut Canvas, accent: Rgb) {
@@ -1028,9 +1117,13 @@ impl St {
                 } else if self.ui.hovered(r) {
                     c.round_a(r, 8, 0, 12);
                 }
+                if self.dragging() && self.ui.hovered(r) && path.starts_with("home") {
+                    c.stroke(r, 8, accent);
+                    self.drop_to = Some(String::from(*path));
+                }
                 c.icon(*ic, r.x + 10, r.y + 6, 20, accent);
                 c.text(name, r.x + 40, r.y + 8, 14, sel, theme::INK);
-                if self.ui.clicked(r) {
+                if self.ui.clicked(r) && !self.dragging() {
                     go = Some(String::from(*path));
                 }
                 y += 34;
@@ -1343,11 +1436,29 @@ impl St {
                     c.text(kind_of(e), pane.x + pane.w * 76 / 100, r.y + 8, 13, false, theme::SUBINK);
                 }
             }
+            // pressing an item may start a drag; folders take drops
+            if self.ui.pressed(r) && self.drag.is_none() {
+                self.drag = Some(FileDrag { path: e.path.clone(), name: e.name.clone(), is_dir: e.is_dir, from: (self.ui.mx, self.ui.my), active: false });
+            }
+            let dragged_self = self.drag.as_ref().is_some_and(|d| d.path == e.path);
+            if self.dragging() && e.is_dir && !dragged_self && self.ui.hovered(r) {
+                c.stroke(r, 10, accent);
+                c.stroke(r.inset(1), 9, accent);
+                self.drop_to = Some(e.path.clone());
+            }
             // one click (or tap) opens; right-click or the arrow keys select
-            if self.ui.clicked(r) {
+            if self.ui.clicked(r) && !self.dragging() {
                 self.active = k;
                 self.panes[k].tab().sel = Some(i);
                 open = Some(e.clone());
+            }
+        }
+        // a drop on the empty part of a pane lands in that pane's folder
+        if self.dragging() && self.drop_to.is_none() && self.ui.hovered(pane) {
+            let here = self.panes[k].tab_ref().dir.clone();
+            if self.drag.as_ref().is_some_and(|d| parent(&d.path) != here) {
+                c.stroke(pane.inset(2), 10, accent);
+                self.drop_to = Some(here);
             }
         }
         // click on empty space clears the selection

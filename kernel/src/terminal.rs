@@ -24,7 +24,7 @@ use crate::{apic, bootfs, cpu, pmm, process, sched};
 
 type Rgb = (u8, u8, u8);
 
-const LINE_H: usize = 20;
+const LINE_H: usize = 21;
 const FONT: Size = Size::Size16;
 const SCROLLBACK: usize = 1000;
 const DEFAULT_FG: u8 = 16;
@@ -395,7 +395,7 @@ impl Terminal {
         if show_cursor && (now_ms / 500) % 2 == 0 && self.row >= start {
             let cx = x + self.col.min(self.cols.get()) * cw;
             let cy = y + (self.row - start) * LINE_H;
-            cv.fill_rect_blend(cx, cy + 1, cw.max(8), 17, accent, 200);
+            cv.fill_round(cx as i32, cy as i32 + 1, cw.max(8) as i32, 18, 3, accent, 215);
         }
     }
 }

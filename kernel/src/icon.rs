@@ -17,7 +17,7 @@ pub struct IconGlyph {
 include!(concat!(env!("OUT_DIR"), "/icon_gen.rs"));
 
 /// Icon ids — order MUST match the `PHOSPHOR` table in build.rs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Terminal = 0,
     Files = 1,
@@ -62,6 +62,47 @@ pub enum Icon {
     BellSlash = 40,
     SpeakerSlash = 41,
     MoonStars = 42,
+    Image = 43,
+    Grid = 44,
+    Display = 45,
+    NotePen = 46,
+    FolderLine = 47,
+    TerminalLine = 48,
+    Pulse = 49,
+    Desktop = 50,
+    InfoLine = 51,
+    LockLine = 52,
+    Square = 53,
+    Copy = 54,
+    Trash = 55,
+    FolderPlus = 56,
+    CalendarLine = 57,
+    Play = 58,
+    Pause = 59,
+    SkipFwd = 60,
+    SkipBack = 61,
+    UserCircle = 62,
+    Cpu = 63,
+    Drives = 64,
+    Memory = 65,
+    BatteryHigh = 66,
+    Microphone = 67,
+    CaretLeft = 68,
+    CaretRight = 69,
+    Lightning = 70,
+    Keyboard = 71,
+    ArrowUp = 72,
+    Plus = 73,
+    Warning = 74,
+    Globe = 75,
+    PaintBrush = 76,
+    Eye = 77,
+    WifiSlash = 78,
+    BluetoothSlash = 79,
+    CornersIn = 80,
+    CornersOut = 81,
+    MusicNote = 82,
+    CloudSun = 83,
 }
 
 fn nearest(set: &'static [IconGlyph], size: i32) -> &'static IconGlyph {

@@ -82,6 +82,11 @@ pub struct Digitizer {
     pub frames: u64,
 }
 
+/// Settings > Keyboard & Trackpad: a tap clicks; scrolling moves the content
+/// with the fingers (off: the other way round).
+pub static TAP_CLICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub static NATURAL_SCROLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 impl Digitizer {
     /// The digitizers in a report descriptor.
     pub fn find(d: &Desc) -> Vec<Digitizer> {
@@ -256,6 +261,7 @@ impl Digitizer {
     }
 
     fn pad(&mut self, now_c: &[Contact], button: bool, now: u64) {
+        use core::sync::atomic::Ordering::Relaxed;
         let n = now_c.len();
         let (sw, _sh) = mouse::bounds();
         if n > 0 && self.last.is_empty() {
@@ -325,7 +331,7 @@ impl Digitizer {
         if n == 0 && !self.last.is_empty() {
             let short = now.saturating_sub(self.touch_at) < 220;
             let still = self.travel < self.xmax / 30;
-            if short && still && !self.clicked && self.release_at.is_none() {
+            if short && still && !self.clicked && self.release_at.is_none() && TAP_CLICK.load(Relaxed) {
                 self.tap_button = if self.max_fingers >= 2 { 2 } else { 1 };
                 self.release_at = Some(now + 45);
             }
@@ -333,6 +339,7 @@ impl Digitizer {
         }
         self.last = now_c.to_vec();
         let buttons = self.held | self.tap_button;
+        let wheel = if NATURAL_SCROLL.load(Relaxed) { wheel } else { -wheel };
         mouse::move_by(dx, dy, buttons, wheel);
     }
 

@@ -39,9 +39,11 @@ pub enum Shape {
     ResizeV,
     ResizeNwse,
     ResizeNesw,
+    /// A paint brush for drawing apps.
+    Brush,
 }
 
-pub const SHAPES: [Shape; 7] = [Shape::Arrow, Shape::Hand, Shape::Text, Shape::ResizeH, Shape::ResizeV, Shape::ResizeNwse, Shape::ResizeNesw];
+pub const SHAPES: [Shape; 8] = [Shape::Arrow, Shape::Hand, Shape::Text, Shape::ResizeH, Shape::ResizeV, Shape::ResizeNwse, Shape::ResizeNesw, Shape::Brush];
 
 impl Shape {
     pub fn index(self) -> usize {
@@ -229,6 +231,27 @@ pub fn build(shape: Shape, theme: u32, accent: Rgb) -> Sprite {
                     if mask[y * size() + x] > 128 {
                         hot = (x as i32 + 1, y as i32);
                         break 'find;
+                    }
+                }
+            }
+            Sprite { rgba: compose(&mask, fill, outline), hot }
+        }
+        Shape::Brush => {
+            let mut tmp = vec![0u8; size() * size() * 4];
+            let o = (2.0 * f) as i32;
+            icon::stamp_rgba(&mut tmp, size(), size(), Icon::PaintBrush, o, o, (24.0 * f) as i32, (255, 255, 255));
+            let mask: Vec<u8> = (0..size() * size()).map(|i| tmp[i * 4 + 3]).collect();
+            // hot spot: the bristle tip, the most bottom-left solid pixel
+            let mut hot = (o, size() as i32 - o);
+            let mut best = i32::MIN;
+            for y in 0..size() {
+                for x in 0..size() {
+                    if mask[y * size() + x] > 140 {
+                        let score = y as i32 - x as i32;
+                        if score > best {
+                            best = score;
+                            hot = (x as i32, y as i32);
+                        }
                     }
                 }
             }

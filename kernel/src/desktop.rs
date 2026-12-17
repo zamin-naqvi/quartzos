@@ -56,22 +56,25 @@ const F_CLOCK: i32 = 64;
 const NAPPS: usize = 13;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 360;
-const CC_W: i32 = 340;
-const CC_H: i32 = 344;
+const CC_W: i32 = 360;
+const CC_H: i32 = 410;
+const CAL_W: i32 = 316;
+const CAL_H: i32 = 410;
 
 /// A rectangle (x, y, w, h).
 type R = (i32, i32, i32, i32);
 
 /// Where everything in the Control Centre sits (drawing and clicks share it).
 struct CcLayout {
-    /// Do Not Disturb, Night Light, Mute, Lock Screen.
-    tiles: [R; 4],
+    /// Wi-Fi, Bluetooth, Airplane Mode, Do Not Disturb, Night Light, Mute.
+    tiles: [R; 6],
     card: R,
     /// Slider tracks (hit boxes are the full row height).
     bright: R,
     vol: R,
     mute: R,
     settings: R,
+    lock: R,
     restart: R,
     power: R,
 }
@@ -79,22 +82,25 @@ struct CcLayout {
 fn cc_layout(x: i32, y: i32) -> CcLayout {
     let (pad, gap) = (14, 10);
     let tw = (CC_W - pad * 2 - gap) / 2;
-    let th = 60;
+    let th = 58;
     let t = |c: i32, r: i32| (x + pad + c * (tw + gap), y + pad + r * (th + gap), tw, th);
-    let cy = y + pad + 2 * th + gap + 12;
+    let cy = y + pad + 3 * th + 2 * gap + 12;
     let card = (x + pad, cy, CC_W - pad * 2, 124);
     let tx = x + pad + 52;
     let tw2 = CC_W - pad * 2 - 52 - 18;
     let fy = cy + card.3 + 12;
     let power = (x + CC_W - pad - 40, fy, 40, 40);
+    let restart = (power.0 - 8 - 40, fy, 40, 40);
+    let lock = (restart.0 - 8 - 40, fy, 40, 40);
     CcLayout {
-        tiles: [t(0, 0), t(1, 0), t(0, 1), t(1, 1)],
+        tiles: [t(0, 0), t(1, 0), t(0, 1), t(1, 1), t(0, 2), t(1, 2)],
         card,
         bright: (tx, cy + 30, tw2, 28),
         vol: (tx, cy + 84, tw2, 28),
         mute: (x + pad + 10, cy + 84, 30, 28),
-        settings: (x + pad, fy, 128, 40),
-        restart: (power.0 - 8 - 40, fy, 40, 40),
+        settings: (x + pad, fy, lock.0 - 8 - (x + pad), 40),
+        lock,
+        restart,
         power,
     }
 }
@@ -122,7 +128,7 @@ const PROGRAMS: [(usize, &str); 11] = [
 ];
 
 /// Names of the settings in `desktop.conf`.
-const PREF_KEYS: [(&str, u32); 26] = [
+const PREF_KEYS: [(&str, u32); 34] = [
     ("accent", win::S_ACCENT),
     ("animations", win::S_ANIMATIONS),
     ("transitions", win::S_TRANSITIONS),
@@ -149,6 +155,14 @@ const PREF_KEYS: [(&str, u32); 26] = [
     ("open_animation", win::S_OPEN_ANIM),
     ("top_bar", win::S_TOPBAR),
     ("minimize_effect", win::S_MIN_EFFECT),
+    ("dock_hover", win::S_DOCK_HOVER),
+    ("bar_hover", win::S_BAR_HOVER),
+    ("natural_scroll", win::S_NATURAL_SCROLL),
+    ("tap_to_click", win::S_TAP_CLICK),
+    ("key_repeat", win::S_KEY_REPEAT),
+    ("show_seconds", win::S_SHOW_SECONDS),
+    ("lock_notifications", win::S_LOCK_NOTIFS),
+    ("bar_date", win::S_BAR_DATE),
 ];
 
 /// The value of setting `key` in `s` (as sent with `SET_SETTING`).
@@ -180,7 +194,43 @@ fn setting_value(s: &win::Settings, key: u32) -> u32 {
         win::S_OPEN_ANIM => s.open_anim,
         win::S_TOPBAR => s.topbar,
         win::S_MIN_EFFECT => s.min_effect,
+        win::S_DOCK_HOVER => s.dock_hover,
+        win::S_BAR_HOVER => s.bar_hover,
+        win::S_NATURAL_SCROLL => s.natural_scroll,
+        win::S_TAP_CLICK => s.tap_click,
+        win::S_KEY_REPEAT => s.key_repeat,
+        win::S_SHOW_SECONDS => s.show_seconds,
+        win::S_LOCK_NOTIFS => s.lock_notifs,
+        win::S_BAR_DATE => s.bar_date,
         _ => 0,
+    }
+}
+
+/// An app's icon as (w, h, RGBA), for widgets.
+pub(crate) fn app_icon_rgba(app: usize) -> Option<(usize, usize, &'static [u8])> {
+    app_icon(app).map(|i| assets::APP_ICONS[i])
+}
+
+pub(crate) fn app_name(app: usize) -> &'static str {
+    APP_NAMES.get(app).copied().unwrap_or("App")
+}
+
+/// The QuartzOS mark (a faceted crystal) in one colour, `size` px square.
+fn draw_mark(cv: &mut Canvas, x: i32, y: i32, size: i32, c: Rgb, a: u8) {
+    let Some(&(px, cov)) = assets::MARKS.iter().min_by_key(|(p, _)| (*p as i32 - size).abs()) else { return };
+    let off = (size - px as i32) / 2;
+    for j in 0..px {
+        let yy = y + off + j as i32;
+        if yy < 0 {
+            continue;
+        }
+        for i in 0..px {
+            let v = cov[j * px + i];
+            let xx = x + off + i as i32;
+            if v > 0 && xx >= 0 {
+                cv.blend(xx as usize, yy as usize, c, (v as u32 * a as u32 / 255) as u8);
+            }
+        }
     }
 }
 
@@ -253,6 +303,39 @@ enum MenuAct {
     WidgetSize(usize),
     WidgetNext(usize),
     WidgetRemove(usize),
+    /// Open Settings at a page (Settings' own page names).
+    SettingsPage(&'static str),
+    ShowDesktop,
+    ToggleDnd,
+    ToggleNight,
+}
+
+/// The icon shown before a menu item.
+fn menu_icon(a: MenuAct) -> Icon {
+    match a {
+        MenuAct::Launch(0) => Icon::TerminalLine,
+        MenuAct::Launch(1) => Icon::FolderLine,
+        MenuAct::Launch(2) => Icon::Pulse,
+        MenuAct::Launch(3) => Icon::Gear,
+        MenuAct::Launch(4) => Icon::InfoLine,
+        MenuAct::Launch(7) => Icon::NotePen,
+        MenuAct::Launch(_) => Icon::Eye,
+        MenuAct::Minimize(_) => Icon::Minus,
+        MenuAct::Maximize(_) => Icon::CornersOut,
+        MenuAct::Close(_) => Icon::Close,
+        MenuAct::QuitApp(_) => Icon::Power,
+        MenuAct::Lock => Icon::LockLine,
+        MenuAct::EditWidgets => Icon::Grid,
+        MenuAct::WidgetSize(_) => Icon::CornersOut,
+        MenuAct::WidgetNext(_) => Icon::CaretRight,
+        MenuAct::WidgetRemove(_) => Icon::Trash,
+        MenuAct::SettingsPage("appearance") => Icon::Image,
+        MenuAct::SettingsPage("display") => Icon::Display,
+        MenuAct::SettingsPage(_) => Icon::Gear,
+        MenuAct::ShowDesktop => Icon::Desktop,
+        MenuAct::ToggleDnd => Icon::BellSlash,
+        MenuAct::ToggleNight => Icon::MoonStars,
+    }
 }
 
 /// A right-click menu.
@@ -263,7 +346,7 @@ struct Menu {
     items: Vec<(String, Option<MenuAct>)>, // None = separator
 }
 
-const MENU_ROW: i32 = 30;
+const MENU_ROW: i32 = 32;
 const MENU_SEP: i32 = 9;
 const EDGE: i32 = 6;
 const CORNER: i32 = 16;
@@ -442,6 +525,34 @@ struct Shell {
     open_anim: u32,
     topbar: u32,
     min_effect: u32,
+    dock_hover: u32,
+    bar_hover: u32,
+    natural_scroll: bool,
+    tap_click: bool,
+    key_repeat: u32,
+    show_seconds: bool,
+    lock_notifs: bool,
+    bar_date: bool,
+    /// Blur strength changed: rebuild the glass layer at this time (a slider
+    /// sends many values; only the last one is rendered).
+    blur_due: Option<u64>,
+    /// A dock icon was pressed: no previews for it until the pointer leaves.
+    preview_block: Option<usize>,
+    /// Calendar panel under the clock.
+    cal_open: bool,
+    cal_pos: f32,
+    /// Months away from today's month shown in the calendar panel.
+    cal_shift: i32,
+    /// Animated dock icon scale per slot (hover effects).
+    dock_scale: [f32; 12],
+    /// Animated hover highlight per top bar item.
+    bar_glow: [f32; 8],
+    /// The clock in the top bar (with seconds when chosen).
+    bar_time: String,
+    /// A hover effect (dock, top bar) is still easing.
+    fx_moving: bool,
+    /// Last idle-animation frame of the lock screen.
+    lock_frame: u64,
     /// Dock icon whose windows are being previewed.
     preview_app: Option<usize>,
     /// 0 built-in wallpaper, 1 the custom picture file.
@@ -527,13 +638,9 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             cv.present_diff();
             perf_ms += apic::now_ms() - t;
             perf_frames += 1;
-            // the diff may have painted over the cursor's old spot; clean it,
-            // then force a fresh cursor draw
-            if let Some((ox, oy)) = shell.cursor_prev {
-                cv.present_region(ox, oy, cursor::size() as i32, cursor::size() as i32);
-            }
+            // the diff may have painted over the pointer: draw it again
+            cv.cursor_after_present();
             shell.dirty = false;
-            shell.cursor_prev = None;
         }
         shell.present_cursor(&mut cv);
         if let Some((action, at)) = shell.power_go {
@@ -562,7 +669,7 @@ impl Shell {
             Win::new(cx - 320, 120, 640, 420),
             Win::new(cx - 270, 110, 540, 400),
             Win::new(cx - 300, 100, 600, 430),
-            Win::new(cx - 230, 120, 460, 360),
+            Win::new(cx - 250, 96, 500, 480),
             Win::new(cx - 170, 130, 340, 470),
             Win::new(cx - 210, 120, 420, 420),
             Win::new(cx - 210, 120, 420, 420), // Notes: program only
@@ -667,12 +774,30 @@ impl Shell {
             reduce_transparency: false,
             pointer_speed: 100,
             window_glass: 35,
-            blur_px: 12,
+            blur_px: 20,
             cursor_size: 100,
             launcher: 0,
             open_anim: 0,
             topbar: 0,
             min_effect: 0,
+            dock_hover: 0,
+            bar_hover: 1,
+            natural_scroll: true,
+            tap_click: true,
+            key_repeat: 1,
+            show_seconds: false,
+            lock_notifs: true,
+            bar_date: true,
+            blur_due: None,
+            preview_block: None,
+            cal_open: false,
+            cal_pos: 0.0,
+            cal_shift: 0,
+            dock_scale: [1.0; 12],
+            bar_glow: [0.0; 8],
+            bar_time: String::new(),
+            fx_moving: false,
+            lock_frame: 0,
             preview_app: None,
             wallpaper: 0,
             last_input: 0,
@@ -717,20 +842,15 @@ impl Shell {
     /// Repaint only the cursor: restore clean UI where it was, then blit it at the
     /// new position. Runs every loop; costs ~a few hundred pixels.
     fn present_cursor(&mut self, cv: &mut Canvas) {
-        let s = cursor::size() as i32;
-        let hot = self.sprite().hot;
-        let nx = self.mx - hot.0;
-        let ny = self.my - hot.1;
-        if let Some((ox, oy)) = self.cursor_prev {
-            if ox == nx && oy == ny && !self.cursor_force {
-                return;
-            }
-            cv.present_region(ox, oy, s, s);
+        // a new shape (or theme/size): hand the canvas the new sprite
+        let key = (self.cursor_shape.index(), cursor::size());
+        if self.cursor_force || self.cursor_prev != Some((key.0 as i32, key.1 as i32)) {
+            self.cursor_force = false;
+            self.cursor_prev = Some((key.0 as i32, key.1 as i32));
+            let spr = &self.cursors[key.0];
+            cv.set_cursor_sprite(&spr.rgba, cursor::size(), spr.hot);
         }
-        self.cursor_force = false;
-        let spr = &self.cursors[self.cursor_shape.index()];
-        cv.present_overlay(nx, ny, &spr.rgba, cursor::size(), cursor::size());
-        self.cursor_prev = Some((nx, ny));
+        cv.pump_cursor();
     }
 
     /// Choose the pointer shape for what is under it.
@@ -771,6 +891,7 @@ impl Shell {
                 return match e.cursor {
                     win::CURSOR_HAND => Hand,
                     win::CURSOR_TEXT => Text,
+                    win::CURSOR_BRUSH => Brush,
                     _ => Arrow,
                 };
             }
@@ -870,6 +991,14 @@ impl Shell {
             topbar: self.topbar,
             min_effect: self.min_effect,
             mute: self.mute,
+            dock_hover: self.dock_hover,
+            bar_hover: self.bar_hover,
+            natural_scroll: self.natural_scroll as u32,
+            tap_click: self.tap_click as u32,
+            key_repeat: self.key_repeat,
+            show_seconds: self.show_seconds as u32,
+            lock_notifs: self.lock_notifs as u32,
+            bar_date: self.bar_date as u32,
         }
     }
 
@@ -924,9 +1053,10 @@ impl Shell {
             win::S_MUTE => self.mute = v != 0,
             win::S_WINDOW_GLASS => self.window_glass = v.min(100),
             win::S_BLUR => {
-                self.blur_px = v.min(24);
+                self.blur_px = v.min(40);
                 crate::gfx::BLUR_RADIUS.store(self.blur_px, core::sync::atomic::Ordering::Relaxed);
-                self.load_wallpaper();
+                // rebuilt once the slider rests, not for every step
+                self.blur_due = Some(apic::now_ms() + 160);
             }
             win::S_CURSOR_SIZE => {
                 self.cursor_size = v.clamp(100, 300);
@@ -943,6 +1073,30 @@ impl Shell {
                 TOP_INSET.store(if self.topbar == 0 { 40 } else { 54 }, core::sync::atomic::Ordering::Relaxed);
             }
             win::S_MIN_EFFECT => self.min_effect = v.min(1),
+            win::S_DOCK_HOVER => self.dock_hover = v.min(4),
+            win::S_BAR_HOVER => self.bar_hover = v.min(1),
+            win::S_NATURAL_SCROLL => {
+                self.natural_scroll = v != 0;
+                crate::touch::NATURAL_SCROLL.store(v != 0, core::sync::atomic::Ordering::Relaxed);
+            }
+            win::S_TAP_CLICK => {
+                self.tap_click = v != 0;
+                crate::touch::TAP_CLICK.store(v != 0, core::sync::atomic::Ordering::Relaxed);
+            }
+            win::S_KEY_REPEAT => {
+                let v = v.min(2);
+                if v != self.key_repeat {
+                    self.key_repeat = v;
+                    crate::usbhid::REPEAT.store(v, core::sync::atomic::Ordering::Relaxed);
+                    kbd::set_repeat(v);
+                }
+            }
+            win::S_SHOW_SECONDS => {
+                self.show_seconds = v != 0;
+                self.last_rtc_s = u64::MAX;
+            }
+            win::S_LOCK_NOTIFS => self.lock_notifs = v != 0,
+            win::S_BAR_DATE => self.bar_date = v != 0,
             win::S_LOCK_NOW => self.lock_screen(),
             win::S_EDIT_WIDGETS => {
                 self.widgets.editing = true;
@@ -1365,11 +1519,13 @@ impl Shell {
         }
         self.last_rtc_s = s;
         let dt = rtc::now();
-        self.clock = if self.clock_24h {
-            format!("{:02}:{:02}", dt.hour, dt.min)
-        } else {
-            let h12 = if dt.hour % 12 == 0 { 12 } else { dt.hour % 12 };
-            format!("{}:{:02} {}", h12, dt.min, if dt.hour < 12 { "AM" } else { "PM" })
+        let h12 = if dt.hour % 12 == 0 { 12 } else { dt.hour % 12 };
+        let ampm = if dt.hour < 12 { "AM" } else { "PM" };
+        self.clock = if self.clock_24h { format!("{:02}:{:02}", dt.hour, dt.min) } else { format!("{}:{:02} {}", h12, dt.min, ampm) };
+        self.bar_time = match (self.show_seconds, self.clock_24h) {
+            (false, _) => self.clock.clone(),
+            (true, true) => format!("{:02}:{:02}:{:02}", dt.hour, dt.min, dt.sec),
+            (true, false) => format!("{}:{:02}:{:02} {}", h12, dt.min, dt.sec, ampm),
         };
         self.date = format!(
             "{} {} {}",
@@ -1477,8 +1633,8 @@ impl Shell {
     }
 
     fn open_menu(&mut self, x: i32, y: i32, items: Vec<(String, Option<MenuAct>)>) {
-        let w = items.iter().map(|(t, _)| font::measure(t, F_BODY, false)).max().unwrap_or(80) + 40;
-        let w = w.max(170);
+        let w = items.iter().map(|(t, _)| font::measure(t, F_MENU, false)).max().unwrap_or(80) + 70;
+        let w = w.max(200);
         let h: i32 = items.iter().map(|(_, a)| if a.is_some() { MENU_ROW } else { MENU_SEP }).sum::<i32>() + 12;
         let x = x.min(self.w - w - 6).max(6);
         let y = if y + h > self.h - 6 { (y - h).max(6) } else { y };
@@ -1551,6 +1707,24 @@ impl Shell {
                     self.widgets.save();
                 }
             }
+            MenuAct::SettingsPage(page) => {
+                if self.app_windows(3).is_empty() {
+                    if let Ok(pid) = crate::process::spawn("bin/settings", &[page.as_bytes()], None, 0) {
+                        self.launches.push((pid, 3));
+                    }
+                } else {
+                    self.launch_or_focus(3);
+                }
+            }
+            MenuAct::ShowDesktop => {
+                for i in 0..self.wins.len() {
+                    if self.wins[i].open {
+                        self.wins[i].min = true;
+                    }
+                }
+            }
+            MenuAct::ToggleDnd => self.dnd = !self.dnd,
+            MenuAct::ToggleNight => self.night = !self.night,
         }
         self.dirty = true;
     }
@@ -1617,16 +1791,27 @@ impl Shell {
             self.open_menu(mx, my, items);
             return;
         }
-        let items = vec![
+        let any_open = (0..self.wins.len()).any(|i| self.wins[i].open && !self.wins[i].min);
+        let mut items = vec![
+            (String::from("Change Wallpaper..."), Some(MenuAct::SettingsPage("appearance"))),
             (String::from("Edit Widgets"), Some(MenuAct::EditWidgets)),
+            (String::from("Display Settings..."), Some(MenuAct::SettingsPage("display"))),
             (String::new(), None),
+            (String::from("New Note"), Some(MenuAct::Launch(7))),
             (String::from("Open Files"), Some(MenuAct::Launch(1))),
             (String::from("Open Terminal"), Some(MenuAct::Launch(0))),
-            (String::from("New Note"), Some(MenuAct::Launch(7))),
+            (String::from("Task Manager"), Some(MenuAct::Launch(2))),
             (String::new(), None),
-            (String::from("Settings"), Some(MenuAct::Launch(3))),
-            (String::from("Lock Screen"), Some(MenuAct::Lock)),
         ];
+        if any_open {
+            items.push((String::from("Show Desktop"), Some(MenuAct::ShowDesktop)));
+        }
+        items.push((String::from(if self.dnd { "Turn Off Do Not Disturb" } else { "Do Not Disturb" }), Some(MenuAct::ToggleDnd)));
+        items.push((String::from(if self.night { "Turn Off Night Light" } else { "Night Light" }), Some(MenuAct::ToggleNight)));
+        items.push((String::new(), None));
+        items.push((String::from("Settings"), Some(MenuAct::Launch(3))));
+        items.push((String::from("About QuartzOS"), Some(MenuAct::Launch(4))));
+        items.push((String::from("Lock Screen"), Some(MenuAct::Lock)));
         self.open_menu(mx, my, items);
     }
 
@@ -1646,9 +1831,13 @@ impl Shell {
             }
             let hot = hover == Some(k);
             if hot {
-                cv.fill_round(m.x + 6, y, m.w - 12, MENU_ROW, 6, self.accent, 255);
+                cv.fill_round(m.x + 6, y + 1, m.w - 12, MENU_ROW - 2, 7, self.accent, 255);
             }
-            font::draw(cv, label, m.x + 18, y + 7, if hot { WHITE } else { INK }, F_BODY, false);
+            let fg = if hot { WHITE } else { INK };
+            if let Some(act) = a {
+                icon::draw(cv, menu_icon(*act), m.x + 16, y + (MENU_ROW - 18) / 2, 18, if hot { WHITE } else { SUBINK });
+            }
+            font::draw(cv, &ellipsize(label, F_MENU, false, m.w - 60), m.x + 44, y + (MENU_ROW - 16) / 2, fg, F_MENU, false);
             y += MENU_ROW;
         }
     }
@@ -1723,15 +1912,19 @@ impl Shell {
         }
         // Repaint for the clock only when the visible text changes (once a
         // minute), unless the Clock app is showing seconds.
-        let (c0, d0) = (self.clock.clone(), self.date.clone());
+        let (c0, d0, b0) = (self.clock.clone(), self.date.clone(), self.bar_time.clone());
         let tick = {
             let before = self.last_rtc_s;
             self.refresh_clock(now);
             before != self.last_rtc_s
         };
         let clock_app_visible = self.wins[6].open && !self.wins[6].min;
-        if self.clock != c0 || self.date != d0 || (tick && clock_app_visible) {
+        if self.clock != c0 || self.date != d0 || self.bar_time != b0 || (tick && clock_app_visible) {
             self.dirty = true;
+        }
+        if self.blur_due.is_some_and(|t| now >= t) {
+            self.blur_due = None;
+            self.load_wallpaper();
         }
         let (mx, my) = mouse::position();
         self.mx = mx;
@@ -1780,6 +1973,10 @@ impl Shell {
                 .map(|l| alloc::format!("{l}\n"))
                 .collect();
             let _ = crate::memfs::write("home/hardware.log", hw.as_bytes(), false);
+        }
+        if self.locked && self.animations && self.lock_anim.is_none() && now.wrapping_sub(self.lock_frame) >= 33 {
+            self.lock_frame = now;
+            self.dirty = true;
         }
         // lock/unlock animation: repaint every frame until it ends
         if let Some((locking, t0)) = self.lock_anim {
@@ -1877,7 +2074,7 @@ impl Shell {
         let ext_focus = top.and_then(|t| self.ext[t].as_ref().map(|e| (e.client, e.id)));
         while let Some(c) = kbd::pop_char() {
             self.last_input = now;
-            if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open || self.widgets.editing) {
+            if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open || self.cal_open || self.widgets.editing) {
                 // Esc closes the desktop's own overlays first
                 if self.widgets.editing && self.menu.is_none() {
                     self.widgets.editing = false;
@@ -1887,6 +2084,7 @@ impl Shell {
                 self.lib_open = false;
                 self.cc_open = false;
                 self.notif_open = false;
+                self.cal_open = false;
                 self.dirty = true;
                 continue;
             }
@@ -2029,9 +2227,17 @@ impl Shell {
 
         // dock window previews: open while over the icon or the cards
         let over_icon = dock_hit(mx, my, self.w, self.h).filter(|&a| !self.app_windows(a).is_empty());
-        let keep = self.preview_zone().is_some_and(|z| inside(mx, my, z.0, z.1, z.2, z.3));
+        // pressing an icon (to open, focus or minimize) hides its previews
+        // until the pointer leaves it
+        if down && over_icon.is_some() {
+            self.preview_block = over_icon;
+        } else if over_icon != self.preview_block {
+            self.preview_block = None;
+        }
+        let over_icon = over_icon.filter(|a| self.preview_block != Some(*a));
+        let keep = self.preview_zone().is_some_and(|z| inside(mx, my, z.0, z.1, z.2, z.3)) && self.preview_block.is_none();
         let next = if over_icon.is_some() { over_icon } else if keep { self.preview_app } else { None };
-        if next != self.preview_app || (next.is_some() && down) {
+        if next != self.preview_app {
             self.preview_app = next;
             self.dirty = true;
         }
@@ -2074,7 +2280,10 @@ impl Shell {
     fn springs_moving(&self) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() < 0.004;
         let open_t = |o: bool| if o { 1.0 } else { 0.0 };
-        if !near(self.notif_pos, open_t(self.notif_open)) || !near(self.cc_pos, open_t(self.cc_open)) || !near(self.lib_pos, open_t(self.lib_open)) {
+        if !near(self.notif_pos, open_t(self.notif_open)) || !near(self.cc_pos, open_t(self.cc_open)) || !near(self.lib_pos, open_t(self.lib_open)) || !near(self.cal_pos, open_t(self.cal_open)) {
+            return true;
+        }
+        if self.fx_moving {
             return true;
         }
         if !self.ripples.is_empty() {
@@ -2127,8 +2336,21 @@ impl Shell {
         if self.cc_open {
             let (cx, cy) = self.cc_origin();
             let l = cc_layout(cx, cy);
-            let rs = [l.tiles[0], l.tiles[1], l.tiles[2], l.tiles[3], l.mute, l.settings, l.restart, l.power];
+            let rs = [l.tiles[0], l.tiles[1], l.tiles[2], l.tiles[3], l.tiles[4], l.tiles[5], l.mute, l.settings, l.lock, l.restart, l.power];
             s = s.wrapping_mul(131) ^ (0xD000 + rs.iter().position(|&r| on(r)).map_or(99, |k| k as u64));
+        }
+        if self.cal_open {
+            let (_, prev, next, open) = self.cal_layout();
+            let k = [prev, next, open].iter().position(|&r| on(r)).map_or(9, |k| k as u64);
+            // day cells highlight under the pointer
+            s = s.wrapping_mul(131) ^ (0x6000 + k) ^ ((self.mx / 20) as u64) << 32 ^ ((self.my / 20) as u64) << 44;
+        }
+        for w in &self.widgets.list {
+            if w.kind == crate::widgets::Kind::Shortcuts {
+                if let Some(k) = crate::widgets::shortcut_tiles(w).iter().position(|(_, r)| inside(self.mx, self.my, r.0 - 4, r.1 - 4, r.2 + 8, r.3 + 16)) {
+                    s = s.wrapping_mul(131) ^ (0x5000 + k as u64);
+                }
+            }
         }
         if self.notif_open {
             let (_, clear, cards) = self.notif_layout();
@@ -2137,8 +2359,10 @@ impl Shell {
             s = s.wrapping_mul(131) ^ (0xE000 + k * 4 + c * 2 + on(clear) as u64);
         }
         if self.preview_app.is_some() {
-            let k = self.dock_previews().iter().position(|(_, r)| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(9, |k| k as u64);
-            s = s.wrapping_mul(131) ^ (0xF000 + k + self.preview_app.unwrap_or(0) as u64 * 16);
+            let cards = self.dock_previews();
+            let k = cards.iter().position(|(_, r)| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(9, |k| k as u64);
+            let b = cards.iter().flat_map(|(_, r)| preview_buttons(*r)).position(|r| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(31, |k| k as u64);
+            s = s.wrapping_mul(131) ^ (0xF000 + k + self.preview_app.unwrap_or(0) as u64 * 16) ^ (b << 24);
         }
         if self.widgets.editing {
             let (tiles, done, _) = self.widgets.gallery_layout(self.w, self.dock_top());
@@ -2155,8 +2379,82 @@ impl Shell {
         s
     }
 
+    /// Ease the dock hover effect and the top bar highlights toward where
+    /// the pointer is; sets `fx_moving` while anything is still moving.
+    fn tick_hover_fx(&mut self, dt: u64) {
+        let anim = self.animations;
+        let mut moving = false;
+        // top bar
+        let hovered = self.bar_items().iter().position(|(r, b)| *b != Bar::AppName && inside(self.mx, self.my, r.0, r.1, r.2, r.3));
+        let kb = ease_keep(dt, 0.62);
+        for k in 0..self.bar_glow.len() {
+            let t = if hovered == Some(k) && !self.locked { 1.0 } else { 0.0 };
+            let c = &mut self.bar_glow[k];
+            *c = if anim { *c + (t - *c) * kb } else { t };
+            if (t - *c).abs() < 0.01 {
+                *c = t;
+            }
+            moving |= *c != t;
+        }
+        // dock
+        let (p, slots) = launcher_layout(self.w, self.h);
+        let style = launcher();
+        let vertical = matches!(style, L_RAIL_LEFT | L_RAIL_RIGHT);
+        let near = !self.locked && !self.lib_open && self.menu.is_none() && inside(self.mx, self.my, p.0 - 24, p.1 - 36, p.2 + 48, p.3 + 72);
+        let hov = dock_hit(self.mx, self.my, self.w, self.h);
+        let kd = ease_keep(dt, 0.58);
+        for (k, (app, r)) in slots.iter().enumerate().take(self.dock_scale.len()) {
+            let c = if vertical { r.1 + r.3 / 2 } else { r.0 + r.2 / 2 };
+            let m = if vertical { self.my } else { self.mx };
+            let d = (m - c) as f32 / r.2.max(1) as f32;
+            let bell = |reach: f32| {
+                let x = d / reach;
+                if x.abs() >= 1.0 {
+                    0.0
+                } else {
+                    let q = 1.0 - x * x;
+                    q * q
+                }
+            };
+            let t = if !near || matches!(style, L_WORKBENCH | L_SHELF) {
+                1.0
+            } else {
+                match self.dock_hover {
+                    0 => 1.0 + 0.5 * bell(2.6),
+                    1 => {
+                        if hov == Some(*app) {
+                            1.1
+                        } else {
+                            1.0
+                        }
+                    }
+                    2 => 1.0 + 0.3 * bell(1.7),
+                    3 => {
+                        if hov == Some(*app) {
+                            1.22
+                        } else if hov.is_some() {
+                            0.9
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => 1.0,
+                }
+            };
+            let cur = &mut self.dock_scale[k];
+            *cur = if anim { *cur + (t - *cur) * kd } else { t };
+            if (t - *cur).abs() < 0.003 {
+                *cur = t;
+            }
+            moving |= *cur != t;
+        }
+        self.fx_moving = moving;
+    }
+
     fn tick_springs(&mut self, dt: u64) {
         let anim = self.animations;
+        // the genie pours more slowly than other window motion
+        let kg = ease_keep(dt, 0.84);
         // Time-based easing: the same fraction of the distance per 16 ms, so
         // a slow frame moves things further instead of slowing them down.
         let k = ease_k(dt);
@@ -2175,6 +2473,8 @@ impl Shell {
         ease(&mut self.notif_pos, if self.notif_open { 1.0 } else { 0.0 });
         ease(&mut self.cc_pos, if self.cc_open { 1.0 } else { 0.0 });
         ease(&mut self.lib_pos, if self.lib_open { 1.0 } else { 0.0 });
+        ease(&mut self.cal_pos, if self.cal_open { 1.0 } else { 0.0 });
+        self.tick_hover_fx(dt);
 
         let ev = |c: f32, t: f32| {
             if !anim {
@@ -2197,10 +2497,25 @@ impl Shell {
                 wn.prev_min = wn.min;
                 wn.genie = true;
             }
-            wn.ax = ev(wn.ax, tx);
-            wn.ay = ev(wn.ay, ty);
-            wn.aw = ev(wn.aw, tw);
-            wn.ah = ev(wn.ah, th);
+            if wn.genie && anim && self.min_effect == 0 {
+                let g = |c: f32, t: f32| {
+                    let n = c + (t - c) * kg;
+                    if (t - n).abs() < 0.4 {
+                        t
+                    } else {
+                        n
+                    }
+                };
+                wn.ax = g(wn.ax, tx);
+                wn.ay = g(wn.ay, ty);
+                wn.aw = g(wn.aw, tw);
+                wn.ah = g(wn.ah, th);
+            } else {
+                wn.ax = ev(wn.ax, tx);
+                wn.ay = ev(wn.ay, ty);
+                wn.aw = ev(wn.aw, tw);
+                wn.ah = ev(wn.ah, th);
+            }
             if wn.genie && (wn.ax - tx).abs() < 0.5 && (wn.ay - ty).abs() < 0.5 && (wn.aw - tw).abs() < 0.5 && (wn.ah - th).abs() < 0.5 {
                 wn.genie = false;
             }
@@ -2252,14 +2567,24 @@ impl Shell {
                     self.lib_open = !self.lib_open;
                     self.cc_open = false;
                     self.notif_open = false;
+                    self.cal_open = false;
                 }
                 Bar::Status => {
                     self.cc_open = !self.cc_open;
                     self.notif_open = false;
+                    self.cal_open = false;
                 }
-                Bar::Bell | Bar::Clock => {
+                Bar::Bell => {
                     self.notif_open = !self.notif_open;
                     self.cc_open = false;
+                    self.cal_open = false;
+                }
+                Bar::Clock => {
+                    // the date and time open the calendar
+                    self.cal_open = !self.cal_open;
+                    self.cal_shift = 0;
+                    self.cc_open = false;
+                    self.notif_open = false;
                 }
                 Bar::AppName => {}
             }
@@ -2267,6 +2592,24 @@ impl Shell {
         }
         // the empty part of the full bar swallows clicks too
         if self.topbar == 0 && my < 32 {
+            return;
+        }
+
+        if self.cal_open {
+            let (panel, prev, next, open) = self.cal_layout();
+            let on = |r: R| inside(mx, my, r.0, r.1, r.2, r.3);
+            if on(panel) {
+                if on(prev) {
+                    self.cal_shift -= 1;
+                } else if on(next) {
+                    self.cal_shift += 1;
+                } else if on(open) {
+                    self.cal_open = false;
+                    self.launch_or_focus(8);
+                }
+                return;
+            }
+            self.cal_open = false;
             return;
         }
 
@@ -2348,10 +2691,28 @@ impl Shell {
             }
         }
 
-        if let Some(&(i, _)) = self.dock_previews().iter().find(|(_, r)| inside(mx, my, r.0, r.1, r.2, r.3)) {
-            self.wins[i].min = false;
-            raise(&mut self.z, i);
-            self.preview_app = None;
+        if let Some(&(i, r)) = self.dock_previews().iter().find(|(_, r)| inside(mx, my, r.0, r.1, r.2, r.3)) {
+            let b = preview_buttons(r);
+            let on = |q: R| inside(mx, my, q.0, q.1, q.2, q.3);
+            if on(b[2]) {
+                self.run_menu(MenuAct::Close(i));
+            } else if on(b[1]) {
+                self.wins[i].min = false;
+                raise(&mut self.z, i);
+                if self.resizable(i) {
+                    self.toggle_max(i);
+                }
+                self.preview_app = None;
+            } else if on(b[0]) {
+                self.wins[i].min = !self.wins[i].min;
+                if !self.wins[i].min {
+                    raise(&mut self.z, i);
+                }
+            } else {
+                self.wins[i].min = false;
+                raise(&mut self.z, i);
+                self.preview_app = None;
+            }
             return;
         }
         // the launcher is drawn above windows, so it takes clicks first
@@ -2479,6 +2840,10 @@ impl Shell {
             let w = self.widgets.list[i];
             if self.widgets.editing {
                 self.widgets.drag = Some((i, mx - w.x, my - w.y));
+            } else if w.kind == crate::widgets::Kind::Shortcuts {
+                if let Some((app, r)) = crate::widgets::shortcut_tiles(&w).into_iter().find(|(_, r)| inside(mx, my, r.0 - 4, r.1 - 4, r.2 + 8, r.3 + 16)) {
+                    self.launch(app, Some(r));
+                }
             } else if w.kind == crate::widgets::Kind::Notes {
                 match crate::widgets::note_path(&w) {
                     Some(p) => {
@@ -2705,13 +3070,20 @@ impl Shell {
         for (i, t) in l.tiles.iter().enumerate() {
             if hit(*t) {
                 match i {
-                    0 => self.dnd = !self.dnd,
-                    1 => self.night = !self.night,
-                    2 => self.mute = !self.mute,
-                    _ => self.apply_setting(win::S_LOCK_NOW, 1),
+                    0 => self.notify("Wi-Fi", "QuartzOS has no driver for this wireless card yet"),
+                    1 => self.notify("Bluetooth", "QuartzOS has no Bluetooth driver yet"),
+                    2 => self.airplane = !self.airplane,
+                    3 => self.dnd = !self.dnd,
+                    4 => self.night = !self.night,
+                    _ => self.mute = !self.mute,
                 }
                 return;
             }
+        }
+        if hit(l.lock) {
+            self.cc_open = false;
+            self.apply_setting(win::S_LOCK_NOW, 1);
+            return;
         }
         if hit(l.mute) {
             self.mute = !self.mute;
@@ -2783,6 +3155,99 @@ impl Shell {
         cv.stroke_round(x + 1, y + 1, w - 2, h - 2, r - 1, WHITE, 120, 1.0);
     }
 
+    /// The calendar panel under the clock: (panel, previous month, next
+    /// month, "Open Calendar").
+    fn cal_layout(&self) -> (R, R, R, R) {
+        let x = self.w - CAL_W - 12 + ((1.0 - self.cal_pos) * (CAL_W + 24) as f32) as i32;
+        let y = top() - 2;
+        let panel = (x, y, CAL_W, CAL_H);
+        let prev = (x + CAL_W - 78, y + 14, 30, 30);
+        let next = (x + CAL_W - 44, y + 14, 30, 30);
+        let open = (x + 14, y + CAL_H - 46, CAL_W - 28, 32);
+        (panel, prev, next, open)
+    }
+
+    /// The month the calendar panel shows: (year, month 1..=12).
+    fn cal_month(&self) -> (i64, i64) {
+        let t = rtc::now();
+        let m = t.year as i64 * 12 + t.month as i64 - 1 + self.cal_shift as i64;
+        (m.div_euclid(12), m.rem_euclid(12) + 1)
+    }
+
+    fn draw_cal(&self, cv: &mut Canvas) {
+        use crate::widgets::{days_from_civil, days_in, short_day, upcoming, MONTHS};
+        let ((x, y, w, h), prev, next, open) = self.cal_layout();
+        self.panel(cv, x, y, w, h, 18);
+        let t = rtc::now();
+        let (yy, mm) = self.cal_month();
+        let title = format!("{} {}", MONTHS[(mm - 1) as usize], yy);
+        font::draw(cv, &title, x + 18, y + 19, INK, F_HEAD, true);
+        for (r, ic) in [(prev, Icon::CaretLeft), (next, Icon::CaretRight)] {
+            if inside(self.mx, self.my, r.0, r.1, r.2, r.3) {
+                cv.fill_round(r.0, r.1, r.2, r.3, 9, (0, 0, 0), 20);
+            }
+            icon::draw(cv, ic, r.0 + 6, r.1 + 6, 18, SUBINK);
+        }
+        let gx = x + 14;
+        let cw = (w - 28) / 7;
+        let gy = y + 60;
+        for (i, l) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
+            font::draw_centered(cv, l, gx + i as i32 * cw, gy, cw, DIM, 12, true);
+        }
+        let first = days_from_civil(yy, mm, 1);
+        let start = ((first + 4).rem_euclid(7) + 6) % 7; // Monday first
+        let n = days_in(yy, mm);
+        let today = days_from_civil(t.year as i64, t.month as i64, t.day as i64);
+        let events = upcoming(first.min(today), 64);
+        let ch = 34;
+        for d in 1..=n {
+            let cell = start + d - 1;
+            let (cx, cy) = (gx + (cell % 7) as i32 * cw, gy + 22 + (cell / 7) as i32 * ch);
+            let day = first + d - 1;
+            let is_today = day == today;
+            if is_today {
+                cv.fill_circle(cx + cw / 2, cy + ch / 2 - 1, 14, self.accent);
+            } else if inside(self.mx, self.my, cx, cy, cw, ch) {
+                cv.fill_circle(cx + cw / 2, cy + ch / 2 - 1, 14, (0, 0, 0));
+                cv.fill_circle(cx + cw / 2, cy + ch / 2 - 1, 13, (238, 239, 243));
+            }
+            let fg = if is_today {
+                WHITE
+            } else if cell % 7 >= 5 {
+                SUBINK
+            } else {
+                INK
+            };
+            font::draw_centered(cv, &format!("{d}"), cx, cy + (ch - 18) / 2 - 1, cw, fg, F_MENU, is_today);
+            if events.iter().any(|e| e.day == day) {
+                cv.fill_circle(cx + cw / 2, cy + ch - 5, 2, if is_today { WHITE } else { self.accent });
+            }
+        }
+        // what is coming up
+        let ey = gy + 22 + 6 * ch + 4;
+        cv.fill_rect((x + 16) as usize, ey as usize, (w - 32) as usize, 1, (0, 0, 0));
+        cv.fill_rect_blend((x + 16) as usize, ey as usize, (w - 32) as usize, 1, (244, 245, 248), 220);
+        font::draw(cv, "Up next", x + 18, ey + 10, SUBINK, 12, true);
+        let soon: Vec<_> = upcoming(today, 2);
+        if soon.is_empty() {
+            font::draw(cv, "Nothing planned", x + 18, ey + 30, DIM, F_SMALL, false);
+        }
+        for (k, e) in soon.iter().enumerate() {
+            let ry = ey + 28 + k as i32 * 22;
+            cv.fill_round(x + 18, ry + 2, 3, 14, 1, self.accent, 255);
+            let when = match e.minute {
+                Some(m) => format!("{} {}:{:02}", short_day(e.day, today), m / 60, m % 60),
+                None => String::from(short_day(e.day, today)),
+            };
+            let ww = font::measure(&when, F_SMALL, false);
+            font::draw(cv, &when, x + 28, ry, DIM, F_SMALL, false);
+            font::draw(cv, &ellipsize(&e.title, F_SMALL, true, w - 60 - ww), x + 36 + ww, ry, INK, F_SMALL, true);
+        }
+        let on = inside(self.mx, self.my, open.0, open.1, open.2, open.3);
+        cv.fill_round(open.0, open.1, open.2, open.3, 10, (0, 0, 0), if on { 26 } else { 12 });
+        font::draw_centered(cv, "Open Calendar", open.0, open.1 + 8, open.2, INK, F_SMALL, true);
+    }
+
     /// The top bar's clickable parts, left to right.
     fn bar_items(&self) -> Vec<(R, Bar)> {
         let name = self.z.last().map(|&t| self.title(t)).unwrap_or("Desktop");
@@ -2802,10 +3267,10 @@ impl Shell {
 
     /// The clock text in the bar: weekday, date and time.
     fn bar_clock(&self) -> String {
-        if self.topbar == 0 {
-            format!("{}   {}", self.date, self.clock)
+        if self.topbar == 0 && self.bar_date {
+            format!("{}   {}", self.date, self.bar_time)
         } else {
-            self.clock.clone()
+            self.bar_time.clone()
         }
     }
 
@@ -2839,20 +3304,27 @@ impl Shell {
             return;
         }
 
+        cv.pump_cursor();
         self.widgets.draw(cv, &self.blur, self.accent, now, self.mx, self.my);
+        cv.pump_cursor();
         for &app in &self.z {
             self.draw_window(cv, app, self.z.last() == Some(&app), now);
+            cv.pump_cursor();
         }
         if self.widgets.editing {
             self.widgets.draw_gallery(cv, &self.blur, self.accent, self.w, self.dock_top(), self.mx, self.my);
         }
         self.draw_dock(cv, (cover * 130.0) as i32);
+        cv.pump_cursor();
         self.draw_pills(cv);
         if self.cc_pos > 0.01 {
             self.draw_cc(cv);
         }
         if self.notif_pos > 0.01 {
             self.draw_notifs(cv);
+        }
+        if self.cal_pos > 0.01 {
+            self.draw_cal(cv);
         }
         self.draw_toast(cv, now);
         if self.lib_pos > 0.01 {
@@ -2959,35 +3431,85 @@ impl Shell {
     }
 
     /// The lock sheet, moved `dy` px vertically (0 = covering the screen).
+    /// While it lifts its layers move at different speeds (the clock leaves
+    /// first, the cards follow); after locking everything settles in from
+    /// above; at rest the swipe hint drifts gently.
     fn draw_lock(&self, cv: &mut Canvas, dy: i32) {
         let (w, h) = (self.w, self.h);
+        let now = apic::now_ms();
         cv.blit_cached_shifted(if self.lock_bg.is_empty() { &self.blur } else { &self.lock_bg }, dy);
-        let ty = dy + dy / 5;
-        // small lock indicator
-        icon::draw(cv, Icon::Lock, w / 2 - 11, 34 + ty, 22, (236, 238, 244));
-        // huge clock, minimal date underneath
+        let lift = -dy;
+        // settle-in after locking: a short drop into place
+        let settle = match self.lock_anim {
+            Some((true, t0)) => {
+                let p = (now.wrapping_sub(t0) as f32 / 760.0).min(1.0);
+                let q = 1.0 - p;
+                (q * q * q * 40.0) as i32
+            }
+            _ => 0,
+        };
+        let ty = dy - lift * 7 / 10 - settle; // clock: fastest
+        let cards_y = dy + lift / 6 - settle / 2; // cards: a little slower than the sheet
+        icon::draw(cv, Icon::Lock, w / 2 - 11, 30 + ty, 22, (236, 238, 244));
+        // huge clock with the full date under it
         let size = if h >= 1000 { 200 } else { 150 };
         let cw = font::measure_clock(&self.clock, size, true);
         let top = font::clock_digit_top(size, true);
         let dh = font::clock_digit_height(size, true);
         let cy = h * 3 / 10 - dh / 2 + ty;
         font::draw_clock(cv, &self.clock, (w - cw) / 2, cy - top, WHITE, size, true);
-        let dw = font::measure(&self.date, F_HEAD, false);
-        font::draw(cv, &self.date, (w - dw) / 2, cy + dh + 26, (232, 234, 240), F_HEAD, false);
-        // waiting notifications, as one quiet line
+        let t = rtc::now();
+        let long_date = format!(
+            "{}, {} {}",
+            WEEKDAYS[t.wday as usize % 7],
+            t.day,
+            crate::widgets::MONTHS[(t.month as usize).saturating_sub(1).min(11)]
+        );
+        let dw = font::measure(&long_date, F_HEAD, false);
+        font::draw(cv, &long_date, (w - dw) / 2, cy + dh + 24, (234, 236, 242), F_HEAD, false);
+        let mut y = h * 3 / 10 + dh / 2 + 84 + cards_y;
+        // the next event today or tomorrow, as a quiet pill
+        let today = crate::widgets::days_from_civil(t.year as i64, t.month as i64, t.day as i64);
+        if let Some(e) = crate::widgets::upcoming(today, 1).into_iter().find(|e| e.day <= today + 1) {
+            let when = match e.minute {
+                Some(m) => format!("{} {}:{:02}", crate::widgets::short_day(e.day, today), m / 60, m % 60),
+                None => String::from(crate::widgets::short_day(e.day, today)),
+            };
+            let text = format!("{when}  -  {}", ellipsize(&e.title, F_SMALL, true, 260));
+            let pw = font::measure(&text, F_SMALL, true) + 48;
+            let px = (w - pw) / 2;
+            cv.fill_round(px, y, pw, 32, 16, WHITE, 40);
+            icon::draw(cv, Icon::CalendarLine, px + 12, y + 7, 18, WHITE);
+            font::draw(cv, &text, px + 36, y + 8, WHITE, F_SMALL, true);
+            y += 46;
+        }
+        // waiting notifications: the newest three as cards, or a count
         let n = self.notifs.len();
-        if n > 0 {
+        if n > 0 && self.lock_notifs {
+            let cwid = (w - 80).min(420);
+            let cx = (w - cwid) / 2;
+            for (k, nt) in self.notifs.iter().rev().take(3).enumerate() {
+                self.draw_card(cv, nt, (cx, y + k as i32 * 76, cwid, 68), now, false);
+            }
+            if n > 3 {
+                let more = format!("{} more", n - 3);
+                font::draw_centered(cv, &more, cx, y + 3 * 76 + 4, cwid, (220, 222, 230), F_SMALL, true);
+            }
+        } else if n > 0 {
             let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
             let sw = font::measure(&s, F_SMALL, true) + 28;
-            let (sx, sy) = ((w - sw) / 2, cy + dh + 66);
-            cv.fill_round(sx, sy, sw, 28, 9, WHITE, 36);
-            font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
+            let sx = (w - sw) / 2;
+            cv.fill_round(sx, y, sw, 28, 9, WHITE, 36);
+            font::draw_centered(cv, &s, sx, y + 7, sw, WHITE, F_SMALL, true);
         }
-        // swipe-up affordance: a handle and a quiet hint
+        // swipe-up affordance: a chevron that drifts up and down, a hint and a handle
+        let phase = (now % 2400) as f32 / 2400.0;
+        let bob = if self.animations { (sin(phase * TAU) * 5.0) as i32 } else { 0 };
+        icon::draw_a(cv, Icon::ArrowUp, w / 2 - 10, h - 104 + dy + bob, 20, WHITE, 210);
         let hint = "Swipe up or press any key";
         let hw = font::measure(hint, F_SMALL, false);
-        font::draw(cv, hint, (w - hw) / 2, h - 58 + dy, (214, 216, 224), F_SMALL, false);
-        cv.fill_round(w / 2 - 60, h - 26 + dy, 120, 5, 3, WHITE, 200);
+        font::draw(cv, hint, (w - hw) / 2, h - 62 + dy, (214, 216, 224), F_SMALL, false);
+        cv.fill_round(w / 2 - 60, h - 28 + dy, 120, 5, 3, WHITE, 200);
         let _ = (self.drag_unlock, &cv);
     }
 
@@ -3020,21 +3542,34 @@ impl Shell {
                 cv.stroke_round(p.0, p.1, p.2, p.3, 13, WHITE, 85, 1.0);
             }
         }
-        for (r, item) in &items {
+        for (k, (r, item)) in items.iter().enumerate() {
             let (x, y, w, h) = *r;
             let hov = inside(self.mx, self.my, x, y, w, h) && *item != Bar::AppName;
             let open = match item {
                 Bar::Status => self.cc_open,
-                Bar::Bell | Bar::Clock => self.notif_open,
+                Bar::Bell => self.notif_open,
+                Bar::Clock => self.cal_open,
                 Bar::Launcher | Bar::Search => self.lib_open,
                 _ => false,
             };
-            if hov || open {
-                cv.fill_round(x + 2, y + 4, w - 4, h - 8, 7, (0, 0, 0), if open { 30 } else { 18 });
+            // hover: with the animation on, the highlight grows out of the
+            // middle of the item as the pointer arrives and melts away after
+            let g = if self.bar_hover == 1 && self.animations { self.bar_glow.get(k).copied().unwrap_or(0.0) } else if hov { 1.0 } else { 0.0 };
+            if open {
+                cv.fill_round(x + 2, y + 4, w - 4, h - 8, 8, (0, 0, 0), 30);
+            } else if g > 0.01 {
+                let e = g * g * (3.0 - 2.0 * g);
+                let pw = ((w - 4) as f32 * (0.6 + 0.4 * e)) as i32;
+                let ph = ((h - 8) as f32 * (0.72 + 0.28 * e)) as i32;
+                cv.fill_round(x + (w - pw) / 2, y + (h - ph) / 2, pw, ph, 8, (0, 0, 0), (19.0 * e) as u8);
             }
             let cy = y + h / 2;
             match item {
-                Bar::Launcher => cv.blit_rgba_scaled((x + 9) as usize, (cy - 9) as usize, 18, 18, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H),
+                Bar::Launcher => {
+                    // the QuartzOS mark; it grows a little under the pointer
+                    let ms = 18 + (4.0 * g) as i32 / 2 * 2;
+                    draw_mark(cv, x + 18 - ms / 2, cy - ms / 2, ms, INK, 255);
+                }
                 Bar::AppName => {
                     let name = self.z.last().map(|&t| self.title(t)).unwrap_or("Desktop");
                     font::draw(cv, name, x + 6, cy - 8, INK, F_MENU, true);
@@ -3077,39 +3612,40 @@ impl Shell {
         let l = cc_layout(x, y);
         let hov = |r: R| inside(self.mx, self.my, r.0, r.1, r.2, r.3);
 
-        // quick toggles
-        let tiles: [(&str, Icon, Option<bool>); 4] = [
-            ("Do Not Disturb", if self.dnd { Icon::BellSlash } else { Icon::Bell }, Some(self.dnd)),
-            ("Night Light", Icon::MoonStars, Some(self.night)),
-            ("Mute", if self.mute { Icon::SpeakerSlash } else { Icon::Speaker }, Some(self.mute)),
-            ("Lock Screen", Icon::Lock, None),
+        // quick toggles; Wi-Fi and Bluetooth say plainly that there is no driver
+        let (wifi, bt) = self.net_status();
+        let tiles: [(&str, Icon, Option<bool>, &str); 6] = [
+            ("Wi-Fi", if wifi { Icon::Wifi } else { Icon::WifiSlash }, None, if wifi { "Connected" } else { "No driver yet" }),
+            ("Bluetooth", if bt { Icon::Bluetooth } else { Icon::BluetoothSlash }, None, if bt { "On" } else { "No driver yet" }),
+            ("Airplane Mode", Icon::Airplane, Some(self.airplane), ""),
+            ("Do Not Disturb", if self.dnd { Icon::BellSlash } else { Icon::Bell }, Some(self.dnd), ""),
+            ("Night Light", Icon::MoonStars, Some(self.night), ""),
+            ("Mute", if self.mute { Icon::SpeakerSlash } else { Icon::Speaker }, Some(self.mute), ""),
         ];
-        for (i, (label, ic, state)) in tiles.iter().enumerate() {
+        for (i, (label, ic, state, note)) in tiles.iter().enumerate() {
             let (tx, ty, tw, th) = l.tiles[i];
             let on = state.unwrap_or(false);
+            let off_line = state.is_none();
             if on {
                 cv.fill_round(tx, ty, tw, th, 14, self.accent, 255);
             } else {
                 cv.fill_round(tx, ty, tw, th, 14, WHITE, if hov(l.tiles[i]) { 235 } else { 175 });
                 cv.stroke_round(tx, ty, tw, th, 14, (0, 0, 0), 20, 1.0);
             }
-            // icon disc
-            let (dx, dy) = (tx + 12, ty + (th - 36) / 2);
-            if on {
-                cv.fill_round(dx, dy, 36, 36, 18, WHITE, 60);
+            let (dx, dy) = (tx + 10, ty + (th - 34) / 2);
+            cv.fill_round(dx, dy, 34, 34, 17, if on { WHITE } else { (0, 0, 0) }, if on { 60 } else { 14 });
+            icon::draw(cv, *ic, dx + 6, dy + 6, 22, if on { WHITE } else if off_line { DIM } else { INK });
+            let lw = tw - 56;
+            let fg = if on { WHITE } else if off_line { SUBINK } else { INK };
+            font::draw(cv, &ellipsize(label, F_SMALL, true, lw), tx + 52, ty + 12, fg, F_SMALL, true);
+            let sub = if !note.is_empty() {
+                *note
+            } else if on {
+                "On"
             } else {
-                cv.fill_round(dx, dy, 36, 36, 18, (0, 0, 0), 14);
-            }
-            icon::draw(cv, *ic, dx + 6, dy + 6, 24, if on { WHITE } else { INK });
-            let label_w = tw - 60;
-            let fg = if on { WHITE } else { INK };
-            font::draw(cv, &ellipsize(label, F_SMALL, true, label_w), tx + 58, ty + 13, fg, F_SMALL, true);
-            let sub = match state {
-                Some(true) => "On",
-                Some(false) => "Off",
-                None => "Lock now",
+                "Off"
             };
-            font::draw(cv, sub, tx + 58, ty + 32, if on { (226, 236, 255) } else { DIM }, F_SMALL, false);
+            font::draw(cv, &ellipsize(sub, 12, false, lw), tx + 52, ty + 31, if on { (226, 236, 255) } else { DIM }, 12, false);
         }
 
         // display and sound
@@ -3134,13 +3670,13 @@ impl Shell {
         icon::draw(cv, sic, kx + 14, l.vol.1 + 2, 24, SUBINK);
         self.slider(cv, l.vol, self.volume, !self.mute);
 
-        // footer: Settings, Restart, Shut Down
+        // footer: Settings, then Lock, Restart and Shut Down
         let now = apic::now_ms();
         let armed = self.power_arm.filter(|&(_, t)| now.wrapping_sub(t) < 4000).map(|(a, _)| a);
         match armed {
             Some(a) => {
                 let msg = if a == 2 { "Click again to restart" } else { "Click again to shut down" };
-                font::draw(cv, msg, l.settings.0 + 4, l.settings.1 + 12, (210, 58, 50), F_SMALL, true);
+                font::draw(cv, &ellipsize(msg, F_SMALL, true, l.settings.2), l.settings.0 + 4, l.settings.1 + 12, (210, 58, 50), F_SMALL, true);
             }
             None => {
                 let (sx, sy, sw, sh) = l.settings;
@@ -3150,8 +3686,8 @@ impl Shell {
                 font::draw(cv, "Settings", sx + 38, sy + 12, INK, F_SMALL, true);
             }
         }
-        for (r, action, ic) in [(l.restart, 2u8, Icon::Restart), (l.power, 1u8, Icon::Power)] {
-            let on = armed == Some(action);
+        for (r, action, ic) in [(l.lock, 0u8, Icon::LockLine), (l.restart, 2u8, Icon::Restart), (l.power, 1u8, Icon::Power)] {
+            let on = action != 0 && armed == Some(action);
             if on {
                 cv.fill_round(r.0, r.1, r.2, r.3, 12, (226, 64, 56), 255);
             } else {
@@ -3352,8 +3888,15 @@ impl Shell {
             }
             return;
         }
-        self.glass(cv, x, y, ww, TITLE_H.min(hh), rad, (246, 247, 250), 198);
-        cv.fill_rect((x + 1).max(0) as usize, (y + TITLE_H).max(0) as usize, (ww - 2).max(0) as usize, 1, BORDER);
+        // the terminal gets a dark title bar to match its body
+        let dark = app == 0 && self.ext[app].is_none();
+        if dark {
+            self.glass(cv, x, y, ww, TITLE_H.min(hh), rad, (34, 35, 42), 240);
+            cv.fill_rect((x + 1).max(0) as usize, (y + TITLE_H).max(0) as usize, (ww - 2).max(0) as usize, 1, (52, 54, 62));
+        } else {
+            self.glass(cv, x, y, ww, TITLE_H.min(hh), rad, (246, 247, 250), 198);
+            cv.fill_rect((x + 1).max(0) as usize, (y + TITLE_H).max(0) as usize, (ww - 2).max(0) as usize, 1, BORDER);
+        }
         cv.stroke_round(x, y, ww, hh, rad, BORDER, 220, 1.0);
 
         self.draw_controls(cv, app, x, y, ww, focused);
@@ -3368,7 +3911,13 @@ impl Shell {
         let room = ctl[0].0 - 16 - tx;
         if room > 20 {
             let t = ellipsize(self.title(app), F_MENU, true, room);
-            font::draw(cv, &t, tx, y + (TITLE_H - 16) / 2, if focused { INK } else { DIM }, F_MENU, true);
+            let tc = match (dark, focused) {
+                (true, true) => (232, 234, 240),
+                (true, false) => (140, 142, 150),
+                (false, true) => INK,
+                (false, false) => DIM,
+            };
+            font::draw(cv, &t, tx, y + (TITLE_H - 16) / 2, tc, F_MENU, true);
         }
 
         // content fades in over the last part of the animation
@@ -3402,11 +3951,18 @@ impl Shell {
     fn draw_controls(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, ww: i32, focused: bool) {
         let r = ctl_rects(x, y, ww);
         let cap = ctl_capsule(&r);
-        cv.fill_round(cap.0, cap.1, cap.2, cap.3, 9, (0, 0, 0), if focused { 10 } else { 6 });
-        cv.stroke_round(cap.0, cap.1, cap.2, cap.3, 9, (0, 0, 0), if focused { 18 } else { 10 }, 1.0);
+        let dark = app == 0 && self.ext[app].is_none();
+        let edge = if dark { WHITE } else { (0, 0, 0) };
+        cv.fill_round(cap.0, cap.1, cap.2, cap.3, 9, edge, if focused { 10 } else { 6 });
+        cv.stroke_round(cap.0, cap.1, cap.2, cap.3, 9, edge, if focused { 18 } else { 10 }, 1.0);
         let can_max = self.resizable(app);
         let maxed = self.wins[app].maxed;
-        let ink = if focused { (64, 66, 74) } else { (150, 152, 160) };
+        let ink = match (dark, focused) {
+            (true, true) => (214, 216, 224),
+            (true, false) => (120, 122, 130),
+            (false, true) => (64, 66, 74),
+            (false, false) => (150, 152, 160),
+        };
         for (k, b) in r.iter().enumerate() {
             let hov = inside(self.mx, self.my, b.0, b.1, b.2, b.3) && (k != 1 || can_max);
             let mut fg = ink;
@@ -3415,8 +3971,8 @@ impl Shell {
                     cv.fill_round(b.0, b.1, b.2, b.3, 7, (226, 66, 58), 255);
                     fg = WHITE;
                 } else {
-                    cv.fill_round(b.0, b.1, b.2, b.3, 7, (0, 0, 0), 22);
-                    fg = INK;
+                    cv.fill_round(b.0, b.1, b.2, b.3, 7, edge, if dark { 34 } else { 22 });
+                    fg = if dark { WHITE } else { INK };
                 }
             }
             let a = if k == 1 && !can_max { 70 } else { 255 };
@@ -3456,9 +4012,10 @@ impl Shell {
     fn render_app(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, w: i32, h: i32, now: u64) {
         match app {
             0 => {
-                // dark terminal card
-                cv.fill_round(x + 12, y + 10, w - 24, h - 22, 12, TERM_BG, 255);
-                self.term.render(cv, (x + 26) as usize, (y + 24) as usize, (w - 52) as usize, (h - 48) as usize, now, self.accent);
+                // the whole window body is the dark terminal
+                cv.fill_rect((x + 1).max(0) as usize, y.max(0) as usize, (w - 2).max(0) as usize, 12, TERM_BG);
+                cv.fill_round(x + 1, y, w - 2, h - 1, 11, TERM_BG, 255);
+                self.term.render(cv, (x + 20) as usize, (y + 14) as usize, (w - 40) as usize, (h - 28) as usize, now, self.accent);
             }
             1 => self.render_finder(cv, x, y, w, h),
             2 => self.render_monitor(cv, x + 24, y + 20, w - 48),
@@ -3657,24 +4214,48 @@ impl Shell {
     }
 
     fn render_about(&self, cv: &mut Canvas, x: i32, y: i32, now: u64) {
-        cv.blit_rgba_scaled(x as usize, y as usize, 120, 120, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H);
-        let tx = x + 140;
-        font::draw(cv, "QuartzOS", tx, y + 12, INK, 40, true);
-        font::draw(cv, "Version 0.1  -  x86-64", tx, y + 60, DIM, F_BODY, false);
+        draw_mark(cv, x + 4, y + 4, 96, INK, 255);
+        let tx = x + 124;
+        font::draw(cv, "QuartzOS", tx, y + 10, INK, 40, true);
+        font::draw(cv, "Version 0.1 developer preview  -  x86-64", tx, y + 58, DIM, F_SMALL, false);
+        let hw = crate::smbios::info();
+        let model = format!("{} {}", hw.vendor.trim(), hw.product.trim());
+        font::draw(cv, &ellipsize(model.trim(), F_MENU, true, 330), tx, y + 80, SUBINK, F_MENU, true);
         let secs = now / 1000;
-        let mut yy = y + 124;
-        for (k, v) in [
-            ("Chip", format!("{} logical cores", self.sys.cores)),
-            ("Memory", format!("{} MiB", self.sys.total_mib)),
+        let (free, _, total) = crate::pmm::stats();
+        let used_mib = (total - free) as u64 * 4096 / (1 << 20);
+        let gpu = crate::pci::devices().into_iter().find(|d| d.class == 0x03).map(|d| crate::pci::vendor_name(d.vendor)).unwrap_or("Unknown");
+        let disks = crate::ahci::disks();
+        let storage = if crate::homestore::active() {
+            String::from("home/ is saved to a data disk")
+        } else if disks.is_empty() {
+            String::from("No supported disk (home/ in memory)")
+        } else {
+            format!("{} SATA disk(s), not formatted for QuartzOS", disks.len())
+        };
+        let audio = if crate::hda::present() { crate::hda::name() } else { String::from("None found") };
+        let camera = if crate::uvc::PRESENT.load(core::sync::atomic::Ordering::Relaxed) { crate::uvc::NAME.lock().clone() } else { String::from("None found") };
+        let cpu = crate::cpu::brand();
+        let rows: [(&str, String); 10] = [
+            ("Chip", String::from(cpu.trim())),
+            ("Cores", format!("{} running ({} threads reported)", self.sys.cores, hw.threads.max(self.sys.cores as u32))),
+            ("Memory", format!("{:.1} GB  -  {} MiB in use", self.sys.total_mib as f32 / 1024.0, used_mib)),
+            ("Graphics", format!("{gpu}  -  {} x {}", self.w, self.h)),
+            ("Storage", storage),
+            ("Audio", audio),
+            ("Camera", camera),
+            ("Firmware", String::from(hw.bios.trim())),
+            ("Kernel", String::from("Rust, preemptive SMP, own UEFI loader")),
             ("Uptime", fmt_time(secs)),
-            ("Graphics", format!("{} x {} GOP", self.w, self.h)),
-        ] {
-            font::draw(cv, k, x, yy, DIM, F_BODY, false);
-            font::draw(cv, &v, x + 130, yy, INK, F_BODY, true);
-            yy += 36;
+        ];
+        let mut yy = y + 126;
+        for (k, v) in rows.iter() {
+            font::draw(cv, k, x, yy, DIM, F_MENU, false);
+            let v = if v.is_empty() { "Unknown" } else { v.as_str() };
+            font::draw(cv, &ellipsize(v, F_MENU, true, 330), x + 110, yy, INK, F_MENU, true);
+            yy += 27;
         }
     }
-
     fn render_calc(&self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
         // display
         font::draw(cv, "Calculator", x + 20, y + 6, DIM, F_SMALL, true);
@@ -3793,16 +4374,36 @@ impl Shell {
             }
         }
         let mut label: Option<(usize, R)> = None;
-        for &(app, r) in &slots {
+        // Magnify: bigger icons push their neighbours apart, centred on the
+        // pointer, so nothing overlaps.
+        let base = slots.first().map_or(48, |x| x.1 .2) as f32;
+        let extra: Vec<f32> = (0..slots.len()).map(|k| (self.dock_scale.get(k).copied().unwrap_or(1.0) - 1.0) * base).collect();
+        let total: f32 = extra.iter().sum();
+        let mut before = 0.0f32;
+        for (k, &(app, r)) in slots.iter().enumerate() {
             let (ix, iy, s, _) = mv(r);
             let hov = inside(self.mx, self.my, ix, iy, s, s);
-            let grow = if hov { s / 9 } else { 0 };
+            let sc = self.dock_scale.get(k).copied().unwrap_or(1.0);
+            let ns = (s as f32 * sc + 0.5) as i32;
+            let grow = ns - s;
+            let shift = if self.dock_hover == 0 { (before + extra[k] / 2.0 - total / 2.0) as i32 } else { 0 };
+            before += extra[k];
+            // Lift: the icon rises out of the dock
+            let lift = if self.dock_hover == 1 { ((sc - 1.0) * 120.0) as i32 } else { 0 };
             let (gx, gy) = match style {
-                L_DOCK => (ix - grow, iy - grow - grow / 2),
-                L_DOCK_TOP => (ix - grow, iy - grow + grow / 2),
-                _ => (ix - grow, iy - grow),
+                L_DOCK => (ix + shift - grow / 2, iy - grow - lift),
+                L_DOCK_TOP => (ix + shift - grow / 2, iy + lift),
+                L_RAIL_LEFT => (ix + lift, iy + shift - grow / 2),
+                L_RAIL_RIGHT => (ix - grow - lift, iy + shift - grow / 2),
+                _ => (ix - grow / 2, iy - grow / 2),
             };
-            self.draw_app_tile(cv, app, gx, gy, s + grow * 2);
+            if self.dock_hover == 1 && lift > 1 && matches!(style, L_DOCK | L_DOCK_TOP) {
+                // a soft light on the dock under the lifted icon
+                let gw = s * 3 / 4;
+                let ly = if style == L_DOCK { iy + s - 3 } else { iy - 1 };
+                cv.fill_round(ix + (s - gw) / 2, ly, gw, 4, 2, self.accent, (lift * 12).min(150) as u8);
+            }
+            self.draw_app_tile(cv, app, gx, gy, ns);
             if self.app_running(app) {
                 match style {
                     L_RAIL_LEFT => cv.fill_round(px + 2, iy + s / 2 - 8, 3, 16, 2, (60, 62, 70), 255),
@@ -3910,8 +4511,28 @@ impl Shell {
             soft_shadow(cv, x, y, w, h, 14);
             self.glass(cv, x, y, w, h, 14, FROST, if hov { 235 } else { 215 });
             cv.stroke_round(x, y, w, h, 14, if hov { self.accent } else { WHITE }, if hov { 200 } else { 110 }, 1.0);
-            let t = ellipsize(self.title(i), F_SMALL, true, w - 24);
+            let btn = preview_buttons((x, y, w, h));
+            let t = ellipsize(self.title(i), F_SMALL, true, btn[0].0 - x - 18);
             font::draw(cv, &t, x + 12, y + 9, INK, F_SMALL, true);
+            // minimize, maximize and close, like the title bar's capsule
+            let cap = (btn[0].0 - 2, btn[0].1 - 2, btn[2].0 + btn[2].2 - btn[0].0 + 4, btn[0].3 + 4);
+            cv.fill_round(cap.0, cap.1, cap.2, cap.3, 8, (0, 0, 0), 12);
+            for (k, b) in btn.iter().enumerate() {
+                let hot = inside(self.mx, self.my, b.0, b.1, b.2, b.3);
+                if hot {
+                    cv.fill_round(b.0, b.1, b.2, b.3, 6, if k == 2 { (226, 66, 58) } else { (0, 0, 0) }, if k == 2 { 255 } else { 24 });
+                }
+                let fg = if hot && k == 2 { WHITE } else { (64, 66, 74) };
+                let (cx, cy) = (b.0 * 16 + b.2 * 8, b.1 * 16 + b.3 * 8);
+                match k {
+                    0 => cv.aa_line16(cx - 56, cy, cx + 56, cy, 20, fg, 255),
+                    1 => square16(cv, cx, cy, 48, 20, fg, if self.resizable(i) { 255 } else { 90 }),
+                    _ => {
+                        cv.aa_line16(cx - 46, cy - 46, cx + 46, cy + 46, 20, fg, 255);
+                        cv.aa_line16(cx - 46, cy + 46, cx + 46, cy - 46, 20, fg, 255);
+                    }
+                }
+            }
             // the window's last frame, scaled to fit
             let (aw, ah) = (w - 20, h - 42);
             let sc = ((aw * 1000) / e.bw.max(1) as i32).min((ah * 1000) / e.bh.max(1) as i32);
@@ -4135,14 +4756,20 @@ fn soft_shadow(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32) {
 /// Easing step for `dt` ms: 1 - 0.66^(dt/16), so motion takes the same
 /// time whatever the frame rate.
 fn ease_k(dt: u64) -> f32 {
+    ease_keep(dt, 0.66)
+}
+
+/// 1 - keep^(dt/16): the share of the remaining distance to cover in `dt` ms
+/// when `keep` of it is left after every 16 ms.
+fn ease_keep(dt: u64, keep16: f32) -> f32 {
     let steps = dt as f32 / 16.0;
     let mut keep = 1.0f32;
     let whole = steps as u32;
-    for _ in 0..whole.min(8) {
-        keep *= 0.66;
+    for _ in 0..whole.min(12) {
+        keep *= keep16;
     }
-    keep *= 1.0 - 0.34 * (steps - whole as f32);
-    (1.0 - keep).clamp(0.05, 0.97)
+    keep *= 1.0 - (1.0 - keep16) * (steps - whole as f32);
+    (1.0 - keep).clamp(0.02, 0.97)
 }
 
 /// Cube root (Newton's method; no libm in the kernel).
@@ -4157,12 +4784,14 @@ fn cbrt(x: f32) -> f32 {
     r
 }
 
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
 /// Length of the unlock (lift) and lock (drop) animations.
 fn lock_ms(locking: bool) -> u64 {
     if locking {
-        420
+        760
     } else {
-        560
+        620
     }
 }
 
@@ -4266,6 +4895,16 @@ fn dock_hit(mx: i32, my: i32, w: i32, h: i32) -> Option<usize> {
     let lift = if matches!(launcher(), L_DOCK) { 8 } else { 0 };
     slots.iter().find(|(_, r)| inside(mx, my, r.0, r.1 - lift, r.2, r.3 + lift)).map(|(a, _)| *a)
 }
+/// Minimize, maximize and close on a dock preview card.
+fn preview_buttons(card: R) -> [R; 3] {
+    let (bw, bh) = (24, 20);
+    let y = card.1 + 6;
+    let close = (card.0 + card.2 - 8 - bw, y, bw, bh);
+    let max = (close.0 - 2 - bw, y, bw, bh);
+    let min = (max.0 - 2 - bw, y, bw, bh);
+    [min, max, close]
+}
+
 /// Title-bar buttons of a window at (x, y), width ww: minimize, maximize,
 /// close (right to left ends at the window's right edge).
 fn ctl_rects(x: i32, y: i32, ww: i32) -> [R; 3] {

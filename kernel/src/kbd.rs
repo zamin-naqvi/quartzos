@@ -55,6 +55,41 @@ fn read_data() -> u8 {
 /// pointer, by the status register's AUX bit (not by which IRQ fired: on
 /// real controllers the two can arrive out of step). Called from both IRQ
 /// handlers and, as a fallback for a lost interrupt, from the desktop loop.
+/// Key repeat speed for a PS/2 keyboard (0 slow, 1 normal, 2 fast): the
+/// keyboard repeats keys itself, at the rate set with command 0xF3.
+pub fn set_repeat(speed: u32) {
+    if !present() {
+        return;
+    }
+    // bits 5-6 delay (0 = 250 ms .. 3 = 1 s), bits 0-4 rate (0 = 30/s .. 0x1F = 2/s)
+    let byte = match speed {
+        0 => 2 << 5 | 0x14,
+        2 => 0x02,
+        _ => 1 << 5 | 0x0B,
+    };
+    let f = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    write_data(0xF3);
+    for _ in 0..20000 {
+        if status() & 1 != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let _ = read_data();
+    write_data(byte);
+    for _ in 0..20000 {
+        if status() & 1 != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let _ = read_data();
+    if f {
+        x86_64::instructions::interrupts::enable();
+    }
+}
+
 pub fn drain_i8042() {
     drain(false);
 }
@@ -239,6 +274,9 @@ static EXTENDED: AtomicBool = AtomicBool::new(false);
 /// ASCII, Ctrl+letter as control codes (Ctrl-C = 0x03), and `ESC [ A..D` for
 /// the arrow keys.
 pub fn on_scancode(code: u8) {
+    if code == 0xFA {
+        return; // ACK of a command we sent (typematic rate)
+    }
     if code == 0xE0 {
         EXTENDED.store(true, Ordering::Relaxed);
         return;

@@ -95,6 +95,7 @@ fn main(args: Args) -> i32 {
             return 1;
         }
     };
+    win.set_resizable(640, 420);
     let mut app = App {
         win,
         ui: Ui::default(),
@@ -501,7 +502,7 @@ impl App {
         }
         let to_img = |x: i32, y: i32| (x, y - BAR);
         match *e {
-            Event::MouseDown { x, y } if y >= BAR => {
+            Event::MouseDown { x, y } if y >= BAR && x < IW && y < BAR + IH => {
                 let p = to_img(x, y);
                 self.snapshot();
                 match self.tool {
@@ -590,23 +591,40 @@ impl App {
         {
             let ui = &mut self.ui;
             let mut c = self.win.canvas();
-            // picture
-            c.px[(BAR * W) as usize..].copy_from_slice(&self.img);
+            let (ww, wh) = (c.w, c.h);
+            // the picture (a fixed-size canvas) at the top left of the window
+            c.fill(Rect::new(0, BAR, ww, wh - BAR), rgb(214, 217, 224));
             // shape preview while dragging
+            let mut preview = None;
             if let Some((a, b)) = self.drag {
                 if matches!(self.tool, Tool::Line | Tool::Rect | Tool::Ellipse) {
-                    let mut img = Img { px: &mut c.px[(BAR * W) as usize..] };
+                    let mut tmp = self.img.clone();
+                    let mut img = Img { px: &mut tmp };
                     match self.tool {
                         Tool::Line => img.stroke(a, b, self.size, self.color),
                         Tool::Rect => img.rect(a, b, self.size, self.color),
                         _ => img.ellipse(a, b, self.size, self.color),
                     }
+                    preview = Some(tmp);
                 }
+            }
+            let src = preview.as_deref().unwrap_or(&self.img);
+            let cols = IW.min(ww).max(0) as usize;
+            for y in 0..IH.min(wh - BAR).max(0) {
+                let d = ((BAR + y) * ww) as usize;
+                let s0 = (y * IW) as usize;
+                c.px[d..d + cols].copy_from_slice(&src[s0..s0 + cols]);
+            }
+            if ww > IW {
+                c.fill(Rect::new(IW, BAR, 1, IH.min(wh - BAR)), theme::BORDER);
+            }
+            if wh - BAR > IH {
+                c.fill(Rect::new(0, BAR + IH, IW.min(ww), 1), theme::BORDER);
             }
 
             // toolbar
-            c.fill(Rect::new(0, 0, W, BAR), theme::SIDEBAR);
-            c.fill(Rect::new(0, BAR - 1, W, 1), theme::BORDER);
+            c.fill(Rect::new(0, 0, ww, BAR), theme::SIDEBAR);
+            c.fill(Rect::new(0, BAR - 1, ww, 1), theme::BORDER);
             c.round(Rect::new(self.tool_hl.cur, 10, 36, 36), 8, gui::blend(theme::SIDEBAR, accent, 200));
             for (i, (t, ic, _)) in TOOLS.iter().enumerate() {
                 let r = Rect::new(tool_x(i), 10, 36, 36);
@@ -646,7 +664,7 @@ impl App {
             if ui.icon_button(&mut c, Rect::new(x + 84, 12, 32, 32), Icon::Plus, self.size < 60) {
                 act = Some(2);
             }
-            let rx = W - 4 * 40 - 8;
+            let rx = ww - 4 * 40 - 8;
             for (i, (ic, en)) in [(Icon::Undo, !self.undo.is_empty()), (Icon::FilePlus, true), (Icon::FolderOpen, true), (Icon::Disk, true)].iter().enumerate() {
                 if ui.icon_button(&mut c, Rect::new(rx + i as i32 * 40, 12, 32, 32), *ic, *en) {
                     act = Some(10 + i as u32);
@@ -657,7 +675,7 @@ impl App {
             let msg = if now - self.status_at < 3500 && !self.status.is_empty() { Some(self.status.clone()) } else { None };
             if let Some(m) = msg {
                 let tw = gui::text_width(&m, 13, false) + 28;
-                let r = Rect::new((W - tw) / 2, H - 46, tw, 32);
+                let r = Rect::new((ww - tw) / 2, wh - 46, tw, 32);
                 c.shadow(r, 16);
                 c.round(r, 16, theme::INK);
                 c.text_centered(&m, r, 13, false, theme::WHITE);
@@ -669,7 +687,7 @@ impl App {
             match &mut self.sheet {
                 Sheet::None => {}
                 Sheet::SaveAs(name) => {
-                    let r = Rect::new((W - 420) / 2, sy, 420, 120);
+                    let r = Rect::new((ww - 420) / 2, sy, 420, 120);
                     c.shadow(r, 14);
                     c.round(r, 14, theme::CARD);
                     c.text("Save picture (in Pictures)", r.x + 18, r.y + 16, 14, true, theme::INK);
@@ -679,7 +697,7 @@ impl App {
                 }
                 Sheet::Open(files) => {
                     let rows = files.len().clamp(1, 8) as i32;
-                    let r = Rect::new((W - 420) / 2, sy, 420, 70 + rows * 36 + 10);
+                    let r = Rect::new((ww - 420) / 2, sy, 420, 70 + rows * 36 + 10);
                     c.shadow(r, 14);
                     c.round(r, 14, theme::CARD);
                     c.text("Open a picture", r.x + 18, r.y + 16, 14, true, theme::INK);
@@ -699,10 +717,10 @@ impl App {
                 }
             }
             hand = ui.hover_hand;
-            over_canvas = ui.my >= BAR && matches!(self.sheet, Sheet::None);
+            over_canvas = ui.my >= BAR && ui.my < BAR + IH && ui.mx < IW && matches!(self.sheet, Sheet::None);
             ui.end_frame();
         }
-        self.win.set_cursor(if hand { win::CURSOR_HAND } else if over_canvas { win::CURSOR_TEXT } else { win::CURSOR_ARROW });
+        self.win.set_cursor(if hand { win::CURSOR_HAND } else if over_canvas { win::CURSOR_BRUSH } else { win::CURSOR_ARROW });
         self.win.present();
 
         if let Some(p) = open_path {

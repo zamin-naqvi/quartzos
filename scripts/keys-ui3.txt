@@ -1,0 +1,13 @@
+{wait:4}
+{enter}
+{wait:3}
+{click:20,16}
+{wait:2}
+{shot:t-lib}
+{click:640,700}
+{wait:1}
+{rclick:700,450}
+{wait:1}
+{click:760,725}
+{wait:4}
+{shot:t-about}

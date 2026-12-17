@@ -174,6 +174,16 @@ for k in keys:
     elif k.startswith("{click:"):
         x, y = [int(v) for v in k[7:-1].split(",")]
         move_to(x, y); click()
+    elif k.startswith("{rclick:"):
+        x, y = [int(v) for v in k[8:-1].split(",")]
+        move_to(x, y)
+        for down in (True, False):
+            cmd({"execute": "input-send-event", "arguments": {"events": [
+                {"type": "btn", "data": {"button": "right", "down": down}}]}})
+            time.sleep(0.1)
+    elif k.startswith("{move:"):
+        x, y = [int(v) for v in k[6:-1].split(",")]
+        move_to(x, y)
     elif k in ("{wheel-down}", "{wheel-up}"):
         b = "wheel-down" if k == "{wheel-down}" else "wheel-up"
         for down in (True, False):

@@ -91,7 +91,16 @@ struct Hda {
     out: Option<Stream>,
     inp: Option<Stream>,
     name: String,
+    /// Every output path that was set up: (codec, pin, DAC, pin device type).
+    outs: Vec<(u32, u32, u32, u32)>,
+    /// Codec vendor/device ids, by address.
+    codecs: Vec<(u32, u32)>,
 }
+
+/// What the driver found and did, for Settings > Sound and hardware.log.
+static DIAG: IrqMutex<String> = IrqMutex::new(String::new());
+/// Times the playback DMA position was seen moving.
+static DMA_MOVES: AtomicU64 = AtomicU64::new(0);
 
 static DEV: IrqMutex<Option<Hda>> = IrqMutex::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
@@ -265,10 +274,9 @@ impl Hda {
             // ---- output: prefer speaker, then headphone, then line out
             let connected = |w: &Widget| (w.pin_cfg >> 30) & 3 != 1;
             let dev = |w: &Widget| (w.pin_cfg >> 20) & 0xf;
+            // every speaker, headphone and line-out pin gets a path (laptops
+            // often split speakers over two pins, e.g. tweeters and woofers)
             for want_dev in [1u32, 2, 0] {
-                if dac.is_some() {
-                    break;
-                }
                 for pi in 0..ws.len() {
                     let w = &ws[pi];
                     if w.ty != W_PIN || w.pin_caps & (1 << 4) == 0 || !connected(w) || dev(w) != want_dev {
@@ -304,9 +312,18 @@ impl Hda {
                         let _ = c.cmd(cad, pin, 0x70c << 8 | 0x02); // EAPD on
                     }
                     let d = ws[*path.last().unwrap()].nid;
-                    dac = Some(cad << 8 | d);
-                    serial_println!("hda : codec {cad} ({vendor:#010x}): output pin {pin} -> DAC {d} ({} hops)", path.len() - 1);
-                    break;
+                    dac = dac.or(Some(cad << 8 | d));
+                    self.outs.push((cad, pin, d, want_dev));
+                    serial_println!("hda : codec {cad} ({vendor:#010x}): output pin {pin} ({}) -> DAC {d} ({} hops)", ["line out", "speaker", "headphone"][want_dev.min(2) as usize], path.len() - 1);
+                }
+            }
+            // Realtek: power the class-D speaker amplifier (coefficient 0x10
+            // bit 9 cleared, as Linux's alc_fill_eapd_coef does on ALC28x)
+            if vendor >> 16 == 0x10ec {
+                let _ = c.cmd(cad, 0x20, 0x5 << 16 | 0x10);
+                if let Some(v) = c.cmd(cad, 0x20, 0xc << 16) {
+                    let _ = c.cmd(cad, 0x20, 0x5 << 16 | 0x10);
+                    let _ = c.cmd(cad, 0x20, 0x4 << 16 | (v & 0xffff & !(1 << 9)));
                 }
             }
             // ---- input: a mic pin (then line in) that an ADC can reach
@@ -459,6 +476,8 @@ fn init_controller(dev: &pci::Device) -> Result<Hda, &'static str> {
         out: None,
         inp: None,
         name: String::from("HD Audio"),
+        outs: Vec::new(),
+        codecs: Vec::new(),
     };
     let mut dac = None;
     let mut adc = None;
@@ -466,16 +485,43 @@ fn init_controller(dev: &pci::Device) -> Result<Hda, &'static str> {
         if codecs & (1 << cad) == 0 {
             continue;
         }
+        let v = h.ctrl.param(cad, 0, 0x00);
+        h.codecs.push((cad, v));
         let (d, a) = h.configure_codec(cad);
         dac = dac.or(d);
         adc = adc.or(a);
     }
-    let Some(d) = dac else { return Err("no output path found") };
+    let Some(d) = dac else {
+        *DIAG.lock() = alloc::format!("codecs: {}\nno output path found", h.codecs.iter().map(|(c, v)| alloc::format!("{c}={v:08x}")).collect::<Vec<_>>().join(" "));
+        return Err("no output path found");
+    };
     let vendor = h.ctrl.param(d >> 8, 0, 0x00);
     h.name = alloc::format!("HD Audio ({:04x}:{:04x})", vendor >> 16, vendor & 0xffff);
-    // output: stream tag 1 on the first output descriptor
-    let _ = h.ctrl.cmd(d >> 8, d & 0xff, 0x706 << 8 | 1 << 4);
-    let _ = h.ctrl.cmd(d >> 8, d & 0xff, 0x2 << 16 | FMT as u32);
+    // output: stream tag 1 on every DAC that feeds a pin of that codec, so
+    // all speakers (and the headphone jack) play the same stream
+    let mut done: Vec<u32> = Vec::new();
+    for &(cad, _, dn, _) in h.outs.iter().filter(|o| o.0 == d >> 8) {
+        if done.contains(&dn) {
+            continue;
+        }
+        done.push(dn);
+        let _ = h.ctrl.cmd(cad, dn, 0x706 << 8 | 1 << 4);
+        let _ = h.ctrl.cmd(cad, dn, 0x2 << 16 | FMT as u32);
+    }
+    {
+        let names = ["line out", "speaker", "headphone"];
+        let outs: Vec<String> = h.outs.iter().map(|&(c, p, dn, t)| alloc::format!("{c}:{p}->{dn} {}", names[t.min(2) as usize])).collect();
+        *DIAG.lock() = alloc::format!(
+            "controller {:04x}:{:04x} at {:02x}:{:02x}.{}\ncodecs: {}\noutputs: {}",
+            dev.vendor,
+            dev.device,
+            dev.bus,
+            dev.dev,
+            dev.func,
+            h.codecs.iter().map(|(c, v)| alloc::format!("{c}={v:08x}")).collect::<Vec<_>>().join(" "),
+            outs.join(", ")
+        );
+    }
     h.out = setup_stream(base, iss, 1);
     if let (Some(a), true) = (adc, iss > 0) {
         let _ = h.ctrl.cmd(a >> 8, a & 0xff, 0x706 << 8 | 2 << 4);
@@ -541,6 +587,16 @@ pub fn set_volume(v: u32) {
 pub fn input_level() -> u32 {
     LEVEL.load(Ordering::Relaxed)
 }
+/// What the driver found, several lines, plus whether playback DMA runs.
+pub fn diag() -> String {
+    let d = DIAG.lock().clone();
+    let moves = DMA_MOVES.load(Ordering::Relaxed);
+    if d.is_empty() {
+        return String::from("no HD Audio controller answered");
+    }
+    alloc::format!("{d}\nplayback DMA: {}", if moves > 2 { "running" } else { "not moving" })
+}
+
 pub fn name() -> String {
     DEV.lock().as_ref().map_or(String::new(), |h| h.name.clone())
 }
@@ -674,6 +730,12 @@ pub fn audio_main() {
             if let Some(h) = g.as_mut() {
                 if let Some(s) = h.out.as_mut() {
                     let hw = r32(s.sd + SD_LPIB) as usize % BUF;
+                    {
+                        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+                        if LAST.swap(hw as u64, Ordering::Relaxed) != hw as u64 {
+                            DMA_MOVES.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     loop {
                         let ahead = (s.pos + BUF - hw) % BUF;
                         if ahead >= AHEAD && ahead < BUF - CHUNK {

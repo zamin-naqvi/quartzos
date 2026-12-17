@@ -40,6 +40,9 @@ pub fn report() -> String {
     }
     // drivers
     s.push_str(&format!("audio={}\n", if crate::hda::present() { crate::hda::name() } else { String::from("none") }));
+    for l in crate::hda::diag().lines() {
+        s.push_str(&format!("audio_diag={l}\n"));
+    }
     let cam = crate::uvc::NAME.lock().clone();
     s.push_str(&format!("camera={}\n", if crate::uvc::PRESENT.load(core::sync::atomic::Ordering::Relaxed) { cam } else { String::from("none") }));
     s.push_str(&format!("touch={}\n", crate::inputlog::touchpad()));

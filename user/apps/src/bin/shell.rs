@@ -98,19 +98,87 @@ impl Shell {
         let _ = self.con.write(s.as_bytes());
     }
 
+    /// First start (per home/): the big QuartzOS banner and the system
+    /// card; later starts just say hello.
     fn banner(&self) {
-        let info = process::sys_info();
-        self.out(&format!(
-            "\x1b[1mQuartzOS shell\x1b[0m \x1b[2m- user process, pid {}, ABI v{}\x1b[0m\n\
-             \x1b[2mtype \x1b[0mhelp\x1b[2m for commands, \x1b[0mls bin\x1b[2m for programs, \x1b[0mtest\x1b[2m to run the self-tests\x1b[0m\n\n",
-            process::getpid(),
-            info.abi_version
-        ));
+        const SEEN: &str = "home/.config/shell.welcomed";
+        let first = fs::size(SEEN).is_err();
+        if first {
+            let _ = fs::mkdir("home/.config");
+            let _ = fs::write(SEEN, b"1\n");
+            self.logo();
+            self.fetch();
+        } else {
+            let info = process::sys_info();
+            self.out(&format!("\x1b[1;36mQuartzOS\x1b[0m \x1b[2mshell - pid {}, ABI v{}\x1b[0m\n", process::getpid(), info.abi_version));
+        }
+        self.out("\x1b[2mtype \x1b[0mhelp\x1b[2m for commands, \x1b[0mfetch\x1b[2m for this computer, \x1b[0mls bin\x1b[2m for programs\x1b[0m\n\n");
+    }
+
+    /// "QuartzOS" in big letters ("Quartz" cyan, "OS" violet).
+    fn logo(&self) {
+        // figlet "standard", one column per letter: Q u a r t z O S
+        const ROWS: [[&str; 8]; 5] = [
+            ["  ___  ", "       ", "       ", "      ", " _   ", "     ", "  ___  ", " ____  "],
+            [" / _ \\ ", " _   _ ", "  __ _ ", " _ __ ", "| |_ ", " ____", " / _ \\ ", "/ ___| "],
+            ["| | | |", "| | | |", " / _` |", "| '__|", "| __|", "|_  /", "| | | |", "\\___ \\ "],
+            ["| |_| |", "| |_| |", "| (_| |", "| |   ", "| |_ ", " / / ", "| |_| |", " ___) |"],
+            [" \\__\\_\\", " \\__,_|", " \\__,_|", "|_|   ", " \\__|", "/___|", " \\___/ ", "|____/ "],
+        ];
+        self.out("\n");
+        for row in ROWS {
+            let mut line = String::from("  \x1b[1;36m");
+            for (k, part) in row.iter().enumerate() {
+                if k == 6 {
+                    line.push_str("\x1b[1;35m");
+                }
+                line.push_str(part);
+            }
+            line.push_str("\x1b[0m\n");
+            self.out(&line);
+        }
+        self.out("\n");
+    }
+
+    /// A short card about this computer (like neofetch).
+    fn fetch(&self) {
+        let hw = process::hw_info();
+        let get = |k: &str| hw.lines().find_map(|l| l.strip_prefix(k).map(String::from)).unwrap_or_default();
+        let host = format!("{} {}", get("vendor="), get("product=")).trim().to_string();
+        let cpu = get("cpu_brand=");
+        let cores = hw.lines().filter(|l| l.starts_with("core=")).count();
+        let total: u64 = get("mem_total=").parse().unwrap_or(0);
+        let free: u64 = get("mem_free=").parse().unwrap_or(0);
+        let gib = |b: u64| format!("{}.{} GiB", b >> 30, ((b & ((1 << 30) - 1)) * 10) >> 30);
+        let disp = get("display=");
+        let audio = get("audio=");
+        let up = process::sys_info().uptime_ms / 1000;
+        let rows: [(&str, String); 8] = [
+            ("OS", String::from("QuartzOS 0.1 (x86-64)")),
+            ("Kernel", String::from("Rust, preemptive SMP")),
+            ("Host", if host.is_empty() { String::from("unknown") } else { host }),
+            ("CPU", format!("{} ({cores} cores)", cpu.trim())),
+            ("Memory", format!("{} / {}", gib(total.saturating_sub(free)), gib(total))),
+            ("Display", disp),
+            ("Audio", if audio.is_empty() { String::from("none") } else { audio }),
+            ("Uptime", format!("{}h {:02}m {:02}s", up / 3600, (up / 60) % 60, up % 60)),
+        ];
+        self.out("  \x1b[1mzamin\x1b[0m\x1b[2m@\x1b[0m\x1b[1;36mquartz\x1b[0m\n  \x1b[2m-------------\x1b[0m\n");
+        for (k, v) in rows {
+            self.out(&format!("  \x1b[1;36m{k:<8}\x1b[0m {v}\n"));
+        }
+        // a colour strip, like every good fetch
+        let mut strip = String::from("\n  ");
+        for c in [31, 33, 32, 36, 34, 35, 37] {
+            strip.push_str(&format!("\x1b[{c}m### \x1b[0m"));
+        }
+        strip.push_str("\n\n");
+        self.out(&strip);
     }
 
     fn prompt(&self) {
         let mark = if self.last_status == 0 { "\x1b[32m" } else { "\x1b[31m" };
-        self.out(&format!("\x1b[1;34mquartz\x1b[0m {mark}>\x1b[0m "));
+        self.out(&format!("\x1b[1;36mzamin\x1b[0m\x1b[2m@\x1b[0m\x1b[1;35mquartz\x1b[0m \x1b[1;34m~\x1b[0m {mark}>\x1b[0m "));
     }
 
     /// Line editor: printable input, Backspace, Ctrl-C (cancel), Ctrl-L
@@ -210,6 +278,11 @@ impl Shell {
             "clear" => self.out("\x1b[2J\x1b[H"),
             "echo" => self.out(&format!("{}\n", rest.join(" "))),
             "ver" | "about" => self.about(),
+            "fetch" | "neofetch" | "sysinfo" => {
+                self.logo();
+                self.fetch();
+            }
+            "logo" => self.logo(),
             "mem" => self.mem(),
             "cpu" => self.cpu(),
             "uptime" => {
@@ -256,6 +329,7 @@ impl Shell {
              \x20 clear             clear the screen (also Ctrl-L)\n\
              \x20 echo <text>       print text\n\
              \x20 ver | about       version and ABI\n\
+             \x20 fetch             this computer at a glance (also neofetch)\n\
              \x20 mem               physical memory and kernel heap\n\
              \x20 cpu               processor information\n\
              \x20 uptime            time since boot\n\

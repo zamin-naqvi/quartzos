@@ -1,4 +1,4 @@
-//! Bake the UI font (Inter, Regular + faux-Bold) and a set of Phosphor icons
+//! Bake the UI font (Geist, Regular + SemiBold) and a set of Phosphor icons
 //! into coverage atlases for `libquartz::gui`. Same record format as the
 //! kernel's font atlases (see kernel/build.rs).
 
@@ -138,17 +138,23 @@ const ICONS: &[(&str, &str, bool, u32)] = &[
     ("Mouse", "mouse", false, 0xe33a),
     ("SunDim", "sun-dim", false, 0xe474),
     ("SpeakerLow", "speaker-low", false, 0xe44c),
+    // added for menus, Settings and Files
+    ("Bluetooth", "bluetooth", false, 0xe0da),
+    ("Scissors", "scissors", false, 0xeae0),
+    ("ArrowSquareOut", "arrow-square-out", false, 0xe5de),
+    ("CornersOut", "corners-out", false, 0xe1d0),
 ];
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let fonts = format!("{dir}/../../assets/fonts");
-    for f in ["Inter-var.ttf", "Phosphor.ttf", "Phosphor-Fill.ttf"] {
+    for f in ["Geist-Regular.ttf", "Geist-SemiBold.ttf", "Phosphor.ttf", "Phosphor-Fill.ttf"] {
         println!("cargo:rerun-if-changed={fonts}/{f}");
     }
     let load = |f: &str| Font::from_bytes(std::fs::read(format!("{fonts}/{f}")).unwrap().as_slice(), FontSettings::default()).unwrap();
-    let inter = load("Inter-var.ttf");
+    let regular = load("Geist-Regular.ttf");
+    let semibold = load("Geist-SemiBold.ttf");
     let reg = load("Phosphor.ttf");
     let fill = load("Phosphor-Fill.ttf");
 
@@ -156,7 +162,7 @@ fn main() {
     for (wname, bold) in [("REGULAR", false), ("BOLD", true)] {
         let mut faces = String::new();
         for &px in FONT_SIZES {
-            let (meta, atlas, line) = rasterize_face(&inter, px, bold, None);
+            let (meta, atlas, line) = rasterize_face(if bold { &semibold } else { &regular }, px, false, None);
             let m = format!("f_{}_{px}.meta", wname.to_lowercase());
             let a = format!("f_{}_{px}.atlas", wname.to_lowercase());
             std::fs::write(out.join(&m), meta).unwrap();
@@ -167,7 +173,7 @@ fn main() {
     }
     let mut faces = String::new();
     for &px in DISPLAY_SIZES {
-        let (meta, atlas, line) = rasterize_face(&inter, px, false, Some(DISPLAY_CHARS));
+        let (meta, atlas, line) = rasterize_face(&regular, px, false, Some(DISPLAY_CHARS));
         let m = format!("f_display_{px}.meta");
         let a = format!("f_display_{px}.atlas");
         std::fs::write(out.join(&m), meta).unwrap();
@@ -226,6 +232,7 @@ fn rasterize_face(font: &Font, px: u32, bold: bool, only: Option<&str>) -> (Vec<
                 }
             }
         }
+        contrast(&mut bmp);
         let off = atlas.len() as u32;
         atlas.extend_from_slice(&bmp);
         meta.extend_from_slice(&off.to_le_bytes());
@@ -236,4 +243,13 @@ fn rasterize_face(font: &Font, px: u32, bold: bool, only: Option<&str>) -> (Vec<
         meta.extend_from_slice(&((ascent - (m.ymin as f32 + m.height as f32)).round() as i16).to_le_bytes());
     }
     (meta, atlas, line)
+}
+
+/// Text contrast: lift partial coverage a little (coverage^0.8) so dark text
+/// on light backgrounds looks solid instead of thin and grainy.
+fn contrast(bmp: &mut [u8]) {
+    for c in bmp.iter_mut() {
+        let v = *c as f32 / 255.0;
+        *c = (v.powf(0.8) * 255.0 + 0.5).min(255.0) as u8;
+    }
 }

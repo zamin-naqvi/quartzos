@@ -235,6 +235,8 @@ pub mod win {
     pub const CURSOR_ARROW: u32 = 0;
     pub const CURSOR_HAND: u32 = 1;
     pub const CURSOR_TEXT: u32 = 2;
+    /// A paint brush (drawing apps); the tip is the hot spot.
+    pub const CURSOR_BRUSH: u32 = 3;
 
     /// Setting keys for `SET_SETTING`.
     pub const S_ACCENT: u32 = 1;
@@ -282,6 +284,22 @@ pub mod win {
     pub const S_TOPBAR: u32 = 25;
     /// Minimize effect: 0 genie, 1 scale.
     pub const S_MIN_EFFECT: u32 = 26;
+    /// Dock hover effect: 0 magnify, 1 lift, 2 wave, 3 spotlight, 4 none.
+    pub const S_DOCK_HOVER: u32 = 27;
+    /// Top bar hover animation: 0 off, 1 on.
+    pub const S_BAR_HOVER: u32 = 28;
+    /// Touchpad scrolling: 1 content follows the fingers, 0 reversed.
+    pub const S_NATURAL_SCROLL: u32 = 29;
+    /// Touchpad: 1 a tap clicks, 0 only the button clicks.
+    pub const S_TAP_CLICK: u32 = 30;
+    /// Key repeat: 0 slow, 1 normal, 2 fast.
+    pub const S_KEY_REPEAT: u32 = 31;
+    /// Top bar clock shows seconds: 0/1.
+    pub const S_SHOW_SECONDS: u32 = 32;
+    /// Lock screen shows waiting notifications: 0/1.
+    pub const S_LOCK_NOTIFS: u32 = 33;
+    /// Top bar shows the date next to the time: 0/1.
+    pub const S_BAR_DATE: u32 = 34;
     /// Not a setting: lock the screen now.
     pub const S_LOCK_NOW: u32 = 100;
     /// Not a setting: open the desktop's widget editor.
@@ -323,6 +341,14 @@ pub mod win {
         pub open_anim: u32,
         pub topbar: u32,
         pub min_effect: u32,
+        pub dock_hover: u32,
+        pub bar_hover: u32,
+        pub natural_scroll: u32,
+        pub tap_click: u32,
+        pub key_repeat: u32,
+        pub show_seconds: u32,
+        pub lock_notifs: u32,
+        pub bar_date: u32,
     }
 
     impl Default for Settings {
@@ -348,18 +374,26 @@ pub mod win {
                 pointer_speed: 100,
                 mute: false,
                 window_glass: 35,
-                blur: 12,
+                blur: 20,
                 cursor_size: 100,
                 launcher: 0,
                 open_anim: 0,
                 topbar: 0,
                 min_effect: 0,
+                dock_hover: 0,
+                bar_hover: 1,
+                natural_scroll: 1,
+                tap_click: 1,
+                key_repeat: 1,
+                show_seconds: 0,
+                lock_notifs: 1,
+                bar_date: 1,
             }
         }
     }
 
     /// Size of an encoded `SETTINGS` message.
-    pub const SETTINGS_LEN: usize = 27 * 4;
+    pub const SETTINGS_LEN: usize = 35 * 4;
 
     impl Settings {
         pub fn encode(&self) -> [u8; SETTINGS_LEN] {
@@ -392,6 +426,14 @@ pub mod win {
                 self.open_anim,
                 self.topbar,
                 self.min_effect,
+                self.dock_hover,
+                self.bar_hover,
+                self.natural_scroll,
+                self.tap_click,
+                self.key_repeat,
+                self.show_seconds,
+                self.lock_notifs,
+                self.bar_date,
             ];
             for (i, x) in v.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -434,6 +476,14 @@ pub mod win {
                 open_anim: o(24, d.open_anim),
                 topbar: o(25, 0),
                 min_effect: o(26, 0),
+                dock_hover: o(27, d.dock_hover),
+                bar_hover: o(28, d.bar_hover),
+                natural_scroll: o(29, d.natural_scroll),
+                tap_click: o(30, d.tap_click),
+                key_repeat: o(31, d.key_repeat),
+                show_seconds: o(32, d.show_seconds),
+                lock_notifs: o(33, d.lock_notifs),
+                bar_date: o(34, d.bar_date),
             })
         }
     }

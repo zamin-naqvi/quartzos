@@ -19,8 +19,16 @@ use crate::{kbd, mouse};
 
 const MOD_CTRL: u8 = 0x01 | 0x10;
 const MOD_SHIFT: u8 = 0x02 | 0x20;
-const REPEAT_DELAY_MS: u64 = 500;
-const REPEAT_RATE_MS: u64 = 40;
+/// Key repeat speed (Settings > Keyboard): 0 slow, 1 normal, 2 fast.
+pub static REPEAT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+fn repeat_delay() -> u64 {
+    [700, 500, 260][REPEAT.load(core::sync::atomic::Ordering::Relaxed).min(2) as usize]
+}
+
+fn repeat_rate() -> u64 {
+    [90, 40, 24][REPEAT.load(core::sync::atomic::Ordering::Relaxed).min(2) as usize]
+}
 
 #[derive(Default)]
 pub struct Keyboard {
@@ -137,7 +145,7 @@ impl Keyboard {
             newest = Some(k);
         }
         if let Some(k) = newest {
-            self.repeat = Some((k, now + REPEAT_DELAY_MS));
+            self.repeat = Some((k, now + repeat_delay()));
         } else if let Some((k, _)) = self.repeat {
             if !r[2..8].contains(&k) {
                 self.repeat = None;
@@ -158,7 +166,7 @@ impl Keyboard {
         let mut out = Vec::new();
         key_bytes(k, self.mods & MOD_SHIFT != 0, self.caps, self.mods & MOD_CTRL != 0, &mut out);
         kbd::push_bytes(&out);
-        self.repeat = Some((k, now + REPEAT_RATE_MS));
+        self.repeat = Some((k, now + repeat_rate()));
     }
 }
 

@@ -43,15 +43,20 @@ pub enum Kind {
     System,
     Notes,
     Storage,
+    Shortcuts,
 }
 
-pub const KINDS: [(Kind, &str, &str); 5] = [
+pub const KINDS: [(Kind, &str, &str); 6] = [
     (Kind::Clock, "clock", "Clock"),
     (Kind::Calendar, "calendar", "Calendar"),
     (Kind::System, "system", "System"),
     (Kind::Notes, "notes", "Notes"),
     (Kind::Storage, "storage", "Storage"),
+    (Kind::Shortcuts, "shortcuts", "Shortcuts"),
 ];
+
+/// Apps on the Shortcuts widget: the first four when small, all eight wide.
+const SHORTCUTS: [usize; 8] = [0, 1, 7, 3, 11, 12, 5, 2];
 
 impl Kind {
     fn key(self) -> &'static str {
@@ -67,6 +72,7 @@ impl Kind {
             Kind::System => Icon::Monitor,
             Kind::Notes => Icon::Notes,
             Kind::Storage => Icon::Files,
+            Kind::Shortcuts => Icon::Grid,
         }
     }
     /// Launcher app opened by a click.
@@ -77,6 +83,7 @@ impl Kind {
             Kind::System => 2,
             Kind::Notes => 7,
             Kind::Storage => 1,
+            Kind::Shortcuts => 3,
         }
     }
 }
@@ -160,7 +167,7 @@ fn thick(cv: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: i32, c: Rgb) {
 
 // ----------------------------------------------------------------- dates
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
     let yoe = y - era * 400;
@@ -182,21 +189,21 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn days_in(y: i64, m: i64) -> i64 {
+pub(crate) fn days_in(y: i64, m: i64) -> i64 {
     days_from_civil(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1) - days_from_civil(y, m, 1)
 }
 
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub(crate) const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const WDAY: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-struct Upcoming {
-    day: i64,
-    minute: Option<u32>,
-    title: String,
+pub(crate) struct Upcoming {
+    pub day: i64,
+    pub minute: Option<u32>,
+    pub title: String,
 }
 
 /// Next events from the Calendar app's file, today first.
-fn upcoming(today: i64, max: usize) -> Vec<Upcoming> {
+pub(crate) fn upcoming(today: i64, max: usize) -> Vec<Upcoming> {
     let Some(raw) = memfs::read("home/.config/calendar.txt") else { return Vec::new() };
     let text = String::from_utf8_lossy(&raw).into_owned();
     let mut out = Vec::new();
@@ -273,7 +280,7 @@ impl Widgets {
         self.list = vec![
             Widget { kind: Kind::Clock, wide: true, x: 24, y: 64, pick: 0 },
             Widget { kind: Kind::Calendar, wide: false, x: 24, y: 250, pick: 0 },
-            Widget { kind: Kind::System, wide: false, x: 210, y: 250, pick: 0 },
+            Widget { kind: Kind::Shortcuts, wide: false, x: 210, y: 250, pick: 0 },
         ];
     }
 
@@ -402,19 +409,22 @@ impl Widgets {
             let w = self.list[i];
             let (x, y, ww, hh) = w.rect();
             let lifted = self.drag.is_some_and(|d| d.0 == i);
-            let shadow = if lifted { 26 } else { 14 };
-            for k in 1..=4 {
-                let a = (shadow - k * 3).max(3) as u8;
-                cv.fill_round(x - k, y - k + 4, ww + 2 * k, hh + 2 * k, RADIUS + k, (0, 0, 0), a);
+            // a clear edge and shadow, so cards stand out on bright photos too
+            let shadow = if lifted { 34 } else { 24 };
+            for k in 1..=5 {
+                let a = (shadow - k * 4).max(3) as u8;
+                cv.fill_round(x - k, y - k + 5, ww + 2 * k, hh + 2 * k, RADIUS + k, (0, 0, 0), a);
             }
-            cv.mica(x, y, ww, hh, RADIUS, blur, (250, 250, 252), 212);
-            cv.stroke_round(x, y, ww, hh, RADIUS, WHITE, 120, 1.0);
+            cv.mica(x, y, ww, hh, RADIUS, blur, (250, 250, 252), 220);
+            cv.stroke_round(x, y, ww, hh, RADIUS, (0, 0, 0), 34, 1.0);
+            cv.stroke_round(x + 1, y + 1, ww - 2, hh - 2, RADIUS - 1, WHITE, 140, 1.0);
             match w.kind {
                 Kind::Clock => draw_clock(cv, &w, &t, accent),
                 Kind::Calendar => draw_calendar(cv, &w, &t, accent),
                 Kind::System => draw_system(cv, &w, cpu, accent, now),
                 Kind::Notes => draw_notes(cv, &w, accent),
                 Kind::Storage => draw_storage(cv, &w, accent),
+                Kind::Shortcuts => draw_shortcuts(cv, &w, mx, my),
             }
             if self.editing {
                 let hot = (mx - (x + 6)).abs() <= 12 && (my - (y + 6)).abs() <= 12;
@@ -577,7 +587,7 @@ fn draw_calendar(cv: &mut Canvas, w: &Widget, t: &rtc::DateTime, accent: Rgb) {
     }
 }
 
-fn short_day(day: i64, today: i64) -> &'static str {
+pub(crate) fn short_day(day: i64, today: i64) -> &'static str {
     match day - today {
         0 => "Today",
         1 => "Tomorrow",
@@ -602,15 +612,55 @@ fn clip(s: &str, size: i32, max: i32) -> String {
     out
 }
 
-/// A ring of 60 dots, `pct` of them lit.
+/// A solid anti-aliased ring with the first `pct` percent in `col`
+/// (clockwise from 12 o'clock, round ends).
 fn gauge(cv: &mut Canvas, cx: i32, cy: i32, r: i32, pct: u32, col: Rgb, label: &str, value: &str) {
-    let lit = (pct.min(100) * 60 / 100) as i32;
-    for i in 0..60 {
-        let (dx, dy) = dial(i);
-        cv.fill_circle(cx + dx * r / 10000, cy + dy * r / 10000, 3, if i < lit { col } else { TRACK });
+    ring(cv, cx, cy, r, 7, 100, TRACK);
+    if pct > 0 {
+        ring(cv, cx, cy, r, 7, pct.min(100), col);
     }
     font::draw_centered(cv, value, cx - r, cy - 12, 2 * r, INK, 18, true);
     font::draw_centered(cv, label, cx - r, cy + 9, 2 * r, DIM, 12, false);
+}
+
+/// Arc of `pct` percent of a circle, `width` px thick, built from short
+/// anti-aliased segments (1.5 degrees each) so it reads as one smooth ring.
+pub fn ring(cv: &mut Canvas, cx: i32, cy: i32, r: i32, width: i32, pct: u32, col: Rgb) {
+    let steps = (240 * pct.min(100) / 100) as i32;
+    let pt = |i: i32| {
+        let (dx, dy) = dial_fine(i, 4);
+        (cx * 16 + 8 + dx * r * 16 / 10000, cy * 16 + 8 + dy * r * 16 / 10000)
+    };
+    let mut prev = pt(0);
+    for i in 1..=steps.max(1) {
+        let p = pt(i);
+        cv.aa_line16(prev.0, prev.1, p.0, p.1, width * 16, col, 255);
+        prev = p;
+    }
+}
+
+/// Where each app sits on a Shortcuts widget: (app, rect).
+pub fn shortcut_tiles(w: &Widget) -> Vec<(usize, (i32, i32, i32, i32))> {
+    let (x, y, ww, _) = w.rect();
+    let n = if w.wide { 8 } else { 4 };
+    let cols = if w.wide { 4 } else { 2 };
+    let (s, gap) = (56, 14);
+    let gw = cols * s + (cols - 1) * gap;
+    let x0 = x + (ww - gw) / 2;
+    let y0 = y + 22;
+    (0..n).map(|k| (SHORTCUTS[k], (x0 + (k as i32 % cols) * (s + gap), y0 + (k as i32 / cols) * (s + 18), s, s))).collect()
+}
+
+fn draw_shortcuts(cv: &mut Canvas, w: &Widget, mx: i32, my: i32) {
+    for (app, (x, y, s, _)) in shortcut_tiles(w) {
+        let hot = inside(mx, my, (x - 4, y - 4, s + 8, s + 16));
+        let g = if hot { 3 } else { 0 };
+        if let Some((iw, ih, rgba)) = crate::desktop::app_icon_rgba(app) {
+            cv.blit_rgba_scaled((x + 4 - g) as usize, (y - g) as usize, (s - 8 + 2 * g) as usize, (s - 8 + 2 * g) as usize, rgba, iw, ih);
+        }
+        let name = crate::desktop::app_name(app);
+        font::draw_centered(cv, &clip(name, 11, s + 14), x - 9, y + s - 2, s + 18, if hot { INK } else { SUB }, 11, false);
+    }
 }
 
 fn draw_system(cv: &mut Canvas, w: &Widget, cpu: u32, accent: Rgb, now: u64) {
