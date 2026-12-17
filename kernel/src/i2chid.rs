@@ -241,9 +241,21 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
         d.write32(0x14, bar_hi);
     }
     d.write32(0x04, saved_cmd);
-    let Some(bar) = d.bar_mem(0) else {
-        ilog!("i2c : {name}: no memory BAR (lo {:#x} hi {:#x}, power D{})", bar_lo, bar_hi, pm_before);
-        return None;
+    let bar = match d.bar_mem(0) {
+        Some(b) => b,
+        None => {
+            // The firmware left it unassigned (Windows assigns it itself).
+            match assign_bar(d) {
+                Some(b) => {
+                    ilog!("i2c : {name}: firmware gave no BAR (was D{}); assigned {:#x}", pm_before, b);
+                    b
+                }
+                None => {
+                    ilog!("i2c : {name}: no memory BAR (lo {:#x} hi {:#x}, power D{}) and could not assign one", bar_lo, bar_hi, pm_before);
+                    return None;
+                }
+            }
+        }
     };
     d.enable_mmio_dma();
     let base = vmm::map_mmio(bar, 0x1000);
@@ -271,6 +283,69 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
     Some(b)
 }
 
+
+/// Next free address for BARs we assign ourselves (0 = not set up yet).
+/// Intel PCH I2C controllers live at devices 0x15 (I2C0-3), 0x19 (I2C4-5)
+/// and 0x10 (I2C6-7). Other serial-bus functions (0x1f.5 is the BIOS SPI
+/// flash controller) must never be touched.
+fn is_i2c_slot(d: &pci::Device) -> bool {
+    d.vendor == 0x8086 && d.bus == 0 && matches!(d.dev, 0x10 | 0x15 | 0x19)
+}
+
+static NEXT_BAR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Give an unassigned 64-bit memory BAR 0 an address, the way Windows does:
+/// top-down from the top of the CPU's physical address space, where the
+/// PCI root bridge's 64-bit window ends on Intel client platforms. Skips
+/// anything another device's BAR already uses.
+fn assign_bar(d: &pci::Device) -> Option<u64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let lo = d.read32(0x10);
+    if lo & 1 != 0 || (lo >> 1) & 3 != 2 {
+        return None; // only 64-bit memory BARs
+    }
+    // size it with memory decoding off
+    let cmd = d.read32(0x04) & 0xffff;
+    d.write32(0x04, cmd & !0x2);
+    let hi = d.read32(0x14);
+    d.write32(0x10, 0xffff_ffff);
+    d.write32(0x14, 0xffff_ffff);
+    let mask = (d.read32(0x14) as u64) << 32 | (d.read32(0x10) & !0xf) as u64;
+    d.write32(0x10, lo);
+    d.write32(0x14, hi);
+    if mask == 0 {
+        d.write32(0x04, cmd);
+        return None;
+    }
+    let size = (!mask).wrapping_add(1).max(0x1000);
+    if size > 0x10_0000 {
+        d.write32(0x04, cmd);
+        return None;
+    }
+    if NEXT_BAR.load(Relaxed) == 0 {
+        let bits = (unsafe { core::arch::x86_64::__cpuid(0x8000_0008) }.eax & 0xff).clamp(36, 46);
+        NEXT_BAR.store((1u64 << bits) - 0x20_0000, Relaxed);
+    }
+    // addresses other devices already decode
+    let mut used: Vec<u64> = Vec::new();
+    for o in pci::devices() {
+        for n in 0..6 {
+            if let Some(b) = o.bar_mem(n) {
+                used.push(b);
+            }
+        }
+    }
+    let mut addr = NEXT_BAR.load(Relaxed).div_ceil(size) * size;
+    while used.iter().any(|&u| u >= addr && u < addr + size) {
+        addr += size;
+    }
+    NEXT_BAR.store(addr + size, Relaxed);
+    d.write32(0x10, (lo & 0xf) | addr as u32);
+    d.write32(0x14, (addr >> 32) as u32);
+    d.write32(0x04, cmd | 0x2 | 0x4);
+    let got = d.bar_mem(0)?;
+    (got == addr).then_some(addr)
+}
 
 fn le16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -430,7 +505,7 @@ pub fn init() {
     for d in &all {
         ilog!("i2c : serial-bus function {:02x}:{:02x}.{} {:04x}:{:04x}", d.bus, d.dev, d.func, d.vendor, d.device);
     }
-    let any = all.iter().any(|d| d.vendor == 0x8086);
+    let any = all.iter().any(is_i2c_slot);
     if !any {
         ilog!("i2c : no Intel serial IO controllers");
     }
@@ -440,7 +515,7 @@ pub fn init() {
 /// Kernel thread: find touchpads and touch screens, then poll them.
 pub fn touchpad_main() {
     let mut buses: Vec<Bus> = Vec::new();
-    for d in pci::find_class(0x0c, 0x80).iter().filter(|d| d.vendor == 0x8086) {
+    for d in pci::find_class(0x0c, 0x80).iter().filter(|d| is_i2c_slot(d)) {
         match open_controller(d) {
             Some(b) => {
                 ilog!("i2c : {}: DesignWare I2C ({:04x}), FIFO {}", b.name, d.device, b.fifo);

@@ -428,6 +428,7 @@ struct Shell {
     ilog_saved: u64,
     ilog_at: u64,
     ps2_reported: bool,
+    ps2_late: bool,
     ps2_packets: u64,
     bg: Vec<u32>,
     blur: Vec<u32>,
@@ -452,6 +453,12 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     let (bg, blur) = cv.wallpaper_layers(assets::WALL_RGB, assets::WALL_W, assets::WALL_H);
     shell.bg = bg;
     shell.blur = blur;
+    if h >= 1000 {
+        // native resolution on a big screen: default to larger text and dock
+        // (a saved preference still wins)
+        shell.apply_setting(win::S_TEXT_SIZE, 2);
+        shell.apply_setting(win::S_DOCK_SIZE, 2);
+    }
     shell.load_prefs();
     shell.widgets.load();
     shell.build_cursor();
@@ -539,6 +546,13 @@ impl Shell {
                 None
             }
         };
+        // big screens (drawn at native resolution): roomier built-in windows
+        if h >= 1000 {
+            for wn in wins.iter_mut() {
+                let (nw, nh) = (wn.nw * 5 / 4, wn.nh * 5 / 4);
+                *wn = Win::new((w - nw) / 2, (wn.ny * 5 / 4).min(h - nh - 120).max(60), nw, nh);
+            }
+        }
         // terminal opens on boot
         wins[0].open = true;
         wins[0].aw = wins[0].nw as f32;
@@ -626,6 +640,7 @@ impl Shell {
             ilog_saved: 0,
             ilog_at: 0,
             ps2_reported: false,
+            ps2_late: false,
             ps2_packets: 0,
             bg: Vec::new(),
             blur: Vec::new(),
@@ -1133,10 +1148,25 @@ impl Shell {
             win::LIMITS => {
                 let (Some(id), Some(mw), Some(mh)) = (win::word(d, 1), win::word(d, 2), win::word(d, 3)) else { return };
                 if let Some(s) = ext_of(self, id) {
+                    let mut fresh = false;
                     if let Some(e) = self.ext[s].as_mut() {
+                        fresh = !e.resizable;
                         e.resizable = true;
                         e.min_w = mw.clamp(120, win::MAX_DIM);
                         e.min_h = mh.clamp(80, win::MAX_DIM);
+                    }
+                    // On a big screen a new resizable window opens 1.25x
+                    // larger (the app redraws at that size, so it stays sharp).
+                    if fresh && self.h >= 1000 && !self.wins[s].maxed {
+                        let (_, _, aw, ah) = self.work_area();
+                        let wn = &mut self.wins[s];
+                        let nw = (wn.nw * 5 / 4).min(aw * 9 / 10);
+                        let nh = (wn.nh * 5 / 4).min(ah * 9 / 10);
+                        let (cx, cy) = (wn.nx + wn.nw / 2, wn.ny + wn.nh / 2);
+                        wn.nw = nw;
+                        wn.nh = nh;
+                        wn.nx = (cx - nw / 2).clamp(10, (self.w - nw - 10).max(10));
+                        wn.ny = (cy - nh / 2).clamp(54, (self.h - nh - 90).max(54));
                     }
                     self.dirty = true;
                 }
@@ -1643,14 +1673,14 @@ impl Shell {
             self.ps2_packets = mouse::packets();
             crate::ilog!("ps/2: the TrackPoint / PS/2 mouse is sending movement");
         }
+        if !self.ps2_late && now > 40_000 {
+            self.ps2_late = true;
+            crate::ilog!("ps/2 after 40 s: {}", mouse::diag());
+        }
         if !self.ps2_reported && now > 12_000 {
             self.ps2_reported = true;
-            crate::ilog!(
-                "ps/2: pointer reset reply {:#x}, {} packets so far; touch: {}",
-                mouse::reset_reply(),
-                mouse::packets(),
-                crate::inputlog::touchpad()
-            );
+            crate::ilog!("ps/2: {}", mouse::diag());
+            crate::ilog!("touch: {}", crate::inputlog::touchpad());
         }
         let v = crate::inputlog::version();
         if v != self.ilog_saved && now.wrapping_sub(self.ilog_at) > 2000 {
@@ -2666,14 +2696,15 @@ impl Shell {
         let ty = dy + dy / 5;
         let dw = font::measure(&self.date, F_HEAD, true);
         font::draw(cv, &self.date, (w - dw) / 2, h / 5 - 6 + ty, (236, 238, 244), F_HEAD, true);
-        let cw = font::measure(&self.clock, F_CLOCK, true);
-        font::draw(cv, &self.clock, (w - cw) / 2, h / 5 + 24 + ty, WHITE, F_CLOCK, true);
+        let fc = if h >= 1000 { 96 } else { F_CLOCK };
+        let cw = font::measure(&self.clock, fc, true);
+        font::draw(cv, &self.clock, (w - cw) / 2, h / 5 + 24 + ty, WHITE, fc, true);
         // waiting notifications, as one quiet line
         let n = self.notifs.len();
         if n > 0 {
             let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
             let sw = font::measure(&s, F_SMALL, true) + 28;
-            let (sx, sy) = ((w - sw) / 2, h / 5 + 112 + ty);
+            let (sx, sy) = ((w - sw) / 2, h / 5 + 40 + fc * 6 / 5 + ty);
             cv.fill_round(sx, sy, sw, 28, 9, WHITE, 40);
             font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
         }

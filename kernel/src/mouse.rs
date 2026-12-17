@@ -136,7 +136,32 @@ pub fn init() {
     mouse_cmd(0xF3);
     mouse_cmd(100); // normal sample rate
 
-    mouse_cmd(0xF4); // enable data reporting
+    // drop late replies so the enable's ACK is read correctly
+    for _ in 0..16 {
+        if status() & 0x01 == 0 {
+            break;
+        }
+        let _ = read_data();
+    }
+    // enable data reporting; retry once if it isn't acknowledged
+    let mut ack = 0u8;
+    for _ in 0..2 {
+        write_cmd(0xD4);
+        write_data(0xF4);
+        if wait_output_full() {
+            ack = read_data();
+        }
+        if ack == 0xFA {
+            break;
+        }
+    }
+    // the aux port and IRQ12 on again (some commands above can reset them)
+    write_cmd(0xA8);
+    write_cmd(0x20);
+    let cfg = if wait_output_full() { read_data() } else { 0 };
+    write_cmd(0x60);
+    write_data((cfg | 0x03) & !0x30);
+    SETUP.store(id as u32 | (cfg as u32) << 8 | (ack as u32) << 16, Ordering::Relaxed);
 }
 
 /// Is wheel reporting active?
@@ -151,6 +176,10 @@ pub fn take_wheel() -> i32 {
 
 /// Called by the IRQ 12 handler with the byte available on port 0x60.
 pub fn on_byte(byte: u8) {
+    let n = AUX_BYTES.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        FIRST.fetch_or((byte as u64) << (n * 8), Ordering::Relaxed);
+    }
     let mut st = STATE.lock();
     match st.cycle {
         0 => {
@@ -268,6 +297,27 @@ static RESET_REPLY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 pub fn reset_reply() -> u32 {
     RESET_REPLY.load(Ordering::Relaxed)
+}
+
+static AUX_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FIRST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SETUP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// One line about the PS/2 pointer for the input log.
+pub fn diag() -> alloc::string::String {
+    let s = SETUP.load(Ordering::Relaxed);
+    alloc::format!(
+        "reset reply {:#x}, id {}, config {:#04x}, enable ack {:#04x}; {} aux bytes (first {:016x}), {} IRQ12s, {} packets",
+        reset_reply(),
+        s & 0xff,
+        (s >> 8) & 0xff,
+        (s >> 16) & 0xff,
+        AUX_BYTES.load(Ordering::Relaxed),
+        FIRST.load(Ordering::Relaxed).swap_bytes(),
+        IRQS.load(Ordering::Relaxed),
+        packets()
+    )
 }
 
 /// Current cursor position.

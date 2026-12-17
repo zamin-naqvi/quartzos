@@ -221,7 +221,8 @@ extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn mouse_handler(_frame: InterruptStackFrame) {
-    crate::kbd::drain_i8042();
+    crate::mouse::IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::kbd::drain_i8042_aux_first();
     apic::eoi();
 }
 

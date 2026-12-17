@@ -16,7 +16,7 @@ const LOGO_SIZE: u32 = 240;
 const WALL_W: u32 = 1280;
 const WALL_H: u32 = 800;
 /// UI font pixel sizes to pre-rasterize. The kernel snaps to the nearest.
-const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28, 40, 64];
+const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28, 40, 64, 96];
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();

@@ -56,17 +56,27 @@ fn read_data() -> u8 {
 /// real controllers the two can arrive out of step). Called from both IRQ
 /// handlers and, as a fallback for a lost interrupt, from the desktop loop.
 pub fn drain_i8042() {
+    drain(false);
+}
+
+/// From the IRQ12 handler: the first byte is pointer data even if this
+/// controller doesn't set the status AUX bit (some embedded controllers).
+pub fn drain_i8042_aux_first() {
+    drain(true);
+}
+
+fn drain(aux_first: bool) {
     if !PRESENT.load(Ordering::Relaxed) {
         return;
     }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        for _ in 0..32 {
+        for i in 0..32 {
             let st = status();
             if st & 0x01 == 0 {
                 break;
             }
             let b = read_data();
-            if st & 0x20 != 0 {
+            if st & 0x20 != 0 || (aux_first && i == 0) {
                 crate::mouse::on_byte(b);
             } else {
                 on_scancode(b);

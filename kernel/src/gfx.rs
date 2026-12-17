@@ -186,14 +186,14 @@ fn lerp_px(a: u32, b: u32, w: u32) -> u32 {
 /// UI scale (in 1/1000) for a screen: about 800 logical rows, so a
 /// 1920x1200 laptop shows the same layout as a 1280x800 one, just sharper.
 fn ui_scale(pw: usize, ph: usize) -> u32 {
-    let want = (ph as u32 * 1000 / 800).min(pw as u32 * 1000 / 1280);
-    let mut s = 1000;
-    for c in [1250u32, 1500, 2000] {
-        if c <= want + 60 {
-            s = c;
-        }
+    // Upscaling blurs, so screens up to ~1600 rows draw at native resolution
+    // (the desktop uses bigger text, dock and windows there instead). Only
+    // 4K-class screens get an exact 2x.
+    if ph >= 1800 && pw >= 2880 {
+        2000
+    } else {
+        1000
     }
-    s
 }
 
 impl Canvas {
