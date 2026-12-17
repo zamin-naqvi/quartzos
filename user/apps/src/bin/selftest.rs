@@ -140,7 +140,7 @@ fn abi_v2(t: &mut T) {
         }
         m.extend_from_slice(b"selftest");
         ch.send_with(&m, shm.0.dup()?)?;
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 256];
         let mut id = None;
         let mut got_settings = false;
         for _ in 0..4 {
@@ -172,7 +172,7 @@ fn abi_v2(t: &mut T) {
             m.extend_from_slice(&v.to_le_bytes());
         }
         ch.send_with(&m, shm.0.dup()?)?;
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 256];
         let mut created = false;
         while libquartz::ipc::wait(&[ch.0.raw()], 300).is_ok() {
             if let Ok(r) = ch.try_recv(&mut b) {

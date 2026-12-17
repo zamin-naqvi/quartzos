@@ -221,16 +221,16 @@ connecting, the desktop sends `SETTINGS`, and again on every change.
 | 4 `CURSOR` | app → desktop | `id, shape` | Pointer over the content: 0 arrow, 1 hand, 2 text. |
 | 5 `CLOSE` | app → desktop | `id` | Close (animated). |
 | 6 `GET_SETTINGS` | app → desktop | — | Reply: `SETTINGS`. |
-| 8 `NOTIFY` | app → desktop | `title` NUL `body` (UTF-8, after the opcode) | Show a notification banner (also kept in the notification centre). Title ≤ 40, body ≤ 120 characters; longer text is cut. |
+| 8 `NOTIFY` | app → desktop | `title` NUL `body` (UTF-8, after the opcode) | Show a notification banner (also kept in the notification centre). Title ≤ 40, body ≤ 160 characters; longer text is cut. Clicking the notification opens the app that posted it. |
 | 9 `BUFFER` | app → desktop | `id, w, h` + attached shared memory | Replace the window's pixel buffer (the answer to `RESIZED`). Same size rules as `CREATE`. |
 | 10 `LIMITS` | app → desktop | `id, min_w, min_h` | The window may be resized (edges and corners) and maximized, down to this content size. Without it a window keeps its size and its maximize button is disabled. |
-| 7 `SET_SETTING` | app → desktop | `key, value` | Change a desktop setting (the Settings app): 1 accent (`0xRRGGBB`), 2 animations, 3 shared-element transitions, 4 cursor theme (0–2), 5 brightness (30–100), 6 volume (0–100). |
+| 7 `SET_SETTING` | app → desktop | `key, value` | Change a desktop setting (the Settings app): 1 accent (`0xRRGGBB`), 2 animations, 3 shared-element transitions, 4 cursor theme (0–2), 5 brightness (30–100), 6 volume (0–100), 7 wallpaper (0 built-in, 1 the picture in `home/.config/wallpaper.qwp`: `"QWP1"`, `w`, `h`, then RGB bytes; setting it reloads the file), 8 text size (0 small, 1 default, 2 large, 3 larger), 9 bold text, 10 Do Not Disturb, 11 banners, 12 night light, 13 night-light warmth (0–100), 14 dock size (0–2), 15 24-hour clock, 16 auto-lock minutes (0 = never), 17 reduce transparency, 18 pointer speed (40–250 %), 19 mute. Actions: 100 lock the screen now, 101 open the widget editor. The desktop saves settings in `home/.config/desktop.conf`. |
 | 100 `CREATED` | desktop → app | `id` | |
 | 101 `MOUSE` | desktop → app | `id, kind, x, y, extra` | Content coordinates. `kind`: 0 move (`extra` = button held), 1 down, 2 up, 3 leave, 4 wheel (`extra` = notches, positive towards the user), 5 right button pressed (open a context menu). After a press, moves and the release go to the same window even outside it. |
 | 102 `KEY` | desktop → app | `id, byte` | Console-protocol bytes (see below) for the focused window. |
 | 104 `CLOSE_REQUESTED` | desktop → app | `id` | The user clicked the close button; the app decides (e.g. ask to save). |
 | 106 `RESIZED` | desktop → app | `id, w, h` | The content area is now `w`x`h`: draw at that size and send `BUFFER`. Until the new buffer arrives the desktop shows the last frame unscaled. |
-| 105 `SETTINGS` | desktop → app | `accent, animations, transitions, cursor_theme, brightness, volume, wallpaper` | |
+| 105 `SETTINGS` | desktop → app | `accent, animations, transitions, cursor_theme, brightness, volume, wallpaper, text_size, bold_text, dnd, banners, night, night_warmth, dock_size, clock_24h, auto_lock, reduce_transparency, pointer_speed, mute` (80 bytes) | Readers accept the older 8-word form and use defaults for the missing fields. `libquartz` applies text size and bold text to every app's text. |
 
 Windows of a disconnected client close automatically. Window ids are only
 meaningful on the channel that created them.
@@ -244,7 +244,8 @@ struct SysInfo {            // 80 bytes in v1
     abi_version: u32, cores: u32, tick_hz: u32, process_count: u32,
     uptime_ms: u64, mem_total: u64, mem_free: u64,
     kernel_heap_used: u64, kernel_heap_total: u64,
-    cpu_vendor: [u8; 12], _reserved: u32,
+    cpu_vendor: [u8; 12],
+    display: u32,           // screen width << 16 | height (was reserved, 0 before the desktop starts)
     cpu_features: u64,      // bit0 APIC, bit1 x2APIC, bit2 TSC, bit3 SSE2
 }
 

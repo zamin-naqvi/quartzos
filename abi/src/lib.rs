@@ -157,6 +157,8 @@ pub const FS_APPEND: u64 = 1;
 /// driver yet) and are lost at reboot.
 pub const HOME: &str = "home/";
 pub const MAX_FILE: usize = 4 * 1024 * 1024;
+/// Total bytes all files under `home/` may take.
+pub const HOME_CAPACITY: usize = 64 * 1024 * 1024;
 
 /// Window protocol (v2), spoken over a channel connected to the port
 /// [`win::PORT`]. Every message starts with a little-endian `u32` opcode.
@@ -182,7 +184,10 @@ pub const MAX_FILE: usize = 4 * 1024 * 1024;
 /// * `FOCUS   {id, focused: u32}`
 /// * `CLOSE_REQUESTED {id}` — the user clicked the close button.
 /// * `SETTINGS {accent: u32 (0xRRGGBB), animations: u32, transitions: u32,
-///   cursor_theme: u32, brightness: u32 (30..100), volume: u32, wallpaper: u32}`
+///   cursor_theme: u32, brightness: u32 (30..100), volume: u32, wallpaper: u32,
+///   text_size, bold_text, dnd, banners, night, night_warmth, dock_size,
+///   clock_24h, auto_lock, reduce_transparency, pointer_speed, mute}` (all `u32`;
+///   see [`win::Settings`]). Readers accept the older 8-word form.
 pub mod win {
     pub const PORT: &str = "quartz.window";
 
@@ -232,7 +237,38 @@ pub mod win {
     pub const S_CURSOR_THEME: u32 = 4;
     pub const S_BRIGHTNESS: u32 = 5;
     pub const S_VOLUME: u32 = 6;
+    /// `0` = the built-in wallpaper, `1` = the picture in [`WALLPAPER_FILE`].
+    /// Setting it (even to the same value) makes the desktop reload the file.
     pub const S_WALLPAPER: u32 = 7;
+    /// Text size step: 0 small, 1 default, 2 large, 3 larger.
+    pub const S_TEXT_SIZE: u32 = 8;
+    /// Draw all text bold.
+    pub const S_BOLD_TEXT: u32 = 9;
+    pub const S_DND: u32 = 10;
+    /// Show notification banners (they always go to the notification centre).
+    pub const S_BANNERS: u32 = 11;
+    /// Night light on/off, and its warmth 0..100.
+    pub const S_NIGHT: u32 = 12;
+    pub const S_NIGHT_WARMTH: u32 = 13;
+    /// Dock icon size: 0 small, 1 medium, 2 large.
+    pub const S_DOCK_SIZE: u32 = 14;
+    pub const S_CLOCK_24H: u32 = 15;
+    /// Lock the screen after this many idle minutes (0 = never).
+    pub const S_AUTO_LOCK: u32 = 16;
+    /// Solid panels instead of frosted glass.
+    pub const S_REDUCE_TRANSPARENCY: u32 = 17;
+    /// Pointer speed in percent (40..250) for mice and touchpads.
+    pub const S_POINTER_SPEED: u32 = 18;
+    /// Output muted.
+    pub const S_MUTE: u32 = 19;
+    /// Not a setting: lock the screen now.
+    pub const S_LOCK_NOW: u32 = 100;
+    /// Not a setting: open the desktop's widget editor.
+    pub const S_EDIT_WIDGETS: u32 = 101;
+
+    /// Custom wallpaper written by the Settings app: `b"QWP1"`, `w: u32`,
+    /// `h: u32` (little-endian), then `w*h` RGB bytes.
+    pub const WALLPAPER_FILE: &str = "home/.config/wallpaper.qwp";
 
     /// Largest window buffer (pixels per side).
     pub const MAX_DIM: u32 = 1600;
@@ -247,6 +283,18 @@ pub mod win {
         pub brightness: u32,
         pub volume: u32,
         pub wallpaper: u32,
+        pub text_size: u32,
+        pub bold_text: bool,
+        pub dnd: bool,
+        pub banners: bool,
+        pub night: bool,
+        pub night_warmth: u32,
+        pub dock_size: u32,
+        pub clock_24h: bool,
+        pub auto_lock: u32,
+        pub reduce_transparency: bool,
+        pub pointer_speed: u32,
+        pub mute: bool,
     }
 
     impl Default for Settings {
@@ -259,13 +307,28 @@ pub mod win {
                 brightness: 100,
                 volume: 70,
                 wallpaper: 0,
+                text_size: 1,
+                bold_text: false,
+                dnd: false,
+                banners: true,
+                night: false,
+                night_warmth: 50,
+                dock_size: 1,
+                clock_24h: true,
+                auto_lock: 0,
+                reduce_transparency: false,
+                pointer_speed: 100,
+                mute: false,
             }
         }
     }
 
+    /// Size of an encoded `SETTINGS` message.
+    pub const SETTINGS_LEN: usize = 20 * 4;
+
     impl Settings {
-        pub fn encode(&self) -> [u8; 32] {
-            let mut b = [0u8; 32];
+        pub fn encode(&self) -> [u8; SETTINGS_LEN] {
+            let mut b = [0u8; SETTINGS_LEN];
             let v = [
                 SETTINGS,
                 self.accent,
@@ -275,17 +338,33 @@ pub mod win {
                 self.brightness,
                 self.volume,
                 self.wallpaper,
+                self.text_size,
+                self.bold_text as u32,
+                self.dnd as u32,
+                self.banners as u32,
+                self.night as u32,
+                self.night_warmth,
+                self.dock_size,
+                self.clock_24h as u32,
+                self.auto_lock,
+                self.reduce_transparency as u32,
+                self.pointer_speed,
+                self.mute as u32,
             ];
             for (i, x) in v.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
             }
             b
         }
+        /// Decode a `SETTINGS` message. Fields after `wallpaper` were added
+        /// later; a shorter message leaves them at their defaults.
         pub fn decode(m: &[u8]) -> Option<Settings> {
             let r = |i: usize| m.get(i * 4..i * 4 + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
             if r(0)? != SETTINGS {
                 return None;
             }
+            let d = Settings::default();
+            let o = |i: usize, def: u32| r(i).unwrap_or(def);
             Some(Settings {
                 accent: r(1)?,
                 animations: r(2)? != 0,
@@ -294,6 +373,18 @@ pub mod win {
                 brightness: r(5)?,
                 volume: r(6)?,
                 wallpaper: r(7)?,
+                text_size: o(8, d.text_size),
+                bold_text: o(9, 0) != 0,
+                dnd: o(10, 0) != 0,
+                banners: o(11, 1) != 0,
+                night: o(12, 0) != 0,
+                night_warmth: o(13, d.night_warmth),
+                dock_size: o(14, d.dock_size),
+                clock_24h: o(15, 1) != 0,
+                auto_lock: o(16, 0),
+                reduce_transparency: o(17, 0) != 0,
+                pointer_speed: o(18, d.pointer_speed),
+                mute: o(19, 0) != 0,
             })
         }
     }
@@ -449,7 +540,9 @@ pub struct SysInfo {
     pub kernel_heap_used: u64,
     pub kernel_heap_total: u64,
     pub cpu_vendor: [u8; 12],
-    pub _reserved: u32,
+    /// Screen size as `width << 16 | height` (0 before the desktop starts).
+    /// This word was reserved before, so the struct layout is unchanged.
+    pub display: u32,
     /// bit 0 APIC, 1 x2APIC, 2 TSC, 3 SSE2
     pub cpu_features: u64,
 }

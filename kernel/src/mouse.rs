@@ -31,6 +31,15 @@ static STATE: IrqMutex<PacketState> = IrqMutex::new(PacketState { cycle: 0, byte
 static WHEEL_MODE: AtomicBool = AtomicBool::new(false);
 /// Wheel notches since the last 	ake_wheel (positive = towards the user).
 static WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Pointer speed in percent, and the sub-pixel remainders it leaves.
+static SPEED: AtomicI32 = AtomicI32::new(100);
+static REM_X: AtomicI32 = AtomicI32::new(0);
+static REM_Y: AtomicI32 = AtomicI32::new(0);
+
+/// Set the pointer speed for relative devices (percent, 40..250).
+pub fn set_speed(pct: u32) {
+    SPEED.store(pct.clamp(40, 250) as i32, Ordering::Relaxed);
+}
 
 fn status() -> u8 {
     unsafe { Port::<u8>::new(STATUS_CMD).read() }
@@ -190,6 +199,18 @@ pub fn take_right_click() -> bool {
 /// Relative motion in screen directions (y grows downwards), from any
 /// pointing device (PS/2, USB mouse). `wheel` > 0 scrolls towards the user.
 pub fn move_by(dx: i32, dy: i32, buttons: u8, wheel: i32) {
+    // Scale by the pointer-speed preference, carrying the remainder so slow
+    // motion is not lost.
+    let speed = SPEED.load(Ordering::Relaxed);
+    let (dx, dy) = if speed == 100 {
+        (dx, dy)
+    } else {
+        let sx = dx * speed + REM_X.load(Ordering::Relaxed);
+        let sy = dy * speed + REM_Y.load(Ordering::Relaxed);
+        REM_X.store(sx % 100, Ordering::Relaxed);
+        REM_Y.store(sy % 100, Ordering::Relaxed);
+        (sx / 100, sy / 100)
+    };
     let nx = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, MAX_X.load(Ordering::Relaxed));
     let ny = (MOUSE_Y.load(Ordering::Relaxed) + dy).clamp(0, MAX_Y.load(Ordering::Relaxed));
     MOUSE_X.store(nx, Ordering::Relaxed);

@@ -133,6 +133,11 @@ const ICONS: &[(&str, &str, bool, u32)] = &[
     ("MusicNotes", "music-notes", true, 0xe340),
     ("SpeakerSlash", "speaker-slash", false, 0xe45a),
     ("FrameCorners", "frame-corners", false, 0xe626),
+    // settings
+    ("Lock", "lock-simple", false, 0xe308),
+    ("Mouse", "mouse", false, 0xe33a),
+    ("SunDim", "sun-dim", false, 0xe474),
+    ("SpeakerLow", "speaker-low", false, 0xe44c),
 ];
 
 fn main() {

@@ -55,9 +55,49 @@ const F_CLOCK: i32 = 64;
 
 const NAPPS: usize = 13;
 const TITLE_H: i32 = 38;
-const NOTIF_W: i32 = 348;
-const CC_W: i32 = 320;
-const CC_H: i32 = 356;
+const NOTIF_W: i32 = 360;
+const CC_W: i32 = 340;
+const CC_H: i32 = 344;
+
+/// A rectangle (x, y, w, h).
+type R = (i32, i32, i32, i32);
+
+/// Where everything in the Control Centre sits (drawing and clicks share it).
+struct CcLayout {
+    /// Do Not Disturb, Night Light, Mute, Lock Screen.
+    tiles: [R; 4],
+    card: R,
+    /// Slider tracks (hit boxes are the full row height).
+    bright: R,
+    vol: R,
+    mute: R,
+    settings: R,
+    restart: R,
+    power: R,
+}
+
+fn cc_layout(x: i32, y: i32) -> CcLayout {
+    let (pad, gap) = (14, 10);
+    let tw = (CC_W - pad * 2 - gap) / 2;
+    let th = 60;
+    let t = |c: i32, r: i32| (x + pad + c * (tw + gap), y + pad + r * (th + gap), tw, th);
+    let cy = y + pad + 2 * th + gap + 12;
+    let card = (x + pad, cy, CC_W - pad * 2, 124);
+    let tx = x + pad + 52;
+    let tw2 = CC_W - pad * 2 - 52 - 18;
+    let fy = cy + card.3 + 12;
+    let power = (x + CC_W - pad - 40, fy, 40, 40);
+    CcLayout {
+        tiles: [t(0, 0), t(1, 0), t(0, 1), t(1, 1)],
+        card,
+        bright: (tx, cy + 30, tw2, 28),
+        vol: (tx, cy + 84, tw2, 28),
+        mute: (x + pad + 10, cy + 84, 30, 28),
+        settings: (x + pad, fy, 128, 40),
+        restart: (power.0 - 8 - 40, fy, 40, 40),
+        power,
+    }
+}
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
@@ -80,6 +120,55 @@ const PROGRAMS: [(usize, &str); 11] = [
     (11, "bin/photos"),
     (12, "bin/music"),
 ];
+
+/// Names of the settings in `desktop.conf`.
+const PREF_KEYS: [(&str, u32); 19] = [
+    ("accent", win::S_ACCENT),
+    ("animations", win::S_ANIMATIONS),
+    ("transitions", win::S_TRANSITIONS),
+    ("cursor_theme", win::S_CURSOR_THEME),
+    ("brightness", win::S_BRIGHTNESS),
+    ("volume", win::S_VOLUME),
+    ("mute", win::S_MUTE),
+    ("wallpaper", win::S_WALLPAPER),
+    ("text_size", win::S_TEXT_SIZE),
+    ("bold_text", win::S_BOLD_TEXT),
+    ("do_not_disturb", win::S_DND),
+    ("banners", win::S_BANNERS),
+    ("night_light", win::S_NIGHT),
+    ("night_warmth", win::S_NIGHT_WARMTH),
+    ("dock_size", win::S_DOCK_SIZE),
+    ("clock_24h", win::S_CLOCK_24H),
+    ("auto_lock", win::S_AUTO_LOCK),
+    ("reduce_transparency", win::S_REDUCE_TRANSPARENCY),
+    ("pointer_speed", win::S_POINTER_SPEED),
+];
+
+/// The value of setting `key` in `s` (as sent with `SET_SETTING`).
+fn setting_value(s: &win::Settings, key: u32) -> u32 {
+    match key {
+        win::S_ACCENT => s.accent,
+        win::S_ANIMATIONS => s.animations as u32,
+        win::S_TRANSITIONS => s.transitions as u32,
+        win::S_CURSOR_THEME => s.cursor_theme,
+        win::S_BRIGHTNESS => s.brightness,
+        win::S_VOLUME => s.volume,
+        win::S_MUTE => s.mute as u32,
+        win::S_WALLPAPER => s.wallpaper,
+        win::S_TEXT_SIZE => s.text_size,
+        win::S_BOLD_TEXT => s.bold_text as u32,
+        win::S_DND => s.dnd as u32,
+        win::S_BANNERS => s.banners as u32,
+        win::S_NIGHT => s.night as u32,
+        win::S_NIGHT_WARMTH => s.night_warmth,
+        win::S_DOCK_SIZE => s.dock_size,
+        win::S_CLOCK_24H => s.clock_24h as u32,
+        win::S_AUTO_LOCK => s.auto_lock,
+        win::S_REDUCE_TRANSPARENCY => s.reduce_transparency as u32,
+        win::S_POINTER_SPEED => s.pointer_speed,
+        _ => 0,
+    }
+}
 
 fn program_of(app: usize) -> Option<&'static str> {
     PROGRAMS.iter().find(|(a, _)| *a == app).map(|(_, p)| *p)
@@ -228,7 +317,14 @@ impl Win {
 struct Notif {
     title: String,
     body: String,
+    /// The launcher app that posted it (None = the system).
+    app: Option<usize>,
+    /// When it arrived (ms since boot).
+    at: u64,
 }
+
+/// Dock icon size in px (Settings > Desktop & Dock).
+static DOCK_ICON: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(54);
 
 struct Shell {
     w: i32,
@@ -280,6 +376,10 @@ struct Shell {
     /// Preferences as last written to `home/.config/desktop.conf`.
     prefs_saved: Option<(win::Settings, bool)>,
     cc_pos: f32,
+    /// Control Centre slider being dragged: 1 brightness, 2 volume.
+    cc_drag: u8,
+    /// A notification banner is on screen (to repaint when it goes).
+    toast_shown: bool,
     lib_open: bool,
     lib_pos: f32,
     accent: Rgb,
@@ -303,6 +403,25 @@ struct Shell {
     date: String,
     last_rtc_s: u64,
     mute: bool,
+    /// Text size step 0..3 (1 = default) and bold text.
+    text_size: u32,
+    bold_text: bool,
+    /// Show banners for new notifications.
+    banners: bool,
+    night: bool,
+    night_warmth: u32,
+    dock_size: u32,
+    clock_24h: bool,
+    /// Lock after this many idle minutes (0 = never).
+    auto_lock: u32,
+    reduce_transparency: bool,
+    pointer_speed: u32,
+    /// 0 built-in wallpaper, 1 the custom picture file.
+    wallpaper: u32,
+    /// Last keyboard/mouse activity (for auto-lock).
+    last_input: u64,
+    /// The wallpaper choice changed: rebuild the layers next frame.
+    wall_reload: bool,
     bg: Vec<u32>,
     blur: Vec<u32>,
     dirty: bool,
@@ -320,6 +439,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     let mut cv = Canvas::new(fb);
     let (w, h) = (cv.width() as i32, cv.height() as i32);
     mouse::set_bounds(w, h);
+    crate::process::set_display(w as u32, h as u32);
 
     let mut shell = Shell::new(w, h, Sys { cores, total_mib });
     let (bg, blur) = cv.wallpaper_layers(assets::WALL_RGB, assets::WALL_W, assets::WALL_H);
@@ -351,6 +471,9 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             perf_loops = 0;
         }
         shell.update(now);
+        if shell.wall_reload {
+            shell.rebuild_wallpaper(&cv);
+        }
         if shell.dirty {
             let t = apic::now_ms();
             shell.draw(&mut cv, now);
@@ -454,6 +577,8 @@ impl Shell {
             power_go: None,
             prefs_saved: None,
             cc_pos: 0.0,
+            cc_drag: 0,
+            toast_shown: false,
             lib_open: false,
             lib_pos: 0.0,
             accent: SWATCHES[0],
@@ -477,6 +602,19 @@ impl Shell {
             date: String::new(),
             last_rtc_s: u64::MAX,
             mute: false,
+            text_size: 1,
+            bold_text: false,
+            banners: true,
+            night: false,
+            night_warmth: 50,
+            dock_size: 1,
+            clock_24h: true,
+            auto_lock: 0,
+            reduce_transparency: false,
+            pointer_speed: 100,
+            wallpaper: 0,
+            last_input: 0,
+            wall_reload: false,
             bg: Vec::new(),
             blur: Vec::new(),
             dirty: true,
@@ -556,7 +694,8 @@ impl Shell {
         if let Some(i) = self.top_at(mx, my) {
             let (x, y, ww, _) = self.wins[i].rect();
             if my < y + TITLE_H {
-                return if mx >= x + ww - 82 { Hand } else { Arrow };
+                let c = ctl_capsule(&ctl_rects(x, y, ww));
+                return if inside(mx, my, c.0, c.1, c.2, c.3) { Hand } else { Arrow };
             }
             if let Some(e) = &self.ext[i] {
                 return match e.cursor {
@@ -601,49 +740,33 @@ impl Shell {
     }
 
     fn load_prefs(&mut self) {
-        let Some(raw) = crate::memfs::read(PREFS) else { return };
-        let text = String::from_utf8_lossy(&raw);
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim(), v.trim());
-            let num = v.parse::<u32>().ok();
-            match k {
-                "accent" => {
-                    if let Ok(c) = u32::from_str_radix(v, 16) {
-                        self.accent = (((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8);
-                    }
+        if let Some(raw) = crate::memfs::read(PREFS) {
+            let text = String::from_utf8_lossy(&raw);
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let (k, v) = (k.trim(), v.trim());
+                let Some(&(_, key)) = PREF_KEYS.iter().find(|(n, _)| *n == k) else { continue };
+                let val = if key == win::S_ACCENT { u32::from_str_radix(v, 16).ok() } else { v.parse::<u32>().ok() };
+                if let Some(val) = val {
+                    self.apply_setting(key, val);
                 }
-                "animations" => self.animations = v == "1",
-                "transitions" => self.transitions = v == "1",
-                "do_not_disturb" => self.dnd = v == "1",
-                "cursor_theme" => {
-                    if let Some(n) = num {
-                        self.cursor_theme = n.min(cursor::THEME_NAMES.len() as u32 - 1);
-                    }
-                }
-                "brightness" => {
-                    if let Some(n) = num {
-                        self.brightness = (n.clamp(30, 100) as f32) / 100.0;
-                    }
-                }
-                "volume" => {
-                    if let Some(n) = num {
-                        self.volume = (n.min(100) as f32) / 100.0;
-                    }
-                }
-                _ => {}
             }
+            crate::serial_println!("desktop: preferences loaded from {PREFS}");
         }
         self.prefs_saved = Some((self.settings_now(), self.dnd));
-        crate::serial_println!("desktop: preferences loaded from {PREFS}");
     }
 
     fn save_prefs(&self) {
         let s = self.settings_now();
-        let text = format!(
-            "# QuartzOS desktop preferences (written by the desktop)\naccent={:06x}\nanimations={}\ntransitions={}\ndo_not_disturb={}\ncursor_theme={}\nbrightness={}\nvolume={}\n",
-            s.accent, s.animations as u8, s.transitions as u8, self.dnd as u8, s.cursor_theme, s.brightness, s.volume
-        );
+        let mut text = String::from("# QuartzOS desktop preferences (written by the desktop)\n");
+        for (name, key) in PREF_KEYS {
+            let v = setting_value(&s, key);
+            if key == win::S_ACCENT {
+                text.push_str(&format!("{name}={v:06x}\n"));
+            } else {
+                text.push_str(&format!("{name}={v}\n"));
+            }
+        }
         let _ = crate::memfs::mkdir("home/.config");
         if let Err(e) = crate::memfs::write(PREFS, text.as_bytes(), false) {
             crate::serial_println!("desktop: could not save preferences: {e:?}");
@@ -657,10 +780,119 @@ impl Shell {
             animations: self.animations,
             transitions: self.transitions,
             cursor_theme: self.cursor_theme,
-            brightness: (self.brightness * 100.0) as u32,
-            volume: (self.volume * 100.0) as u32,
-            wallpaper: 0,
+            brightness: (self.brightness * 100.0 + 0.5) as u32,
+            volume: (self.volume * 100.0 + 0.5) as u32,
+            wallpaper: self.wallpaper,
+            text_size: self.text_size,
+            bold_text: self.bold_text,
+            dnd: self.dnd,
+            banners: self.banners,
+            night: self.night,
+            night_warmth: self.night_warmth,
+            dock_size: self.dock_size,
+            clock_24h: self.clock_24h,
+            auto_lock: self.auto_lock,
+            reduce_transparency: self.reduce_transparency,
+            pointer_speed: self.pointer_speed,
+            mute: self.mute,
         }
+    }
+
+    /// Change one setting (`win::S_*`), from the Settings app, the Control
+    /// Centre or the preferences file.
+    fn apply_setting(&mut self, key: u32, v: u32) {
+        match key {
+            win::S_ACCENT => {
+                self.accent = (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
+                if self.cursor_theme == 2 {
+                    self.build_cursor();
+                }
+            }
+            win::S_ANIMATIONS => self.animations = v != 0,
+            win::S_TRANSITIONS => self.transitions = v != 0,
+            win::S_CURSOR_THEME => {
+                self.cursor_theme = v.min(cursor::THEME_NAMES.len() as u32 - 1);
+                self.build_cursor();
+            }
+            win::S_BRIGHTNESS => self.brightness = (v.clamp(30, 100) as f32) / 100.0,
+            win::S_VOLUME => self.volume = (v.min(100) as f32) / 100.0,
+            win::S_WALLPAPER => {
+                self.wallpaper = v.min(1);
+                self.load_wallpaper();
+            }
+            win::S_TEXT_SIZE => {
+                self.text_size = v.min(3);
+                font::set_prefs(self.text_size as i32 - 1, self.bold_text);
+            }
+            win::S_BOLD_TEXT => {
+                self.bold_text = v != 0;
+                font::set_prefs(self.text_size as i32 - 1, self.bold_text);
+            }
+            win::S_DND => self.dnd = v != 0,
+            win::S_BANNERS => self.banners = v != 0,
+            win::S_NIGHT => self.night = v != 0,
+            win::S_NIGHT_WARMTH => self.night_warmth = v.min(100),
+            win::S_DOCK_SIZE => {
+                self.dock_size = v.min(2);
+                DOCK_ICON.store([44, 54, 64][self.dock_size as usize], core::sync::atomic::Ordering::Relaxed);
+            }
+            win::S_CLOCK_24H => {
+                self.clock_24h = v != 0;
+                self.last_rtc_s = u64::MAX; // re-format the clock now
+            }
+            win::S_AUTO_LOCK => self.auto_lock = v.min(240),
+            win::S_REDUCE_TRANSPARENCY => self.reduce_transparency = v != 0,
+            win::S_POINTER_SPEED => {
+                self.pointer_speed = v.clamp(40, 250);
+                mouse::set_speed(self.pointer_speed);
+            }
+            win::S_MUTE => self.mute = v != 0,
+            win::S_LOCK_NOW => {
+                self.cc_open = false;
+                self.notif_open = false;
+                self.locked = true;
+            }
+            win::S_EDIT_WIDGETS => {
+                self.widgets.editing = true;
+                self.cc_open = false;
+                self.notif_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Rebuild the wallpaper on the next frame (needs the canvas).
+    fn load_wallpaper(&mut self) {
+        self.wall_reload = true;
+    }
+
+    /// (Re)build the wallpaper layers: the custom picture if one is chosen
+    /// and readable, else the built-in photo.
+    fn rebuild_wallpaper(&mut self, cv: &Canvas) {
+        self.wall_reload = false;
+        let mut done = false;
+        if self.wallpaper == 1 {
+            if let Some(raw) = crate::memfs::read(win::WALLPAPER_FILE) {
+                let rd = |o: usize| raw.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+                if let (Some(b"QWP1"), Some(w), Some(h)) = (raw.get(0..4), rd(4), rd(8)) {
+                    if w > 0 && h > 0 && w <= 4096 && h <= 4096 && raw.len() >= 12 + w * h * 3 {
+                        let (bg, blur) = cv.wallpaper_layers(&raw[12..12 + w * h * 3], w, h);
+                        self.bg = bg;
+                        self.blur = blur;
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                crate::serial_println!("desktop: custom wallpaper missing or invalid; using the built-in one");
+            }
+        }
+        if !done {
+            let (bg, blur) = cv.wallpaper_layers(assets::WALL_RGB, assets::WALL_W, assets::WALL_H);
+            self.bg = bg;
+            self.blur = blur;
+        }
+        self.dirty = true;
     }
 
     fn send_to(&self, cid: u64, data: Vec<u8>) {
@@ -720,6 +952,20 @@ impl Shell {
                     self.open_app(app, src); // built-in fallback
                 }
             }
+        }
+    }
+
+    /// Show an app: bring its newest window forward (never minimize it),
+    /// or start it.
+    fn launch_or_focus(&mut self, app: usize) {
+        if let Some(&top) = self.app_windows(app).last() {
+            self.wins[top].min = false;
+            raise(&mut self.z, top);
+        } else if program_of(app).is_none() && self.wins[app].open {
+            self.wins[app].min = false;
+            raise(&mut self.z, app);
+        } else {
+            self.launch(app, None);
         }
     }
 
@@ -920,23 +1166,7 @@ impl Shell {
             }
             win::SET_SETTING => {
                 let (Some(key), Some(v)) = (win::word(d, 1), win::word(d, 2)) else { return };
-                match key {
-                    win::S_ACCENT => {
-                        self.accent = (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
-                        if self.cursor_theme == 2 {
-                            self.build_cursor();
-                        }
-                    }
-                    win::S_ANIMATIONS => self.animations = v != 0,
-                    win::S_TRANSITIONS => self.transitions = v != 0,
-                    win::S_CURSOR_THEME => {
-                        self.cursor_theme = v.min(cursor::THEME_NAMES.len() as u32 - 1);
-                        self.build_cursor();
-                    }
-                    win::S_BRIGHTNESS => self.brightness = (v.clamp(30, 100) as f32) / 100.0,
-                    win::S_VOLUME => self.volume = (v.min(100) as f32) / 100.0,
-                    _ => {}
-                }
+                self.apply_setting(key, v);
                 self.dirty = true;
             }
             win::NOTIFY => {
@@ -946,9 +1176,11 @@ impl Shell {
                 let text = String::from_utf8_lossy(d.get(4..).unwrap_or(&[])).into_owned();
                 let (title, body) = text.split_once('\0').unwrap_or((text.as_str(), ""));
                 let title: String = title.chars().take(40).collect();
-                let body: String = body.chars().take(120).collect();
+                let body: String = body.chars().take(160).collect();
                 if !title.is_empty() {
-                    self.notify(&title, &body);
+                    let pid = self.clients.iter().find(|c| c.cid == cid).map_or(0, |c| c.pid);
+                    let app = self.launches.iter().find(|(p, _)| *p == pid).map(|(_, a)| *a);
+                    self.notify_from(app, &title, &body);
                     self.dirty = true;
                 }
             }
@@ -1005,12 +1237,17 @@ impl Shell {
     }
 
     fn notify(&mut self, title: &str, body: &str) {
-        self.notifs.push(Notif { title: title.to_string(), body: body.to_string() });
+        self.notify_from(None, title, body);
+    }
+
+    fn notify_from(&mut self, app: Option<usize>, title: &str, body: &str) {
+        let now = apic::now_ms();
+        self.notifs.push(Notif { title: title.to_string(), body: body.to_string(), app, at: now });
         if self.notifs.len() > 50 {
             self.notifs.remove(0);
         }
-        if !self.dnd {
-            self.last_toast_at = apic::now_ms();
+        if !self.dnd && self.banners {
+            self.last_toast_at = now;
         }
     }
 
@@ -1021,7 +1258,12 @@ impl Shell {
         }
         self.last_rtc_s = s;
         let dt = rtc::now();
-        self.clock = format!("{:02}:{:02}", dt.hour, dt.min);
+        self.clock = if self.clock_24h {
+            format!("{:02}:{:02}", dt.hour, dt.min)
+        } else {
+            let h12 = if dt.hour % 12 == 0 { 12 } else { dt.hour % 12 };
+            format!("{}:{:02} {}", h12, dt.min, if dt.hour < 12 { "AM" } else { "PM" })
+        };
         self.date = format!(
             "{} {} {}",
             rtc::WDAY[dt.wday as usize % 7],
@@ -1281,7 +1523,7 @@ impl Shell {
         let Some(m) = &self.menu else { return };
         let h = Self::menu_height(m);
         soft_shadow(cv, m.x, m.y, m.w, h, 10);
-        cv.mica(m.x, m.y, m.w, h, 10, &self.blur, (250, 250, 252), 228);
+        self.glass(cv, m.x, m.y, m.w, h, 10, (250, 250, 252), 228);
         cv.stroke_round(m.x, m.y, m.w, h, 10, BORDER, 200, 1.0);
         let hover = self.menu_hit(self.mx, self.my);
         let mut y = m.y + 6;
@@ -1346,7 +1588,7 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
-        crate::hda::set_volume((self.volume * 100.0 + 0.5) as u32);
+        crate::hda::set_volume(if self.mute { 0 } else { (self.volume * 100.0 + 0.5) as u32 });
         // Keep preferences in home/ (and so on the data disk) as they change.
         let cur = (self.settings_now(), self.dnd);
         if self.prefs_saved != Some(cur) {
@@ -1375,6 +1617,17 @@ impl Shell {
         self.my = my;
         let click = mouse::take_click();
         let down = mouse::left_down();
+        if (mx, my) != self.last_mouse || click || down || self.last_input == 0 {
+            self.last_input = now;
+        }
+        // Auto-lock after the chosen idle time.
+        if !self.locked && self.auto_lock > 0 && now.wrapping_sub(self.last_input) > self.auto_lock as u64 * 60_000 {
+            self.locked = true;
+            self.cc_open = false;
+            self.notif_open = false;
+            self.menu = None;
+            self.dirty = true;
+        }
 
         self.service_windows(now);
         let shape = self.pick_cursor();
@@ -1388,13 +1641,8 @@ impl Shell {
             while kbd::pop_char().is_some() {}
             if key || click {
                 self.locked = false;
-                self.notify("Unlocked", "welcome back");
-                self.dirty = true;
-            }
-            // blink the hint ~ twice a second
-            let b = (now / 500) % 2 == 0;
-            if b != self.blink {
-                self.blink = b;
+                self.last_input = now;
+                self.last_mouse = (mx, my);
                 self.dirty = true;
             }
             return;
@@ -1405,6 +1653,7 @@ impl Shell {
         let term_focused = top == Some(0);
         let ext_focus = top.and_then(|t| self.ext[t].as_ref().map(|e| (e.client, e.id)));
         while let Some(c) = kbd::pop_char() {
+            self.last_input = now;
             if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open || self.widgets.editing) {
                 // Esc closes the desktop's own overlays first
                 if self.widgets.editing && self.menu.is_none() {
@@ -1540,6 +1789,21 @@ impl Shell {
             }
         }
 
+        // Control Centre slider drag
+        if self.cc_drag != 0 {
+            if down && self.cc_open {
+                self.cc_drag_to(mx);
+            } else {
+                self.cc_drag = 0;
+            }
+        }
+        // notification banner: slide in, then repaint once when it goes
+        let tv = self.toast_visible(now);
+        if tv != self.toast_shown || (tv && now.wrapping_sub(self.last_toast_at) < 260) {
+            self.toast_shown = tv;
+            self.dirty = true;
+        }
+
         // hover changes (dock magnify, button/window-control highlight)
         let sig = self.hover_sig();
         if sig != self.hover_sig {
@@ -1608,7 +1872,8 @@ impl Shell {
             if self.wins[top].open && !self.wins[top].min {
                 let (x, y, ww, _) = self.wins[top].rect();
                 if inside(self.mx, self.my, x, y, ww, TITLE_H) {
-                    s = s.wrapping_mul(131) ^ 0x7000;
+                    let k = ctl_rects(x, y, ww).iter().position(|r| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(9, |k| k as u64);
+                    s = s.wrapping_mul(131) ^ (0x7000 + k);
                 }
                 if top == 5 {
                     // calculator: which button is hovered
@@ -1625,6 +1890,19 @@ impl Shell {
         }
         if self.menu.is_some() {
             s = s.wrapping_mul(131) ^ (0xB000 + self.menu_hit(self.mx, self.my).map_or(99, |k| k as u64));
+        }
+        let on = |r: R| inside(self.mx, self.my, r.0, r.1, r.2, r.3);
+        if self.cc_open {
+            let (cx, cy) = self.cc_origin();
+            let l = cc_layout(cx, cy);
+            let rs = [l.tiles[0], l.tiles[1], l.tiles[2], l.tiles[3], l.mute, l.settings, l.restart, l.power];
+            s = s.wrapping_mul(131) ^ (0xD000 + rs.iter().position(|&r| on(r)).map_or(99, |k| k as u64));
+        }
+        if self.notif_open {
+            let (_, clear, cards) = self.notif_layout();
+            let k = cards.iter().position(|(_, r)| on(*r)).map_or(99, |k| k as u64);
+            let c = cards.iter().any(|(_, r)| on(Self::card_close(*r))) as u64;
+            s = s.wrapping_mul(131) ^ (0xE000 + k * 4 + c * 2 + on(clear) as u64);
         }
         if self.widgets.editing {
             let (tiles, done, _) = self.widgets.gallery_layout(self.w, self.dock_top());
@@ -1751,7 +2029,7 @@ impl Shell {
         }
 
         if self.cc_open {
-            let (cx, cy) = (self.w - CC_W - 14, 50);
+            let (cx, cy) = self.cc_origin();
             if inside(mx, my, cx, cy, CC_W, CC_H) {
                 self.cc_click(cx, cy, mx, my);
                 return;
@@ -1761,15 +2039,42 @@ impl Shell {
         }
 
         if self.notif_open {
-            let nx = (self.w as f32 - self.notif_pos * NOTIF_W as f32) as i32;
-            if mx >= nx {
-                if inside(mx, my, self.w - 96, 56, 80, 30) {
+            let (panel, clear, cards) = self.notif_layout();
+            if inside(mx, my, panel.0, panel.1, panel.2, panel.3) {
+                if !self.notifs.is_empty() && inside(mx, my, clear.0, clear.1, clear.2, clear.3) {
                     self.notifs.clear();
+                    return;
+                }
+                if let Some(&(i, r)) = cards.iter().find(|(_, r)| inside(mx, my, r.0, r.1, r.2, r.3)) {
+                    let c = Self::card_close(r);
+                    let app = self.notifs[i].app;
+                    if inside(mx, my, c.0, c.1, c.2, c.3) {
+                        self.notifs.remove(i);
+                    } else if let Some(a) = app {
+                        // open the app that posted it
+                        self.notifs.remove(i);
+                        self.notif_open = false;
+                        self.launch_or_focus(a);
+                    }
                 }
                 return;
             }
             self.notif_open = false;
             return;
+        }
+
+        // a banner: open its app
+        if self.toast_visible(now) {
+            let (tw, th) = (NOTIF_W - 24, 68);
+            if inside(mx, my, self.w - 12 - tw, 52, tw, th) {
+                self.last_toast_at = 0;
+                if let Some(a) = self.notifs.last().and_then(|n| n.app) {
+                    self.launch_or_focus(a);
+                } else {
+                    self.notif_open = true;
+                }
+                return;
+            }
         }
 
         if self.widgets.editing {
@@ -1817,16 +2122,18 @@ impl Shell {
                     return;
                 }
                 // window controls top-right: min, max, close
-                if inside(mx, my, x + ww - 30, y + 10, 20, 20) {
+                let ctl = ctl_rects(x, y, ww);
+                let on = |r: R| inside(mx, my, r.0, r.1, r.2, r.3);
+                if on(ctl[2]) {
                     if let Some(e) = &self.ext[app] {
                         let (cid, id) = (e.client, e.id);
                         self.send_to(cid, wmsg(&[win::CLOSE_REQUESTED, id]));
                     } else {
                         self.close_app(app);
                     }
-                } else if inside(mx, my, x + ww - 54, y + 10, 20, 20) {
+                } else if on(ctl[1]) {
                     self.toggle_max(app);
-                } else if inside(mx, my, x + ww - 78, y + 10, 20, 20) {
+                } else if on(ctl[0]) {
                     self.wins[app].min = true;
                 } else if my < y + TITLE_H {
                     // double-click the title bar: maximize / restore
@@ -2093,44 +2400,48 @@ impl Shell {
         self.calc_display = fmt_num(r);
     }
 
+    /// Top-left of the Control Centre panel (it slides in from the right).
+    fn cc_origin(&self) -> (i32, i32) {
+        let full = self.w - CC_W - 12;
+        (full + ((1.0 - self.cc_pos) * (CC_W + 24) as f32) as i32, 52)
+    }
+
     fn cc_click(&mut self, cx: i32, cy: i32, mx: i32, my: i32) {
-        let pad = 16;
-        let tw = (CC_W - pad * 3) / 2;
-        let th = 72;
-        let bx = cx + pad;
-        let by = cy + pad;
-        // 2x2 tiles: animations, transitions, do not disturb, lock
-        let tiles = [(0, 0), (1, 0), (0, 1), (1, 1)];
-        for (idx, (c, r)) in tiles.iter().enumerate() {
-            let x = bx + c * (tw + pad);
-            let y = by + r * (th + pad);
-            if inside(mx, my, x, y, tw, th) {
-                match idx {
-                    0 => self.animations = !self.animations,
-                    1 => self.transitions = !self.transitions,
-                    2 => self.dnd = !self.dnd,
-                    _ => {
-                        self.cc_open = false;
-                        self.locked = true;
-                    }
+        let l = cc_layout(cx, cy);
+        let hit = |r: R| inside(mx, my, r.0, r.1, r.2, r.3);
+        for (i, t) in l.tiles.iter().enumerate() {
+            if hit(*t) {
+                match i {
+                    0 => self.dnd = !self.dnd,
+                    1 => self.night = !self.night,
+                    2 => self.mute = !self.mute,
+                    _ => self.apply_setting(win::S_LOCK_NOW, 1),
                 }
                 return;
             }
         }
-        // sliders
-        let sy1 = by + 2 * (th + pad) + 6;
-        let sy2 = sy1 + 52;
-        let sx = bx + 40;
-        let sw = CC_W - pad * 2 - 40;
-        if my >= sy1 && my < sy1 + 28 {
-            self.brightness = (((mx - sx) as f32 / sw as f32).clamp(0.0, 1.0)) * 0.7 + 0.3;
-        } else if my >= sy2 && my < sy2 + 28 {
-            self.volume = ((mx - sx) as f32 / sw as f32).clamp(0.0, 1.0);
+        if hit(l.mute) {
+            self.mute = !self.mute;
+            return;
         }
-        // power row: press once to arm, again to confirm
-        let (py, pw) = (sy2 + 44, (CC_W - pad * 3) / 2);
-        for (i, action) in [(0, 2u8), (1, 1u8)] {
-            if inside(mx, my, bx + i * (pw + pad), py, pw, 40) {
+        if hit(l.bright) {
+            self.cc_drag = 1;
+            self.cc_drag_to(mx);
+            return;
+        }
+        if hit(l.vol) {
+            self.cc_drag = 2;
+            self.cc_drag_to(mx);
+            return;
+        }
+        if hit(l.settings) && self.power_arm.is_none() {
+            self.cc_open = false;
+            self.launch(3, None);
+            return;
+        }
+        // power: press once to arm, again to confirm
+        for (r, action) in [(l.restart, 2u8), (l.power, 1u8)] {
+            if hit(r) {
                 let now = apic::now_ms();
                 match self.power_arm {
                     Some((a, t)) if a == action && now.wrapping_sub(t) < 4000 => {
@@ -2143,6 +2454,40 @@ impl Shell {
                 return;
             }
         }
+    }
+
+    /// Move the Control Centre slider being dragged to pointer x `mx`.
+    fn cc_drag_to(&mut self, mx: i32) {
+        let (cx, cy) = self.cc_origin();
+        let l = cc_layout(cx, cy);
+        let r = if self.cc_drag == 1 { l.bright } else { l.vol };
+        let f = ((mx - r.0) as f32 / r.2.max(1) as f32).clamp(0.0, 1.0);
+        match self.cc_drag {
+            1 => self.brightness = f * 0.7 + 0.3,
+            2 => {
+                self.volume = f;
+                if f > 0.0 {
+                    self.mute = false;
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Frosted panel, or a solid one with "Reduce transparency".
+    fn glass(&self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, tint: Rgb, a: u8) {
+        let a = if self.reduce_transparency { 252 } else { a };
+        cv.mica(x, y, w, h, r, &self.blur, tint, a);
+    }
+
+    /// The floating panel look shared by the Control Centre, notifications
+    /// and banners: shadow, glass, a dark hairline and an inner highlight.
+    fn panel(&self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32) {
+        soft_shadow(cv, x, y, w, h, r);
+        self.glass(cv, x, y, w, h, r, (244, 245, 248), 200);
+        cv.stroke_round(x, y, w, h, r, (0, 0, 0), 34, 1.0);
+        cv.stroke_round(x + 1, y + 1, w - 2, h - 2, r - 1, WHITE, 120, 1.0);
     }
 
     fn left_pill(&self) -> (i32, i32) {
@@ -2202,6 +2547,9 @@ impl Shell {
     }
 
     fn dim_brightness(&self, cv: &mut Canvas) {
+        if self.night {
+            cv.warm(self.night_warmth * 255 / 100);
+        }
         let a = ((1.0 - self.brightness) * 200.0) as u8;
         if a > 0 {
             cv.fill_rect_blend(0, 0, self.w as usize, self.h as usize, (0, 0, 0), a);
@@ -2209,26 +2557,31 @@ impl Shell {
     }
 
     fn draw_lock(&self, cv: &mut Canvas, now: u64) {
-        cv.fill_rect_blend(0, 0, self.w as usize, self.h as usize, (10, 12, 20), 150);
+        // the wallpaper, gently darkened so white text reads on any photo
+        cv.fill_rect_blend(0, 0, self.w as usize, self.h as usize, (8, 10, 16), 110);
+        let dw = font::measure(&self.date, F_HEAD, true);
+        font::draw(cv, &self.date, (self.w - dw) / 2, self.h / 5 - 6, (236, 238, 244), F_HEAD, true);
         let cw = font::measure(&self.clock, F_CLOCK, true);
-        font::draw(cv, &self.clock, (self.w - cw) / 2, self.h / 5, WHITE, F_CLOCK, true);
-        let dw = font::measure(&self.date, F_BIG, false);
-        font::draw(cv, &self.date, (self.w - dw) / 2, self.h / 5 + 80, (226, 228, 236), F_BIG, false);
-        let ls = 72;
-        cv.blit_rgba_scaled(((self.w - ls) / 2) as usize, (self.h / 2 + 30) as usize, ls as usize, ls as usize, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H);
-        let nw = font::measure("QuartzOS", F_HEAD, true);
-        font::draw(cv, "QuartzOS", (self.w - nw) / 2, self.h / 2 + 30 + ls + 12, WHITE, F_HEAD, true);
-        if (now / 600) % 2 == 0 {
-            let hint = "Click or press any key to unlock";
-            let hw = font::measure(hint, F_BODY, false);
-            font::draw(cv, hint, (self.w - hw) / 2, self.h - 70, (210, 212, 220), F_BODY, false);
+        font::draw(cv, &self.clock, (self.w - cw) / 2, self.h / 5 + 24, WHITE, F_CLOCK, true);
+        // waiting notifications, as one quiet line
+        let n = self.notifs.len();
+        if n > 0 {
+            let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
+            let sw = font::measure(&s, F_SMALL, true) + 28;
+            let (sx, sy) = ((self.w - sw) / 2, self.h / 5 + 112);
+            cv.fill_round(sx, sy, sw, 28, 9, WHITE, 40);
+            font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
         }
+        let _ = now;
+        let hint = "Click or press any key to unlock";
+        let hw = font::measure(hint, F_MENU, false);
+        font::draw(cv, hint, (self.w - hw) / 2, self.h - 64, (214, 216, 224), F_MENU, false);
     }
 
     fn draw_pills(&self, cv: &mut Canvas) {
         // left pill
         let (lx, lw) = self.left_pill();
-        cv.mica(lx, 10, lw, 34, 13, &self.blur, FROST, 165);
+        self.glass(cv, lx, 10, lw, 34, 13, FROST, 165);
         cv.stroke_round(lx, 10, lw, 34, 13, WHITE, 85, 1.0);
         cv.blit_rgba_scaled((lx + 12) as usize, 18, 18, 18, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H);
         let name = self.z.last().map(|&t| self.title(t)).unwrap_or("QuartzOS");
@@ -2236,7 +2589,7 @@ impl Shell {
 
         // right pill
         let (rx, rw) = self.right_pill();
-        cv.mica(rx, 10, rw, 34, 13, &self.blur, FROST, 165);
+        self.glass(cv, rx, 10, rw, 34, 13, FROST, 165);
         cv.stroke_round(rx, 10, rw, 34, 13, WHITE, 85, 1.0);
         icon::draw(cv, Icon::Search, rx + 10, 17, 20, SUBINK);
         icon::draw(cv, Icon::Sliders, rx + 44, 17, 22, if self.cc_open { self.accent } else { SUBINK });
@@ -2248,66 +2601,93 @@ impl Shell {
     }
 
     fn draw_cc(&self, cv: &mut Canvas) {
-        let full_x = self.w - CC_W - 14;
-        let y = (50.0 - (1.0 - self.cc_pos) * 24.0) as i32;
-        let x = full_x;
-        soft_shadow(cv, x, y, CC_W, CC_H, 18);
-        cv.mica(x, y, CC_W, CC_H, 18, &self.blur, FROST, 185);
-        cv.stroke_round(x, y, CC_W, CC_H, 18, WHITE, 110, 1.0);
+        let (x, y) = self.cc_origin();
+        self.panel(cv, x, y, CC_W, CC_H, 18);
+        let l = cc_layout(x, y);
+        let hov = |r: R| inside(self.mx, self.my, r.0, r.1, r.2, r.3);
 
-        let pad = 16;
-        let tw = (CC_W - pad * 3) / 2;
-        let th = 72;
-        let bx = x + pad;
-        let by = y + pad;
-        let tiles: [(&str, Icon, Option<bool>, Rgb); 4] = [
-            ("Animations", Icon::Sliders, Some(self.animations), self.accent),
-            ("Transitions", Icon::Sparkle, Some(self.transitions && self.animations), self.accent),
-            ("Do Not Disturb", Icon::Moon, Some(self.dnd), (94, 92, 230)),
-            ("Lock Screen", Icon::Lock, None, self.accent),
+        // quick toggles
+        let tiles: [(&str, Icon, Option<bool>); 4] = [
+            ("Do Not Disturb", if self.dnd { Icon::BellSlash } else { Icon::Bell }, Some(self.dnd)),
+            ("Night Light", Icon::MoonStars, Some(self.night)),
+            ("Mute", if self.mute { Icon::SpeakerSlash } else { Icon::Speaker }, Some(self.mute)),
+            ("Lock Screen", Icon::Lock, None),
         ];
-        let pos = [(0, 0), (1, 0), (0, 1), (1, 1)];
-        for (i, (label, ic, state, col)) in tiles.iter().enumerate() {
-            let (c, r) = pos[i];
-            let tx = bx + c * (tw + pad);
-            let ty = by + r * (th + pad);
+        for (i, (label, ic, state)) in tiles.iter().enumerate() {
+            let (tx, ty, tw, th) = l.tiles[i];
             let on = state.unwrap_or(false);
-            let hov = inside(self.mx, self.my, tx, ty, tw, th);
-            let bg = if on { *col } else if hov { (238, 239, 243) } else { (228, 229, 234) };
-            cv.fill_round(tx, ty, tw, th, 14, bg, 235);
+            if on {
+                cv.fill_round(tx, ty, tw, th, 14, self.accent, 255);
+            } else {
+                cv.fill_round(tx, ty, tw, th, 14, WHITE, if hov(l.tiles[i]) { 235 } else { 175 });
+                cv.stroke_round(tx, ty, tw, th, 14, (0, 0, 0), 20, 1.0);
+            }
+            // icon disc
+            let (dx, dy) = (tx + 12, ty + (th - 36) / 2);
+            if on {
+                cv.fill_round(dx, dy, 36, 36, 18, WHITE, 60);
+            } else {
+                cv.fill_round(dx, dy, 36, 36, 18, (0, 0, 0), 14);
+            }
+            icon::draw(cv, *ic, dx + 6, dy + 6, 24, if on { WHITE } else { INK });
+            let label_w = tw - 60;
             let fg = if on { WHITE } else { INK };
-            cv.fill_circle(tx + 26, ty + th / 2, 16, if on { (255, 255, 255) } else { (210, 212, 218) });
-            icon::draw(cv, *ic, tx + 14, ty + th / 2 - 12, 24, if on { *col } else { SUBINK });
-            font::draw(cv, label, tx + 50, ty + 16, fg, F_SMALL, true);
+            font::draw(cv, &ellipsize(label, F_SMALL, true, label_w), tx + 58, ty + 13, fg, F_SMALL, true);
             let sub = match state {
                 Some(true) => "On",
                 Some(false) => "Off",
-                None => "Now",
+                None => "Lock now",
             };
-            font::draw(cv, sub, tx + 50, ty + 36, if on { (240, 240, 245) } else { DIM }, F_SMALL, false);
+            font::draw(cv, sub, tx + 58, ty + 32, if on { (226, 236, 255) } else { DIM }, F_SMALL, false);
         }
 
-        let sy1 = by + 2 * (th + pad) + 6;
-        let sy2 = sy1 + 52;
-        self.slider(cv, x + pad, sy1, Icon::Sun, self.brightness_frac());
-        self.slider(cv, x + pad, sy2, Icon::Speaker, self.volume);
+        // display and sound
+        let (kx, ky, kw, kh) = l.card;
+        cv.fill_round(kx, ky, kw, kh, 14, WHITE, 175);
+        cv.stroke_round(kx, ky, kw, kh, 14, (0, 0, 0), 20, 1.0);
+        let pct = |f: f32| format!("{}%", (f.clamp(0.0, 1.0) * 100.0 + 0.5) as i32);
+        let bf = self.brightness_frac();
+        font::draw(cv, "Display", l.bright.0, ky + 12, INK, F_SMALL, true);
+        let p = pct(bf);
+        font::draw(cv, &p, l.bright.0 + l.bright.2 - font::measure(&p, F_SMALL, false), ky + 12, DIM, F_SMALL, false);
+        icon::draw(cv, Icon::Sun, kx + 14, l.bright.1 + 2, 24, SUBINK);
+        self.slider(cv, l.bright, bf, true);
 
-        // power row
-        let (py, pw) = (sy2 + 44, (CC_W - pad * 3) / 2);
+        font::draw(cv, "Sound", l.vol.0, ky + 66, INK, F_SMALL, true);
+        let p = if self.mute { "Muted".to_string() } else { pct(self.volume) };
+        font::draw(cv, &p, l.vol.0 + l.vol.2 - font::measure(&p, F_SMALL, false), ky + 66, DIM, F_SMALL, false);
+        if hov(l.mute) {
+            cv.fill_round(l.mute.0, l.mute.1, l.mute.2, l.mute.3, 8, (0, 0, 0), 16);
+        }
+        let sic = if self.mute { Icon::SpeakerSlash } else { Icon::Speaker };
+        icon::draw(cv, sic, kx + 14, l.vol.1 + 2, 24, SUBINK);
+        self.slider(cv, l.vol, self.volume, !self.mute);
+
+        // footer: Settings, Restart, Shut Down
         let now = apic::now_ms();
-        for (i, action, label, armed_label, ic) in [(0, 2u8, "Restart", "Restart now", Icon::Restart), (1, 1u8, "Shut Down", "Shut down now", Icon::Power)] {
-            let px = bx + i * (pw + pad);
-            let armed = self.power_arm.is_some_and(|(a, t)| a == action && now.wrapping_sub(t) < 4000);
-            let hov = inside(self.mx, self.my, px, py, pw, 40);
-            let bg = if armed { (230, 72, 64) } else if hov { (238, 239, 243) } else { (228, 229, 234) };
-            cv.fill_round(px, py, pw, 40, 10, bg, 235);
-            let fg = if armed { WHITE } else { INK };
-            let text = if armed { armed_label } else { label };
-            let tw2 = font::measure(text, F_SMALL, true);
-            let total = 20 + 8 + tw2;
-            let sx = px + (pw - total) / 2;
-            icon::draw(cv, ic, sx, py + 10, 20, if armed { WHITE } else { SUBINK });
-            font::draw(cv, text, sx + 28, py + 12, fg, F_SMALL, true);
+        let armed = self.power_arm.filter(|&(_, t)| now.wrapping_sub(t) < 4000).map(|(a, _)| a);
+        match armed {
+            Some(a) => {
+                let msg = if a == 2 { "Click again to restart" } else { "Click again to shut down" };
+                font::draw(cv, msg, l.settings.0 + 4, l.settings.1 + 12, (210, 58, 50), F_SMALL, true);
+            }
+            None => {
+                let (sx, sy, sw, sh) = l.settings;
+                cv.fill_round(sx, sy, sw, sh, 12, WHITE, if hov(l.settings) { 235 } else { 175 });
+                cv.stroke_round(sx, sy, sw, sh, 12, (0, 0, 0), 20, 1.0);
+                icon::draw(cv, Icon::Gear, sx + 12, sy + 11, 18, SUBINK);
+                font::draw(cv, "Settings", sx + 38, sy + 12, INK, F_SMALL, true);
+            }
+        }
+        for (r, action, ic) in [(l.restart, 2u8, Icon::Restart), (l.power, 1u8, Icon::Power)] {
+            let on = armed == Some(action);
+            if on {
+                cv.fill_round(r.0, r.1, r.2, r.3, 12, (226, 64, 56), 255);
+            } else {
+                cv.fill_round(r.0, r.1, r.2, r.3, 12, WHITE, if hov(r) { 235 } else { 175 });
+                cv.stroke_round(r.0, r.1, r.2, r.3, 12, (0, 0, 0), 20, 1.0);
+            }
+            icon::draw(cv, ic, r.0 + 10, r.1 + 10, 20, if on { WHITE } else { SUBINK });
         }
     }
 
@@ -2315,56 +2695,123 @@ impl Shell {
         (self.brightness - 0.3) / 0.7
     }
 
-    fn slider(&self, cv: &mut Canvas, x: i32, y: i32, ic: Icon, frac: f32) {
-        icon::draw(cv, ic, x, y, 28, SUBINK);
-        let sx = x + 40;
-        let sw = CC_W - 16 * 2 - 40;
-        cv.fill_round(sx, y + 8, sw, 12, 6, (224, 226, 232), 255);
-        let fw = (sw as f32 * frac.clamp(0.0, 1.0)) as i32;
-        cv.fill_round(sx, y + 8, fw.max(12), 12, 6, WHITE, 255);
-        cv.fill_circle(sx + fw.clamp(6, sw - 6), y + 14, 9, WHITE);
-        cv.stroke_round(sx + fw.clamp(6, sw - 6) - 9, y + 5, 18, 18, 9, (210, 212, 218), 180, 1.0);
+    /// A slim slider in the row `r` (track centred vertically).
+    fn slider(&self, cv: &mut Canvas, r: R, frac: f32, active: bool) {
+        let (x, y, w, h) = r;
+        let cy = y + h / 2 + 4;
+        cv.fill_round(x, cy - 3, w, 6, 3, (0, 0, 0), 26);
+        let fw = (w as f32 * frac.clamp(0.0, 1.0)) as i32;
+        let col = if active { self.accent } else { (170, 172, 180) };
+        if fw > 0 {
+            cv.fill_round(x, cy - 3, fw.max(6), 6, 3, col, 255);
+        }
+        let kx = x + fw.clamp(9, w - 9);
+        cv.fill_round(kx - 10, cy - 9, 20, 20, 10, (0, 0, 0), 30); // shadow
+        cv.fill_circle(kx, cy - 1, 9, WHITE);
+        cv.stroke_round(kx - 9, cy - 10, 18, 18, 9, (0, 0, 0), 36, 1.0);
+    }
+
+    /// Notification centre panel rect, its "Clear" button, and the cards
+    /// on screen as (index into `notifs`, rect).
+    fn notif_layout(&self) -> (R, R, Vec<(usize, R)>) {
+        let x = self.w - NOTIF_W - 12 + ((1.0 - self.notif_pos) * (NOTIF_W + 24) as f32) as i32;
+        let y = 52;
+        let (head, card_h, gap, pad) = (54, 68, 8, 12);
+        let max_h = self.h - y - 12;
+        let fit = ((max_h - head - pad) / (card_h + gap)).max(1) as usize;
+        let n = self.notifs.len().min(fit);
+        let mut cards = Vec::new();
+        for (k, i) in (0..self.notifs.len()).rev().take(n).enumerate() {
+            cards.push((i, (x + pad, y + head + k as i32 * (card_h + gap), NOTIF_W - pad * 2, card_h)));
+        }
+        let h = if n == 0 { head + 120 } else { head + n as i32 * (card_h + gap) - gap + pad };
+        let clear_w = font::measure("Clear all", F_SMALL, true) + 20;
+        ((x, y, NOTIF_W, h.min(max_h)), (x + NOTIF_W - pad - clear_w, y + 14, clear_w, 28), cards)
+    }
+
+    /// The dismiss button of a notification card.
+    fn card_close(r: R) -> R {
+        (r.0 + r.2 - 30, r.1 + 8, 22, 22)
+    }
+
+    /// One notification: app icon, title, age, body.
+    fn draw_card(&self, cv: &mut Canvas, n: &Notif, r: R, now: u64, closable: bool) {
+        let (x, y, w, h) = r;
+        let hov = inside(self.mx, self.my, x, y, w, h);
+        cv.fill_round(x, y, w, h, 14, WHITE, if hov && closable { 235 } else { 190 });
+        cv.stroke_round(x, y, w, h, 14, (0, 0, 0), 18, 1.0);
+        match n.app {
+            Some(a) => self.draw_app_tile(cv, a, x + 12, y + (h - 36) / 2, 36),
+            None => {
+                cv.fill_round(x + 12, y + (h - 36) / 2, 36, 36, 10, self.accent, 255);
+                icon::draw(cv, Icon::Bell, x + 18, y + (h - 36) / 2 + 6, 24, WHITE);
+            }
+        }
+        let tx = x + 60;
+        let age = now.wrapping_sub(n.at) / 1000;
+        let ago = if age < 60 {
+            "now".to_string()
+        } else if age < 3600 {
+            format!("{}m ago", age / 60)
+        } else {
+            format!("{}h ago", age / 3600)
+        };
+        let aw = font::measure(&ago, F_SMALL, false);
+        let right = x + w - 12;
+        if hov && closable {
+            let c = Self::card_close(r);
+            let on = inside(self.mx, self.my, c.0, c.1, c.2, c.3);
+            cv.fill_round(c.0, c.1, c.2, c.3, 11, (0, 0, 0), if on { 40 } else { 18 });
+            let (cx, cy) = ((c.0 * 16) + c.2 * 8, (c.1 * 16) + c.3 * 8);
+            cv.aa_line16(cx - 52, cy - 52, cx + 52, cy + 52, 24, SUBINK, 255);
+            cv.aa_line16(cx - 52, cy + 52, cx + 52, cy - 52, 24, SUBINK, 255);
+        } else {
+            font::draw(cv, &ago, right - aw, y + 14, DIM, F_SMALL, false);
+        }
+        let title = ellipsize(&n.title, F_MENU, true, right - aw - 10 - tx);
+        font::draw(cv, &title, tx, y + 13, INK, F_MENU, true);
+        let body = ellipsize(&n.body, F_SMALL, false, right - tx);
+        font::draw(cv, &body, tx, y + 36, SUBINK, F_SMALL, false);
     }
 
     fn draw_notifs(&self, cv: &mut Canvas) {
-        let nx = (self.w as f32 - self.notif_pos * NOTIF_W as f32) as i32;
-        let h = self.h - 50;
-        cv.mica(nx, 50, NOTIF_W, h, 0, &self.blur, FROST, 175);
-        cv.fill_rect(nx as usize, 50, 1, h as usize, BORDER);
-        font::draw(cv, "Notifications", nx + 18, 60, INK, F_BIG, true);
-        cv.fill_round(self.w - 96, 56, 80, 30, 15, self.accent, 240);
-        font::draw_centered(cv, "Clear", self.w - 96, 62, 80, WHITE, F_SMALL, true);
-
-        let mut cy = 100;
-        let card_h = 64;
-        for n in self.notifs.iter().rev().take(10) {
-            soft_shadow(cv, nx + 14, cy, NOTIF_W - 28, card_h, 14);
-            cv.fill_round(nx + 14, cy, NOTIF_W - 28, card_h, 14, WHITE, 255);
-            cv.fill_circle(nx + 32, cy + 20, 4, self.accent);
-            font::draw(cv, &n.title, nx + 46, cy + 11, INK, F_BODY, true);
-            font::draw(cv, &n.body, nx + 46, cy + 34, DIM, F_SMALL, false);
-            cy += card_h + 12;
-            if cy > self.h - 20 {
-                break;
-            }
-        }
+        let now = apic::now_ms();
+        let ((x, y, w, h), clear, cards) = self.notif_layout();
+        self.panel(cv, x, y, w, h, 18);
+        font::draw(cv, "Notifications", x + 18, y + 18, INK, F_HEAD, true);
         if self.notifs.is_empty() {
-            font::draw(cv, "No notifications", nx + 18, 104, DIM, F_BODY, false);
+            icon::draw(cv, Icon::BellSlash, x + (w - 32) / 2, y + 62, 32, DIM);
+            font::draw_centered(cv, "No new notifications", x, y + 104, w, SUBINK, F_MENU, false);
+            return;
+        }
+        let on = inside(self.mx, self.my, clear.0, clear.1, clear.2, clear.3);
+        cv.fill_round(clear.0, clear.1, clear.2, clear.3, 9, (0, 0, 0), if on { 26 } else { 12 });
+        font::draw_centered(cv, "Clear all", clear.0, clear.1 + 7, clear.2, INK, F_SMALL, true);
+        for (i, r) in cards {
+            self.draw_card(cv, &self.notifs[i], r, now, true);
         }
     }
 
+    /// Is the banner for the newest notification on screen?
+    fn toast_visible(&self, now: u64) -> bool {
+        !self.notif_open && !self.notifs.is_empty() && self.last_toast_at != 0 && now.wrapping_sub(self.last_toast_at) <= 4000
+    }
+
     fn draw_toast(&self, cv: &mut Canvas, now: u64) {
-        if self.notif_open || self.notifs.is_empty() || now.wrapping_sub(self.last_toast_at) > 3200 {
+        if !self.toast_visible(now) {
             return;
         }
         let n = self.notifs.last().unwrap();
-        let (tw, tx, ty) = (312i32, self.w - 326, 50);
-        soft_shadow(cv, tx, ty, tw, 64, 12);
-        cv.mica(tx, ty, tw, 64, 12, &self.blur, FROST, 185);
-        cv.stroke_round(tx, ty, tw, 64, 12, WHITE, 105, 1.0);
-        cv.fill_circle(tx + 22, ty + 32, 4, self.accent);
-        font::draw(cv, &n.title, tx + 36, ty + 13, INK, F_BODY, true);
-        font::draw(cv, &n.body, tx + 36, ty + 35, DIM, F_SMALL, false);
+        // slide in from the right edge over ~200 ms
+        let t = (now.wrapping_sub(self.last_toast_at) as f32 / 200.0).min(1.0);
+        let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        let (tw, th) = (NOTIF_W - 24, 68);
+        let tx = self.w - 12 - tw + ((1.0 - ease) * (tw + 24) as f32) as i32;
+        let ty = 52;
+        soft_shadow(cv, tx, ty, tw, th, 14);
+        self.glass(cv, tx, ty, tw, th, 14, (244, 245, 248), 200);
+        cv.stroke_round(tx, ty, tw, th, 14, (0, 0, 0), 30, 1.0);
+        self.draw_card(cv, n, (tx, ty, tw, th), now, false);
     }
 
     fn draw_window(&self, cv: &mut Canvas, app: usize, focused: bool, now: u64) {
@@ -2382,25 +2829,25 @@ impl Shell {
         }
         soft_shadow(cv, x, y, ww, hh, 11);
         // frosted (Mica) window body + a slightly lighter header
-        cv.mica(x, y, ww, hh, 11, &self.blur, (252, 252, 254), 216);
-        cv.mica(x, y, ww, TITLE_H, 11, &self.blur, (246, 247, 250), 198);
+        self.glass(cv, x, y, ww, hh, 11, (252, 252, 254), 216);
+        self.glass(cv, x, y, ww, TITLE_H, 11, (246, 247, 250), 198);
         cv.fill_rect((x + 1) as usize, (y + TITLE_H) as usize, (ww - 2).max(0) as usize, 1, BORDER);
         cv.stroke_round(x, y, ww, hh, 11, BORDER, 220, 1.0);
 
-        // window controls top-right: minimize, maximize, close
-        let hovered = inside(self.mx, self.my, x, y, ww, TITLE_H);
-        let ctl = |cv: &mut Canvas, cxp: i32, col: Rgb, ic: Icon, show: bool| {
-            cv.fill_circle(cxp + 10, y + 20, 9, col);
-            if show {
-                icon::draw(cv, ic, cxp + 1, y + 11, 18, (60, 50, 40));
-            }
-        };
-        ctl(cv, x + ww - 78, if focused { (255, 189, 46) } else { (214, 214, 218) }, Icon::Minus, hovered);
-        let can_max = self.resizable(app);
-        ctl(cv, x + ww - 54, if focused && can_max { (48, 199, 136) } else { (214, 214, 218) }, Icon::Expand, hovered && can_max);
-        ctl(cv, x + ww - 30, if focused { (255, 95, 86) } else { (214, 214, 218) }, Icon::Close, hovered);
+        self.draw_controls(cv, app, x, y, ww, focused);
 
-        font::draw_centered(cv, self.title(app), x, y + 10, ww, if focused { INK } else { DIM }, F_BODY, true);
+        // app icon + title, left-aligned
+        let mut tx = x + 14;
+        if let Some(a) = self.win_app(app) {
+            self.draw_app_tile(cv, a, x + 12, y + (TITLE_H - 20) / 2, 20);
+            tx = x + 40;
+        }
+        let ctl = ctl_rects(x, y, ww);
+        let room = ctl[0].0 - 16 - tx;
+        if room > 20 {
+            let t = ellipsize(self.title(app), F_MENU, true, room);
+            font::draw(cv, &t, tx, y + (TITLE_H - 16) / 2, if focused { INK } else { DIM }, F_MENU, true);
+        }
 
         // Shared-element morph: while the window is still small (growing out
         // of / shrinking into its icon), show the app icon instead of content.
@@ -2430,6 +2877,53 @@ impl Shell {
             }
         } else if ww >= 160 && hh >= 110 {
             self.render_app(cv, app, x, y + TITLE_H, ww, hh - TITLE_H, now);
+        }
+    }
+
+    /// QuartzOS window controls: one soft capsule holding three line
+    /// glyphs (minimize, maximize/restore, close). Hovering a segment
+    /// fills it; close turns red.
+    fn draw_controls(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, ww: i32, focused: bool) {
+        let r = ctl_rects(x, y, ww);
+        let cap = ctl_capsule(&r);
+        cv.fill_round(cap.0, cap.1, cap.2, cap.3, 9, (0, 0, 0), if focused { 10 } else { 6 });
+        cv.stroke_round(cap.0, cap.1, cap.2, cap.3, 9, (0, 0, 0), if focused { 18 } else { 10 }, 1.0);
+        let can_max = self.resizable(app);
+        let maxed = self.wins[app].maxed;
+        let ink = if focused { (64, 66, 74) } else { (150, 152, 160) };
+        for (k, b) in r.iter().enumerate() {
+            let hov = inside(self.mx, self.my, b.0, b.1, b.2, b.3) && (k != 1 || can_max);
+            let mut fg = ink;
+            if hov {
+                if k == 2 {
+                    cv.fill_round(b.0, b.1, b.2, b.3, 7, (226, 66, 58), 255);
+                    fg = WHITE;
+                } else {
+                    cv.fill_round(b.0, b.1, b.2, b.3, 7, (0, 0, 0), 22);
+                    fg = INK;
+                }
+            }
+            let a = if k == 1 && !can_max { 70 } else { 255 };
+            // glyph centre in 1/16 px
+            let (cx, cy) = (b.0 * 16 + b.2 * 8, b.1 * 16 + b.3 * 8);
+            let sw = 22; // stroke ~1.4 px
+            match k {
+                0 => cv.aa_line16(cx - 72, cy, cx + 72, cy, sw, fg, a),
+                1 if maxed => {
+                    // restore: two offset squares
+                    let s = 56;
+                    let (ox, oy) = (cx - 16, cy + 16);
+                    square16(cv, ox, oy, s, sw, fg, a);
+                    cv.aa_line16(ox - s + 32, oy - s - 32, ox + s + 32, oy - s - 32, sw, fg, a);
+                    cv.aa_line16(ox + s + 32, oy - s - 32, ox + s + 32, oy + s - 32, sw, fg, a);
+                }
+                1 => square16(cv, cx, cy, 64, sw, fg, a),
+                _ => {
+                    let d = 60;
+                    cv.aa_line16(cx - d, cy - d, cx + d, cy + d, sw, fg, a);
+                    cv.aa_line16(cx - d, cy + d, cx + d, cy - d, sw, fg, a);
+                }
+            }
         }
     }
 
@@ -2741,7 +3235,7 @@ impl Shell {
         let dw = n * icon_s + (n - 1) * gap + pad * 2;
         let dh = icon_s + pad * 2;
         soft_shadow(cv, dx, dy, dw, dh, 20);
-        cv.mica(dx, dy, dw, dh, 20, &self.blur, FROST, 160);
+        self.glass(cv, dx, dy, dw, dh, 20, FROST, 160);
         cv.stroke_round(dx, dy, dw, dh, 20, WHITE, 85, 1.0);
         for (slot, &app) in DOCK.iter().enumerate() {
             let ix = dx + pad + slot as i32 * (icon_s + gap);
@@ -2958,10 +3452,56 @@ fn soft_shadow(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32) {
 }
 
 fn dock_geom(w: i32, h: i32) -> (i32, i32, i32, i32, i32) {
-    let (icon, gap, pad) = (54i32, 18i32, 12i32);
+    let icon = DOCK_ICON.load(core::sync::atomic::Ordering::Relaxed);
+    let (gap, pad) = (icon / 3, 12i32);
     let n = DOCK.len() as i32;
     let dw = n * icon + (n - 1) * gap + pad * 2;
     (w / 2 - dw / 2, h - icon - pad * 2 - 14, icon, gap, pad)
+}
+
+/// Title-bar buttons of a window at (x, y), width ww: minimize, maximize,
+/// close (right to left ends at the window's right edge).
+fn ctl_rects(x: i32, y: i32, ww: i32) -> [R; 3] {
+    let (bw, bh, gap) = (30, 24, 2);
+    let by = y + (TITLE_H - bh) / 2;
+    let close = (x + ww - 10 - bw, by, bw, bh);
+    let max = (close.0 - gap - bw, by, bw, bh);
+    let min = (max.0 - gap - bw, by, bw, bh);
+    [min, max, close]
+}
+
+/// The capsule drawn around the three buttons.
+fn ctl_capsule(r: &[R; 3]) -> R {
+    let (x0, y0) = (r[0].0 - 2, r[0].1 - 2);
+    let x1 = r[2].0 + r[2].2 + 2;
+    (x0, y0, x1 - x0, r[0].3 + 4)
+}
+
+/// Square outline centred at (cx, cy), half-size `s` (1/16 px units).
+fn square16(cv: &mut Canvas, cx: i32, cy: i32, s: i32, sw: i32, c: Rgb, a: u8) {
+    cv.aa_line16(cx - s, cy - s, cx + s, cy - s, sw, c, a);
+    cv.aa_line16(cx + s, cy - s, cx + s, cy + s, sw, c, a);
+    cv.aa_line16(cx + s, cy + s, cx - s, cy + s, sw, c, a);
+    cv.aa_line16(cx - s, cy + s, cx - s, cy - s, sw, c, a);
+}
+
+/// Shorten `s` with an ellipsis so it fits in `max` px.
+fn ellipsize(s: &str, size: i32, bold: bool, max: i32) -> String {
+    if font::measure(s, size, bold) <= max {
+        return s.to_string();
+    }
+    // the kernel font is ASCII only
+    let dots = font::measure("...", size, bold);
+    let mut out = String::new();
+    for c in s.chars() {
+        out.push(c);
+        if font::measure(&out, size, bold) + dots > max {
+            out.pop();
+            break;
+        }
+    }
+    let trimmed = out.trim_end().to_string();
+    trimmed + "..."
 }
 
 fn dock_hit(mx: i32, my: i32, w: i32, h: i32) -> Option<usize> {

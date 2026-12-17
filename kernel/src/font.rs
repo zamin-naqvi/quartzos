@@ -58,17 +58,31 @@ impl FaceData {
 
 /// Pick the baked face whose px is closest to `size`.
 fn face(size: i32, bold: bool) -> &'static FaceData {
-    let faces: &[FaceData] = if bold { BOLD } else { REGULAR };
-    let mut best = &faces[0];
-    let mut bd = (best.px - size).abs();
-    for f in &faces[1..] {
-        let d = (f.px - size).abs();
-        if d < bd {
-            bd = d;
-            best = f;
+    use core::sync::atomic::Ordering::Relaxed;
+    let faces: &[FaceData] = if bold || BOLD_TEXT.load(Relaxed) { BOLD } else { REGULAR };
+    let mut best = 0;
+    for (i, f) in faces.iter().enumerate() {
+        if (f.px - size).abs() < (faces[best].px - size).abs() {
+            best = i;
         }
     }
-    best
+    // The text-size preference moves UI sizes (up to 28 px) by whole baked
+    // steps; the big clock faces stay as they are.
+    let step = TEXT_STEP.load(Relaxed);
+    if step != 0 && faces[best].px <= 28 {
+        let top = faces.iter().rposition(|f| f.px <= 28).unwrap_or(0) as i32;
+        best = (best as i32 + step).clamp(0, top) as usize;
+    }
+    &faces[best]
+}
+
+static TEXT_STEP: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static BOLD_TEXT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Text size step (-1 small .. +2 larger) and "bold text", from Settings.
+pub fn set_prefs(step: i32, bold: bool) {
+    TEXT_STEP.store(step.clamp(-1, 2), core::sync::atomic::Ordering::Relaxed);
+    BOLD_TEXT.store(bold, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Draw `s` with its top-left at (`x`, `y`). Returns the pen x after the string.

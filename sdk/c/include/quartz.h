@@ -62,7 +62,7 @@ typedef struct {
     u32 abi_version, cores, tick_hz, process_count;
     u64 uptime_ms, mem_total, mem_free, kernel_heap_used, kernel_heap_total;
     u8  cpu_vendor[12];
-    u32 _reserved;
+    u32 display;   /* screen width << 16 | height (0 before the desktop runs) */
     u64 cpu_features;
 } q_sysinfo;
 

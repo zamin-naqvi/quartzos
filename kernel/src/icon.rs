@@ -60,6 +60,8 @@ pub enum Icon {
     Restart = 38,
     Sparkle = 39,
     BellSlash = 40,
+    SpeakerSlash = 41,
+    MoonStars = 42,
 }
 
 fn nearest(set: &'static [IconGlyph], size: i32) -> &'static IconGlyph {

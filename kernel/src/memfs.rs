@@ -25,7 +25,7 @@ struct Fs {
 static FS: IrqMutex<Fs> = IrqMutex::new(Fs { files: BTreeMap::new(), dirs: BTreeSet::new(), bytes: 0 });
 
 /// Total bytes all files may occupy (keeps a runaway app from eating RAM).
-pub const MAX_TOTAL: usize = 64 * 1024 * 1024;
+pub const MAX_TOTAL: usize = quartz_abi::HOME_CAPACITY;
 
 /// Bumped on every successful change; `homestore` compares it with what it
 /// last saved.

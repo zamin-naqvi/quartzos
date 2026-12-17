@@ -65,14 +65,38 @@ include!(concat!(env!("OUT_DIR"), "/gui_assets.rs"));
 /// Sizes from 36 px up use the display faces (40, 56; Regular), which only
 /// contain digits, `. , : - + = % ( ) e`, `× ÷ −` and space.
 fn face(size: i32, bold: bool) -> &'static FaceData {
-    let set = if size >= 36 { DISPLAY } else if bold { BOLD } else { REGULAR };
-    let mut best = &set[0];
-    for f in set {
-        if (f.px - size).abs() < (best.px - size).abs() {
-            best = f;
+    use core::sync::atomic::Ordering::Relaxed;
+    if size >= 36 {
+        let mut best = &DISPLAY[0];
+        for f in DISPLAY {
+            if (f.px - size).abs() < (best.px - size).abs() {
+                best = f;
+            }
+        }
+        return best;
+    }
+    let set = if bold || BOLD_TEXT.load(Relaxed) { BOLD } else { REGULAR };
+    let mut best = 0;
+    for (i, f) in set.iter().enumerate() {
+        if (f.px - size).abs() < (set[best].px - size).abs() {
+            best = i;
         }
     }
-    best
+    // The text-size setting moves every UI size by whole baked steps.
+    let step = TEXT_STEP.load(Relaxed);
+    let i = (best as i32 + step).clamp(0, set.len() as i32 - 1) as usize;
+    &set[i]
+}
+
+/// Text size offset in baked-size steps (-1 small .. +2 larger) and the
+/// "bold text" preference, from the desktop settings.
+static TEXT_STEP: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static BOLD_TEXT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn apply_text_prefs(s: &Settings) {
+    use core::sync::atomic::Ordering::Relaxed;
+    TEXT_STEP.store(s.text_size.min(3) as i32 - 1, Relaxed);
+    BOLD_TEXT.store(s.bold_text, Relaxed);
 }
 
 struct Glyph {
@@ -533,7 +557,7 @@ impl Window {
             queued: Vec::new(),
         };
         // Wait for CREATED (settings may arrive first).
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 256];
         loop {
             let r = me.ch.recv(&mut b)?;
             match win::word(&b[..r.len], 0) {
@@ -544,6 +568,7 @@ impl Window {
                 Some(win::SETTINGS) => {
                     if let Some(s) = Settings::decode(&b[..r.len]) {
                         me.settings = s;
+                        apply_text_prefs(&s);
                     }
                 }
                 _ => {}
@@ -693,6 +718,7 @@ impl Window {
             win::SETTINGS => {
                 if let Some(s) = Settings::decode(m) {
                     self.settings = s;
+                    apply_text_prefs(&s);
                     self.queued.push(Event::Settings(s));
                 }
             }
@@ -808,6 +834,9 @@ pub struct Ui {
     pub last_click_ms: u64,
     last_click_pos: (i32, i32),
     pub double: bool,
+    /// While set, widgets only react to the pointer inside this rect (e.g.
+    /// a scrolled area, so rows hidden under a fixed header can't be hit).
+    pub region: Option<Rect>,
 }
 
 impl Ui {
@@ -853,22 +882,32 @@ impl Ui {
         self.hover_hand = false;
     }
 
+    /// Is (x, y) inside `r` and inside the active [`Ui::region`]?
+    fn at(&self, r: Rect, x: i32, y: i32) -> bool {
+        r.contains(x, y) && self.region.is_none_or(|g| g.contains(x, y))
+    }
+
     pub fn hovered(&self, r: Rect) -> bool {
-        r.contains(self.mx, self.my)
+        self.at(r, self.mx, self.my)
     }
 
     /// Pressed and released inside `r` this frame.
     pub fn clicked(&mut self, r: Rect) -> bool {
-        let hit = matches!((self.press, self.release), (Some(p), Some(q)) if r.contains(p.0, p.1) && r.contains(q.0, q.1));
+        let hit = matches!((self.press, self.release), (Some(p), Some(q)) if self.at(r, p.0, p.1) && self.at(r, q.0, q.1));
         if self.hovered(r) {
             self.hover_hand = true;
         }
         hit
     }
 
+    /// The button was released outside `r` this frame (click elsewhere).
+    pub fn release_outside(&self, r: Rect) -> bool {
+        matches!(self.release, Some(p) if !r.contains(p.0, p.1))
+    }
+
     /// Mouse went down inside `r` this frame (for immediate actions).
     pub fn pressed(&self, r: Rect) -> bool {
-        matches!(self.press, Some(p) if r.contains(p.0, p.1)) && self.release.is_none()
+        matches!(self.press, Some(p) if self.at(r, p.0, p.1)) && self.release.is_none()
     }
 
     pub fn button(&mut self, c: &mut Canvas, r: Rect, label: &str, primary: bool, accent: Rgb) -> bool {

@@ -130,6 +130,17 @@ Added in ABI v2:
   drag, resize, saved layout.
 - ✅ Resizable and maximizable windows, right-click menus everywhere, the
   QuartzOS icon set.
+- ✅ UI pass: QuartzOS window controls (one capsule with line glyphs, app
+  icon + title on the left), floating Control Centre (Do Not Disturb, Night
+  Light, Mute, Lock; brightness and volume sliders; Settings, Restart, Shut
+  Down), floating notification centre (app icons, ages, dismiss, click to
+  open the app), plain lock screen.
+- ✅ Settings rebuilt: accent, wallpaper from your pictures, reduce
+  transparency, text size and bold text (applied to every app and the
+  desktop), brightness, night light, volume, mute, test sound, microphone
+  level, Do Not Disturb, banners, dock size, motion, 12/24-hour clock,
+  widgets, pointer speed and style, auto-lock, storage use, running apps,
+  About; sidebar search.
 - ✅ C/C++ SDK (`sdk/c`): header, crt0, libc subset, C++ runtime; C and C++
   example programs in the boot image.
 - ✅ Mouse wheel (IntelliMouse) forwarded to apps.

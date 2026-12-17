@@ -662,6 +662,13 @@ pub fn set_cores(n: usize) {
     CORES.store(n as u32, core::sync::atomic::Ordering::Relaxed);
 }
 
+static DISPLAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Record the screen size for `SYS_INFO` (the desktop calls this).
+pub fn set_display(w: u32, h: u32) {
+    DISPLAY.store((w.min(0xffff) << 16) | h.min(0xffff), core::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn sys_info() -> SysInfo {
     let (free, _used, total) = crate::pmm::stats();
     let (heap_used, heap_free) = crate::heap::stats();
@@ -678,7 +685,7 @@ pub fn sys_info() -> SysInfo {
         kernel_heap_used: heap_used as u64,
         kernel_heap_total: (heap_used + heap_free) as u64,
         cpu_vendor: f.vendor,
-        _reserved: 0,
+        display: DISPLAY.load(core::sync::atomic::Ordering::Relaxed),
         cpu_features: f.abi_bits(),
     }
 }

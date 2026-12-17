@@ -615,6 +615,58 @@ impl Canvas {
         (bg, blur)
     }
 
+    /// Anti-aliased line segment with round caps, `width` px thick, in
+    /// 1/16-pixel fixed point coordinates. Integer-only (the kernel is
+    /// soft-float); meant for small glyphs such as window controls.
+    pub fn aa_line16(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width16: i32, c: Rgb, a: u8) {
+        let hw = width16 / 2;
+        let minx = (x0.min(x1) - hw - 16) >> 4;
+        let maxx = (x0.max(x1) + hw + 16) >> 4;
+        let miny = (y0.min(y1) - hw - 16) >> 4;
+        let maxy = (y0.max(y1) + hw + 16) >> 4;
+        let (dx, dy) = ((x1 - x0) as i64, (y1 - y0) as i64);
+        let len2 = (dx * dx + dy * dy).max(1);
+        for py in miny..=maxy {
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            for px in minx..=maxx {
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                // pixel centre, 1/16 px
+                let (cx, cy) = ((px << 4) + 8, (py << 4) + 8);
+                let t = (((cx - x0) as i64 * dx + (cy - y0) as i64 * dy) * 1024 / len2).clamp(0, 1024);
+                let qx = x0 as i64 + dx * t / 1024;
+                let qy = y0 as i64 + dy * t / 1024;
+                let (ex, ey) = (cx as i64 - qx, cy as i64 - qy);
+                let d = isqrt((ex * ex + ey * ey).min(i32::MAX as i64) as i32);
+                // coverage falls off over one pixel (16 units) at the edge
+                let cov = (hw + 8 - d).clamp(0, 16);
+                if cov > 0 {
+                    self.blend(px as usize, py as usize, c, (a as i32 * cov / 16) as u8);
+                }
+            }
+        }
+    }
+
+    /// Night light: warm the whole frame by cutting blue (and a little
+    /// green). `warmth` is 0..=255.
+    pub fn warm(&mut self, warmth: u32) {
+        if warmth == 0 {
+            return;
+        }
+        let g_keep = 255 - warmth * 22 / 100;
+        let b_keep = 255 - warmth * 58 / 100;
+        let (rs, gs, bs) = (self.rs, self.gs, self.bs);
+        for p in self.buf.iter_mut() {
+            let v = *p;
+            let g = ((v >> gs) & 0xff) * g_keep / 255;
+            let b = ((v >> bs) & 0xff) * b_keep / 255;
+            *p = (v & (0xff << rs)) | g << gs | b << bs;
+        }
+    }
+
     /// Copy a precomputed full-screen packed layer into the backbuffer.
     pub fn blit_cached(&mut self, buf: &[u32]) {
         let n = (self.w * self.h).min(buf.len());
