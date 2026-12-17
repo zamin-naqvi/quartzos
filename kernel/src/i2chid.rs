@@ -10,11 +10,11 @@
 //! before anything else is sent. The ACPI tables name the exact address, but
 //! reading them needs an AML interpreter, which QuartzOS doesn't have yet.
 //!
-//! Precision touchpads start in "mouse mode": they send ordinary relative
-//! mouse reports (motion and buttons) until the host switches them to
-//! multi-touch reports. QuartzOS keeps them in mouse mode and feeds those
-//! reports to the shared pointer. Absolute (touch screen / pen) reports are
-//! ignored for now.
+//! Precision touchpads are switched to multi-touch mode (Input Mode = 3) and
+//! their finger reports go to 	ouch.rs for gestures: move, tap, two-finger
+//! tap, two-finger scroll, click and drag. If that fails they stay in mouse
+//! mode (plain relative reports). Touch screens and pens are handled too.
+//! Every step is logged to home/input.log (inputlog.rs).
 //!
 //! No interrupts yet: a kernel thread reads the input register every few
 //! milliseconds. A read with no new report returns a zero length (HID over
@@ -24,8 +24,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::hidparse::{self, Desc};
+use crate::touch::{self, Digitizer};
 use crate::usbhid::Pointer;
-use crate::{apic, pci, sched, serial_println, vmm};
+use crate::{apic, ilog, inputlog, pci, sched, vmm};
 
 // DesignWare I2C registers
 const IC_CON: u64 = 0x00;
@@ -207,19 +209,6 @@ impl Bus {
     }
 }
 
-/// A HID-over-I2C device feeding the pointer.
-struct Device {
-    bus: usize,
-    addr: u8,
-    input_len: usize,
-    pointers: Vec<Pointer>,
-    buf: Vec<u8>,
-}
-
-fn le16(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
 /// Wake an LPSS function and return its DesignWare I2C master, if it is one.
 fn open_controller(d: &pci::Device) -> Option<Bus> {
     // PCI power management: go to D0.
@@ -258,44 +247,155 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
     let fifo = (((p1 >> 8) & 0xff) as usize + 1).clamp(8, 256);
     let mut b = Bus { name: alloc::format!("{:02x}:{:02x}.{}", d.bus, d.dev, d.func), base, fifo, tar: None };
     if !b.setup() {
-        serial_println!("i2c : {}: controller did not stop", b.name);
+        ilog!("i2c : {}: controller did not stop", b.name);
         return None;
     }
     Some(b)
 }
 
-/// Probe one address; set the device up if it is a HID device with a
-/// relative pointer (a touchpad).
+
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn hex(b: &[u8]) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for x in b.iter().take(48) {
+        s.push_str(&alloc::format!("{x:02x} "));
+    }
+    s
+}
+
+/// A HID-over-I2C device.
+struct Device {
+    bus: usize,
+    addr: u8,
+    input_len: usize,
+    cmd_reg: u16,
+    data_reg: u16,
+    has_ids: bool,
+    /// Multi-touch digitizers (touchpad in PTP mode, touch screen, pen).
+    digis: Vec<Digitizer>,
+    /// Relative mouse reports (touchpad still in mouse mode).
+    pointers: Vec<Pointer>,
+    buf: Vec<u8>,
+    reports: u64,
+    logged: u32,
+    name: &'static str,
+}
+
+/// HID SET_REPORT (feature) over I2C.
+fn set_feature(bus: &mut Bus, dev: &Device, id: u8, payload: &[u8]) -> Result<(), u32> {
+    let c = dev.cmd_reg.to_le_bytes();
+    let d = dev.data_reg.to_le_bytes();
+    let mut m: Vec<u8> = vec![c[0], c[1], 0x30 | id.min(15), 0x03];
+    if id >= 15 {
+        m.push(id);
+    }
+    let len = (2 + 1 + payload.len()) as u16;
+    m.extend_from_slice(&[d[0], d[1], len as u8, (len >> 8) as u8, id]);
+    m.extend_from_slice(payload);
+    bus.xfer(dev.addr, &m, &mut [], false)
+}
+
+/// Put a Precision Touchpad into multi-touch mode: Input Mode = 3, and
+/// surface + button reporting on.
+fn enable_ptp(bus: &mut Bus, dev: &Device, desc: &Desc) -> bool {
+    let feats: Vec<&hidparse::Field> = desc.fields.iter().filter(|f| f.kind == 2).collect();
+    let Some(mode) = feats.iter().find(|f| f.usage == touch::U_INPUT_MODE) else {
+        ilog!("i2c :   no Input Mode feature; touchpad stays in mouse mode");
+        return false;
+    };
+    let mut ok = true;
+    let n = desc.report_bytes(mode.id, 2);
+    let mut r = vec![0u8; n];
+    hidparse::set(&mut r, mode, 3);
+    if let Err(e) = set_feature(bus, dev, mode.id, &r) {
+        ilog!("i2c :   setting multi-touch mode failed (abort {:#x})", e);
+        ok = false;
+    }
+    // selective reporting (surface and buttons), when the pad has it
+    if let Some(sw) = feats.iter().find(|f| f.usage == touch::U_SURFACE) {
+        let n = desc.report_bytes(sw.id, 2);
+        let mut r = vec![0u8; n];
+        for f in feats.iter().filter(|f| f.id == sw.id && (f.usage == touch::U_SURFACE || f.usage == touch::U_BUTTON_SWITCH)) {
+            hidparse::set(&mut r, f, 1);
+        }
+        let _ = set_feature(bus, dev, sw.id, &r);
+    }
+    ilog!("i2c :   multi-touch mode {}", if ok { "on (report {})" } else { "failed" }.replace("{}", &alloc::format!("{}", mode.id)));
+    ok
+}
+
+/// Probe one address; set up a HID touch device found there.
 fn probe(bus: &mut Bus, bi: usize, addr: u8, desc_reg: u16) -> Option<Device> {
     let mut d = [0u8; 30];
-    bus.xfer(addr, &desc_reg.to_le_bytes(), &mut d, false).ok()?;
+    if let Err(e) = bus.xfer(addr, &desc_reg.to_le_bytes(), &mut d, false) {
+        if e != 0 && e & 0x7 == 0 {
+            ilog!("i2c : {} {:#04x}: abort {:#x}", bus.name, addr, e);
+        }
+        return None;
+    }
     let (len, ver) = (le16(&d, 0), le16(&d, 2));
-    let (rd_len, rd_reg, input_len, cmd_reg) = (le16(&d, 4) as usize, le16(&d, 6), le16(&d, 10) as usize, le16(&d, 16));
+    let (rd_len, rd_reg, input_len, cmd_reg, data_reg) = (le16(&d, 4) as usize, le16(&d, 6), le16(&d, 10) as usize, le16(&d, 16), le16(&d, 18));
     if len != 30 || ver != 0x0100 || rd_len == 0 || rd_len > 8192 || !(3..=1024).contains(&input_len) {
+        ilog!("i2c : {} {:#04x} reg {:#06x}: answers, not a HID descriptor: {}", bus.name, addr, desc_reg, hex(&d));
         return None;
     }
     let (vid, pid) = (le16(&d, 20), le16(&d, 22));
-    serial_println!("i2c : {} addr {:#04x}: HID device {:04x}:{:04x}, report descriptor {} bytes, input {} bytes", bus.name, addr, vid, pid, rd_len, input_len);
+    ilog!("i2c : {} {:#04x}: HID {:04x}:{:04x}, report descriptor {} bytes, input {} bytes", bus.name, addr, vid, pid, rd_len, input_len);
     let c = cmd_reg.to_le_bytes();
     // power on, reset, then clear the reset's zero-length report
+    // SET_POWER(ON): [state, opcode 8]
     let _ = bus.xfer(addr, &[c[0], c[1], 0x00, 0x08], &mut [], false);
-    apic::delay_ms(2);
+    apic::delay_ms(5);
     let _ = bus.xfer(addr, &[c[0], c[1], 0x00, 0x01], &mut [], false);
-    apic::delay_ms(100);
+    apic::delay_ms(120);
     let mut junk = vec![0u8; input_len];
     let _ = bus.xfer(addr, &[], &mut junk, false);
     let mut rdesc = vec![0u8; rd_len];
     if let Err(e) = bus.xfer(addr, &rd_reg.to_le_bytes(), &mut rdesc, false) {
-        serial_println!("i2c : {:#04x}: report descriptor read failed ({:#x})", addr, e);
+        ilog!("i2c :   report descriptor read failed (abort {:#x})", e);
         return None;
     }
-    let pointers = Pointer::parse_relative(&rdesc);
-    if pointers.is_empty() {
-        serial_println!("i2c : {:#04x}: no mouse reports (touch screen or pen); not used yet", addr);
+    let desc = hidparse::parse(&rdesc);
+    let mut dev = Device {
+        bus: bi,
+        addr,
+        input_len,
+        cmd_reg,
+        data_reg,
+        has_ids: desc.has_ids,
+        digis: Digitizer::find(&desc),
+        pointers: Pointer::parse_relative(&rdesc),
+        buf: vec![0u8; input_len],
+        reports: 0,
+        logged: 0,
+        name: "device",
+    };
+    for g in &dev.digis {
+        ilog!("i2c :   {}", g.describe());
+    }
+    ilog!("i2c :   {} mouse report(s), {} fields", dev.pointers.len(), desc.fields.len());
+    let pad = dev.digis.iter().any(|g| g.app == touch::APP_PAD);
+    if pad {
+        dev.name = "Touchpad";
+        if enable_ptp(bus, &dev, &desc) {
+            dev.pointers.clear(); // gestures come from the digitizer now
+        } else {
+            dev.digis.retain(|g| g.app != touch::APP_PAD);
+        }
+    } else if dev.digis.iter().any(|g| g.app == touch::APP_SCREEN) {
+        dev.name = "Touch screen";
+        dev.pointers.clear();
+    } else if !dev.pointers.is_empty() {
+        dev.name = "Touchpad";
+    }
+    if dev.digis.is_empty() && dev.pointers.is_empty() {
+        ilog!("i2c :   nothing usable in it");
         return None;
     }
-    serial_println!("i2c : {:#04x}: touchpad ready ({} pointer report(s))", addr, pointers.len());
-    Some(Device { bus: bi, addr, input_len, pointers, buf: vec![0u8; input_len] })
+    Some(dev)
 }
 
 static PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -308,17 +408,27 @@ pub fn present() -> bool {
 
 /// Note candidate controllers (cheap; the real work is in [`touchpad_main`]).
 pub fn init() {
-    let any = pci::find_class(0x0c, 0x80).iter().any(|d| d.vendor == 0x8086);
+    let all = pci::find_class(0x0c, 0x80);
+    for d in &all {
+        ilog!("i2c : serial-bus function {:02x}:{:02x}.{} {:04x}:{:04x}", d.bus, d.dev, d.func, d.vendor, d.device);
+    }
+    let any = all.iter().any(|d| d.vendor == 0x8086);
+    if !any {
+        ilog!("i2c : no Intel serial IO controllers");
+    }
     PRESENT.store(any, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Kernel thread: find touchpads, then poll them.
+/// Kernel thread: find touchpads and touch screens, then poll them.
 pub fn touchpad_main() {
     let mut buses: Vec<Bus> = Vec::new();
     for d in pci::find_class(0x0c, 0x80).iter().filter(|d| d.vendor == 0x8086) {
-        if let Some(b) = open_controller(d) {
-            serial_println!("i2c : {}: DesignWare I2C controller ({:04x}), FIFO {}", b.name, d.device, b.fifo);
-            buses.push(b);
+        match open_controller(d) {
+            Some(b) => {
+                ilog!("i2c : {}: DesignWare I2C ({:04x}), FIFO {}", b.name, d.device, b.fifo);
+                buses.push(b);
+            }
+            None => ilog!("i2c : {:02x}:{:02x}.{} ({:04x}): not an I2C controller (or did not wake)", d.bus, d.dev, d.func, d.device),
         }
     }
     let mut devs: Vec<Device> = Vec::new();
@@ -332,26 +442,51 @@ pub fn touchpad_main() {
             }
         }
     }
+    let summary = if devs.is_empty() {
+        alloc::format!("no I2C touch device found on {} controller(s)", buses.len())
+    } else {
+        devs.iter().map(|d| alloc::format!("{} at {:#04x}", d.name, d.addr)).collect::<Vec<_>>().join(", ")
+    };
+    ilog!("i2c : {}", summary);
+    inputlog::set_touchpad(&summary);
     if devs.is_empty() {
-        serial_println!("i2c : no I2C touchpad found");
+        inputlog::notice("Touchpad not found", "Type cat home/input.log in Terminal and send a photo");
         return;
     }
+    inputlog::notice("Touch input ready", &summary);
+    let mut announced = false;
     loop {
+        let now = apic::now_ms();
         for d in devs.iter_mut() {
+            for g in d.digis.iter_mut() {
+                g.tick(now);
+            }
             let bus = &mut buses[d.bus];
             if bus.xfer(d.addr, &[], &mut d.buf, true).is_err() {
-                sched::sleep_ms(20);
                 continue;
             }
             let len = le16(&d.buf, 0) as usize;
             if len < 3 || len > d.input_len {
                 continue; // no new report
             }
+            d.reports += 1;
+            if d.logged < 6 {
+                d.logged += 1;
+                ilog!("i2c : {:#04x} report: {}", d.addr, hex(&d.buf[..len]));
+            }
             let report = &d.buf[2..len];
+            let (id, data) = if d.has_ids { (report[0], &report[1..]) } else { (0, report) };
+            for g in d.digis.iter_mut().filter(|g| g.wants(id)) {
+                g.report(id, data, now);
+            }
             for p in &d.pointers {
                 p.report(report);
             }
         }
-        sched::sleep_ms(2);
+        if !announced && devs.iter().any(|d| d.reports > 0) {
+            announced = true;
+            ilog!("i2c : input reports are arriving");
+        }
+        sched::sleep_ms(4);
     }
 }

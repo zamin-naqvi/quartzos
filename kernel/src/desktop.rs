@@ -424,6 +424,10 @@ struct Shell {
     wall_reload: bool,
     /// Lock/unlock animation in progress: (locking, start time).
     lock_anim: Option<(bool, u64)>,
+    /// home/input.log: log version last written, and when.
+    ilog_saved: u64,
+    ilog_at: u64,
+    ps2_reported: bool,
     bg: Vec<u32>,
     blur: Vec<u32>,
     dirty: bool,
@@ -618,6 +622,9 @@ impl Shell {
             last_input: 0,
             wall_reload: false,
             lock_anim: None,
+            ilog_saved: 0,
+            ilog_at: 0,
+            ps2_reported: false,
             bg: Vec::new(),
             blur: Vec::new(),
             dirty: true,
@@ -1622,6 +1629,28 @@ impl Shell {
         // Auto-lock after the chosen idle time.
         if !self.locked && self.auto_lock > 0 && now.wrapping_sub(self.last_input) > self.auto_lock as u64 * 60_000 {
             self.lock_screen();
+        }
+        // PS/2 bytes whose interrupt never arrived (some laptops)
+        kbd::drain_i8042();
+        // input driver notices and the input log file
+        for (t, b) in crate::inputlog::take_notices() {
+            self.notify(&t, &b);
+            self.dirty = true;
+        }
+        if !self.ps2_reported && now > 12_000 {
+            self.ps2_reported = true;
+            crate::ilog!(
+                "ps/2: pointer reset reply {:#x}, {} packets so far; touch: {}",
+                mouse::reset_reply(),
+                mouse::packets(),
+                crate::inputlog::touchpad()
+            );
+        }
+        let v = crate::inputlog::version();
+        if v != self.ilog_saved && now.wrapping_sub(self.ilog_at) > 2000 {
+            self.ilog_saved = v;
+            self.ilog_at = now;
+            let _ = crate::memfs::write("home/input.log", crate::inputlog::text().as_bytes(), false);
         }
         // lock/unlock animation: repaint every frame until it ends
         if let Some((locking, t0)) = self.lock_anim {

@@ -216,14 +216,12 @@ extern "x86-interrupt" fn resched_handler(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
-    let scancode: u8 = unsafe { Port::new(0x60).read() };
-    crate::kbd::on_scancode(scancode);
+    crate::kbd::drain_i8042();
     apic::eoi();
 }
 
 extern "x86-interrupt" fn mouse_handler(_frame: InterruptStackFrame) {
-    let byte: u8 = unsafe { Port::new(0x60).read() };
-    crate::mouse::on_byte(byte);
+    crate::kbd::drain_i8042();
     apic::eoi();
 }
 

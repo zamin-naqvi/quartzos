@@ -51,10 +51,41 @@ fn read_data() -> u8 {
     unsafe { Port::<u8>::new(DATA).read() }
 }
 
+/// Read every byte the i8042 holds and hand each to the keyboard or the
+/// pointer, by the status register's AUX bit (not by which IRQ fired: on
+/// real controllers the two can arrive out of step). Called from both IRQ
+/// handlers and, as a fallback for a lost interrupt, from the desktop loop.
+pub fn drain_i8042() {
+    if !PRESENT.load(Ordering::Relaxed) {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        for _ in 0..32 {
+            let st = status();
+            if st & 0x01 == 0 {
+                break;
+            }
+            let b = read_data();
+            if st & 0x20 != 0 {
+                crate::mouse::on_byte(b);
+            } else {
+                on_scancode(b);
+            }
+        }
+    });
+}
+
+static PRESENT: AtomicBool = AtomicBool::new(false);
+
 /// Is there an i8042 PS/2 controller? A missing one floats the status port
 /// to 0xFF (many newer PCs have none; input then comes over USB).
 pub fn present() -> bool {
     (0..4).any(|_| status() != 0xFF)
+}
+
+/// Start delivering bytes (after keyboard and mouse setup).
+pub fn set_running() {
+    PRESENT.store(true, Ordering::Relaxed);
 }
 
 /// Initialize the controller and keyboard so key presses generate IRQ 1.

@@ -30,8 +30,10 @@ mod gfx;
 mod hda;
 mod heap;
 mod homestore;
+mod hidparse;
 mod i2chid;
 mod icon;
+mod inputlog;
 mod interrupts;
 mod ipc;
 mod kbd;
@@ -52,6 +54,7 @@ mod sync;
 mod syscall;
 mod terminal;
 mod text;
+mod touch;
 mod usbhid;
 mod uvc;
 mod vmm;
@@ -154,6 +157,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         if kbd::present() {
             kbd::init();
             mouse::init();
+            kbd::set_running();
             serial_println!("mouse: PS/2, wheel {}", if mouse::has_wheel() { "enabled (IntelliMouse)" } else { "not available" });
         } else {
             serial_println!("ps/2: no controller; keyboard and mouse must be USB");

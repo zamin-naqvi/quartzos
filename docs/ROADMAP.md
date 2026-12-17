@@ -87,9 +87,11 @@ interrupts, and all cores come online.
 - ✅ Real-PC boot fixes: on-screen boot log (and panics) before the splash,
   PIT calibration with a timeout and a CPUID TSC fallback, x2APIC mode,
   RAM above 4 GiB mapped, heap sized to the screen.
-- ✅ I2C touchpads (first try, polled): Intel LPSS DesignWare I2C + HID over
-  I2C, touchpad kept in mouse mode; probes the usual addresses (no AML
-  interpreter yet). Untested beyond one ThinkPad; touch screens not used yet.
+- ✅ I2C touch input (polled): Intel LPSS DesignWare I2C + HID over I2C;
+  Precision Touchpads in multi-touch mode with tap, two-finger tap, two-finger
+  scroll, click and drag; touch screens and pens. Probes the usual addresses
+  (no AML interpreter yet). PS/2 bytes are routed by the status AUX bit and
+  also polled. Diagnostics in home/input.log. Not yet confirmed on hardware.
 - ✅ Lock screen is a frosted sheet that lifts off on unlock (dock rises) and
   drops back when locking.
 

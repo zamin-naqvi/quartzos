@@ -103,11 +103,17 @@ pub fn init() {
     // Reset the device (ThinkPad TrackPoints want this): ACK, then 0xAA 0x00.
     write_cmd(0xD4);
     write_data(0xFF);
+    let mut reply = 0u32;
     for _ in 0..12 {
-        if wait_output_full() && read_data() == 0x00 {
-            break; // the device ID that follows a passed self-test
+        if wait_output_full() {
+            let b = read_data();
+            reply = reply << 8 | b as u32;
+            if b == 0x00 {
+                break; // the device ID that follows a passed self-test
+            }
         }
     }
+    RESET_REPLY.store(reply, Ordering::Relaxed);
 
     mouse_cmd(0xF6); // defaults
 
@@ -182,6 +188,7 @@ pub fn on_byte(byte: u8) {
             let dx = st.bytes[1] as i8 as i32;
             let dy = st.bytes[2] as i8 as i32;
             // Screen Y grows downward; PS/2 mouse Y grows upward.
+            PACKETS.fetch_add(1, Ordering::Relaxed);
             move_by(dx, -dy, flags & 0x03, 0);
         }
     }
@@ -243,6 +250,24 @@ pub fn move_to_abs(x: u32, y: u32, max_x: u32, max_y: u32, buttons: u8, wheel: i
         WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
     set_buttons(buttons);
+}
+
+/// Screen size the cursor moves in.
+pub fn bounds() -> (i32, i32) {
+    (MAX_X.load(Ordering::Relaxed) + 1, MAX_Y.load(Ordering::Relaxed) + 1)
+}
+
+/// PS/2 pointer packets received (diagnostics).
+pub fn packets() -> u64 {
+    PACKETS.load(Ordering::Relaxed)
+}
+
+static PACKETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// What the PS/2 pointer answered at reset (diagnostics).
+static RESET_REPLY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn reset_reply() -> u32 {
+    RESET_REPLY.load(Ordering::Relaxed)
 }
 
 /// Current cursor position.
