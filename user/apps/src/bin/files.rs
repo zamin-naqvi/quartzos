@@ -1343,12 +1343,11 @@ impl St {
                     c.text(kind_of(e), pane.x + pane.w * 76 / 100, r.y + 8, 13, false, theme::SUBINK);
                 }
             }
+            // one click (or tap) opens; right-click or the arrow keys select
             if self.ui.clicked(r) {
                 self.active = k;
                 self.panes[k].tab().sel = Some(i);
-                if self.ui.double {
-                    open = Some(e.clone());
-                }
+                open = Some(e.clone());
             }
         }
         // click on empty space clears the selection

@@ -122,7 +122,7 @@ const PROGRAMS: [(usize, &str); 11] = [
 ];
 
 /// Names of the settings in `desktop.conf`.
-const PREF_KEYS: [(&str, u32); 24] = [
+const PREF_KEYS: [(&str, u32); 26] = [
     ("accent", win::S_ACCENT),
     ("animations", win::S_ANIMATIONS),
     ("transitions", win::S_TRANSITIONS),
@@ -147,6 +147,8 @@ const PREF_KEYS: [(&str, u32); 24] = [
     ("cursor_size", win::S_CURSOR_SIZE),
     ("launcher", win::S_LAUNCHER),
     ("open_animation", win::S_OPEN_ANIM),
+    ("top_bar", win::S_TOPBAR),
+    ("minimize_effect", win::S_MIN_EFFECT),
 ];
 
 /// The value of setting `key` in `s` (as sent with `SET_SETTING`).
@@ -176,6 +178,8 @@ fn setting_value(s: &win::Settings, key: u32) -> u32 {
         win::S_CURSOR_SIZE => s.cursor_size,
         win::S_LAUNCHER => s.launcher,
         win::S_OPEN_ANIM => s.open_anim,
+        win::S_TOPBAR => s.topbar,
+        win::S_MIN_EFFECT => s.min_effect,
         _ => 0,
     }
 }
@@ -300,6 +304,9 @@ struct Win {
     ay: f32,
     aw: f32,
     ah: f32,
+    /// Minimizing or restoring right now (drawn with the genie effect).
+    genie: bool,
+    prev_min: bool,
 }
 
 impl Win {
@@ -317,6 +324,8 @@ impl Win {
             ay: (y + h / 2) as f32,
             aw: 0.0,
             ah: 0.0,
+            genie: false,
+            prev_min: false,
         }
     }
     fn rect(&self) -> (i32, i32, i32, i32) {
@@ -431,6 +440,10 @@ struct Shell {
     cursor_size: u32,
     launcher: u32,
     open_anim: u32,
+    topbar: u32,
+    min_effect: u32,
+    /// Dock icon whose windows are being previewed.
+    preview_app: Option<usize>,
     /// 0 built-in wallpaper, 1 the custom picture file.
     wallpaper: u32,
     /// Last keyboard/mouse activity (for auto-lock).
@@ -658,6 +671,9 @@ impl Shell {
             cursor_size: 100,
             launcher: 0,
             open_anim: 0,
+            topbar: 0,
+            min_effect: 0,
+            preview_app: None,
             wallpaper: 0,
             last_input: 0,
             wall_reload: false,
@@ -763,9 +779,7 @@ impl Shell {
             }
             return Arrow;
         }
-        let (lx, lw) = self.left_pill();
-        let (rx, rw) = self.right_pill();
-        if inside(mx, my, lx, 10, lw, 34) || inside(mx, my, rx, 10, rw, 34) {
+        if self.bar_items().iter().any(|(r, _)| inside(mx, my, r.0, r.1, r.2, r.3)) {
             return Hand;
         }
         Arrow
@@ -853,6 +867,8 @@ impl Shell {
             cursor_size: self.cursor_size,
             launcher: self.launcher,
             open_anim: self.open_anim,
+            topbar: self.topbar,
+            min_effect: self.min_effect,
             mute: self.mute,
         }
     }
@@ -922,6 +938,11 @@ impl Shell {
                 LAUNCHER.store(self.launcher, core::sync::atomic::Ordering::Relaxed);
             }
             win::S_OPEN_ANIM => self.open_anim = v.min(2),
+            win::S_TOPBAR => {
+                self.topbar = v.min(1);
+                TOP_INSET.store(if self.topbar == 0 { 40 } else { 54 }, core::sync::atomic::Ordering::Relaxed);
+            }
+            win::S_MIN_EFFECT => self.min_effect = v.min(1),
             win::S_LOCK_NOW => self.lock_screen(),
             win::S_EDIT_WIDGETS => {
                 self.widgets.editing = true;
@@ -1635,11 +1656,11 @@ impl Shell {
     fn work_area(&self) -> (i32, i32, i32, i32) {
         let (p, _) = launcher_layout(self.w, self.h);
         match launcher() {
-            L_RAIL_LEFT => (p.2 + 10, 54, self.w - p.2 - 20, self.h - 54 - 10),
-            L_RAIL_RIGHT => (10, 54, self.w - p.2 - 20, self.h - 54 - 10),
+            L_RAIL_LEFT => (p.2 + 10, top(), self.w - p.2 - 20, self.h - top() - 10),
+            L_RAIL_RIGHT => (10, top(), self.w - p.2 - 20, self.h - top() - 10),
             L_DOCK_TOP => (10, p.1 + p.3 + 8, self.w - 20, self.h - p.1 - p.3 - 18),
-            L_SHELF => (10, 54, self.w - 20, self.h - 54 - 10),
-            _ => (10, 54, self.w - 20, self.dock_top() - 54 - 8),
+            L_SHELF => (10, top(), self.w - 20, self.h - top() - 10),
+            _ => (10, top(), self.w - 20, self.dock_top() - top() - 8),
         }
     }
 
@@ -2006,6 +2027,14 @@ impl Shell {
             self.dirty = true;
         }
 
+        // dock window previews: open while over the icon or the cards
+        let over_icon = dock_hit(mx, my, self.w, self.h).filter(|&a| !self.app_windows(a).is_empty());
+        let keep = self.preview_zone().is_some_and(|z| inside(mx, my, z.0, z.1, z.2, z.3));
+        let next = if over_icon.is_some() { over_icon } else if keep { self.preview_app } else { None };
+        if next != self.preview_app || (next.is_some() && down) {
+            self.preview_app = next;
+            self.dirty = true;
+        }
         // hover changes (dock magnify, button/window-control highlight)
         let sig = self.hover_sig();
         if sig != self.hover_sig {
@@ -2014,10 +2043,11 @@ impl Shell {
         }
 
         // advance animation physics on a fixed ~16ms cadence
-        if now.wrapping_sub(self.last_tick) >= 15 {
+        if now.wrapping_sub(self.last_tick) >= 12 {
+            let dt = now.wrapping_sub(self.last_tick).min(80);
             self.last_tick = now;
             let before = self.springs_moving();
-            self.tick_springs();
+            self.tick_springs(dt);
             let n0 = self.ripples.len();
             self.ripples.retain(|&(_, _, t)| now.wrapping_sub(t) < 460);
             if before || self.springs_moving() || n0 != self.ripples.len() {
@@ -2106,6 +2136,10 @@ impl Shell {
             let c = cards.iter().any(|(_, r)| on(Self::card_close(*r))) as u64;
             s = s.wrapping_mul(131) ^ (0xE000 + k * 4 + c * 2 + on(clear) as u64);
         }
+        if self.preview_app.is_some() {
+            let k = self.dock_previews().iter().position(|(_, r)| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(9, |k| k as u64);
+            s = s.wrapping_mul(131) ^ (0xF000 + k + self.preview_app.unwrap_or(0) as u64 * 16);
+        }
         if self.widgets.editing {
             let (tiles, done, _) = self.widgets.gallery_layout(self.w, self.dock_top());
             let k = tiles.iter().position(|t| inside(self.mx, self.my, t.0 .0, t.0 .1, t.0 .2, t.0 .3)).map_or(99, |k| k as u64);
@@ -2121,13 +2155,16 @@ impl Shell {
         s
     }
 
-    fn tick_springs(&mut self) {
+    fn tick_springs(&mut self, dt: u64) {
         let anim = self.animations;
+        // Time-based easing: the same fraction of the distance per 16 ms, so
+        // a slow frame moves things further instead of slowing them down.
+        let k = ease_k(dt);
         // Critically-damped ease: approach the target, snap when close. No
         // overshoot, so panels/windows settle cleanly instead of bouncing.
         let ease = |cur: &mut f32, target: f32| {
             if anim {
-                *cur += (target - *cur) * 0.34;
+                *cur += (target - *cur) * k;
                 if (target - *cur).abs() < 0.006 {
                     *cur = target;
                 }
@@ -2143,7 +2180,7 @@ impl Shell {
             if !anim {
                 return t;
             }
-            let n = c + (t - c) * 0.34;
+            let n = c + (t - c) * k;
             if (t - n).abs() < 0.4 {
                 t
             } else {
@@ -2156,10 +2193,17 @@ impl Shell {
             }
             let (tx, ty, tw, th) = self.target_rect(app);
             let mut wn = self.wins[app];
+            if wn.min != wn.prev_min {
+                wn.prev_min = wn.min;
+                wn.genie = true;
+            }
             wn.ax = ev(wn.ax, tx);
             wn.ay = ev(wn.ay, ty);
             wn.aw = ev(wn.aw, tw);
             wn.ah = ev(wn.ah, th);
+            if wn.genie && (wn.ax - tx).abs() < 0.5 && (wn.ay - ty).abs() < 0.5 && (wn.aw - tw).abs() < 0.5 && (wn.ah - th).abs() < 0.5 {
+                wn.genie = false;
+            }
             if wn.closing && wn.aw < 6.0 && wn.ah < 6.0 {
                 wn.open = false;
                 wn.closing = false;
@@ -2201,32 +2245,28 @@ impl Shell {
             return;
         }
 
-        // top pills
-        let (lx, lw) = self.left_pill();
-        if inside(mx, my, lx, 10, lw, 34) {
-            self.lib_open = true;
-            self.cc_open = false;
-            self.notif_open = false;
+        // top bar
+        if let Some((_, item)) = self.bar_items().into_iter().find(|(r, _)| inside(mx, my, r.0, r.1, r.2, r.3)) {
+            match item {
+                Bar::Launcher | Bar::Search => {
+                    self.lib_open = !self.lib_open;
+                    self.cc_open = false;
+                    self.notif_open = false;
+                }
+                Bar::Status => {
+                    self.cc_open = !self.cc_open;
+                    self.notif_open = false;
+                }
+                Bar::Bell | Bar::Clock => {
+                    self.notif_open = !self.notif_open;
+                    self.cc_open = false;
+                }
+                Bar::AppName => {}
+            }
             return;
         }
-        let (rx, rw) = self.right_pill();
-        if inside(mx, my, rx, 10, rw, 34) {
-            // sub-regions: search | control center | bell | clock
-            let search = rx + 10;
-            let cc = rx + 44;
-            let bell = rx + 78;
-            if inside(mx, my, search, 10, 30, 34) {
-                self.lib_open = true;
-            } else if inside(mx, my, cc, 10, 34, 34) {
-                self.cc_open = !self.cc_open;
-                self.notif_open = false;
-            } else if inside(mx, my, bell, 10, 30, 34) {
-                self.notif_open = !self.notif_open;
-                self.cc_open = false;
-            } else {
-                self.notif_open = !self.notif_open;
-                self.cc_open = false;
-            }
+        // the empty part of the full bar swallows clicks too
+        if self.topbar == 0 && my < 32 {
             return;
         }
 
@@ -2268,7 +2308,7 @@ impl Shell {
         // a banner: open its app
         if self.toast_visible(now) {
             let (tw, th) = (NOTIF_W - 24, 68);
-            if inside(mx, my, self.w - 12 - tw, 52, tw, th) {
+            if inside(mx, my, self.w - 12 - tw, top() - 2, tw, th) {
                 self.last_toast_at = 0;
                 if let Some(a) = self.notifs.last().and_then(|n| n.app) {
                     self.launch_or_focus(a);
@@ -2308,6 +2348,12 @@ impl Shell {
             }
         }
 
+        if let Some(&(i, _)) = self.dock_previews().iter().find(|(_, r)| inside(mx, my, r.0, r.1, r.2, r.3)) {
+            self.wins[i].min = false;
+            raise(&mut self.z, i);
+            self.preview_app = None;
+            return;
+        }
         // the launcher is drawn above windows, so it takes clicks first
         match launcher() {
             L_SHELF => {
@@ -2650,7 +2696,7 @@ impl Shell {
     /// Top-left of the Control Centre panel (it slides in from the right).
     fn cc_origin(&self) -> (i32, i32) {
         let full = self.w - CC_W - 12;
-        (full + ((1.0 - self.cc_pos) * (CC_W + 24) as f32) as i32, 52)
+        (full + ((1.0 - self.cc_pos) * (CC_W + 24) as f32) as i32, top() - 2)
     }
 
     fn cc_click(&mut self, cx: i32, cy: i32, mx: i32, my: i32) {
@@ -2737,16 +2783,30 @@ impl Shell {
         cv.stroke_round(x + 1, y + 1, w - 2, h - 2, r - 1, WHITE, 120, 1.0);
     }
 
-    fn left_pill(&self) -> (i32, i32) {
-        let name = self.z.last().map(|&t| self.title(t)).unwrap_or("QuartzOS");
-        let tw = font::measure(name, F_MENU, true);
-        (14, 44 + tw + 16)
+    /// The top bar's clickable parts, left to right.
+    fn bar_items(&self) -> Vec<(R, Bar)> {
+        let name = self.z.last().map(|&t| self.title(t)).unwrap_or("Desktop");
+        let nw = font::measure(name, F_MENU, true);
+        let cw = font::measure(&self.bar_clock(), F_MENU, true);
+        let (y, h) = if self.topbar == 0 { (0, 32) } else { (10, 34) };
+        let x0 = if self.topbar == 0 { 6 } else { 14 };
+        let mut v = vec![((x0, y, 36, h), Bar::Launcher), ((x0 + 36, y, nw + 16, h), Bar::AppName)];
+        let right = self.w - if self.topbar == 0 { 6 } else { 14 };
+        let clock = (right - cw - 16, y, cw + 16, h);
+        let bell = (clock.0 - 34, y, 34, h);
+        let status = (bell.0 - 92, y, 92, h);
+        let search = (status.0 - 34, y, 34, h);
+        v.extend([(search, Bar::Search), (status, Bar::Status), (bell, Bar::Bell), (clock, Bar::Clock)]);
+        v
     }
 
-    fn right_pill(&self) -> (i32, i32) {
-        let cw = font::measure(&self.clock, F_MENU, true);
-        let w = 10 + 30 + 34 + 30 + 10 + cw + 12;
-        (self.w - w - 14, w)
+    /// The clock text in the bar: weekday, date and time.
+    fn bar_clock(&self) -> String {
+        if self.topbar == 0 {
+            format!("{}   {}", self.date, self.clock)
+        } else {
+            self.clock.clone()
+        }
     }
 
     // ================= drawing =================
@@ -2944,25 +3004,71 @@ impl Shell {
         }
     }
     fn draw_pills(&self, cv: &mut Canvas) {
-        // left pill
-        let (lx, lw) = self.left_pill();
-        self.glass(cv, lx, 10, lw, 34, 13, FROST, 165);
-        cv.stroke_round(lx, 10, lw, 34, 13, WHITE, 85, 1.0);
-        cv.blit_rgba_scaled((lx + 12) as usize, 18, 18, 18, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H);
-        let name = self.z.last().map(|&t| self.title(t)).unwrap_or("QuartzOS");
-        font::draw(cv, name, lx + 40, 18, INK, F_MENU, true);
-
-        // right pill
-        let (rx, rw) = self.right_pill();
-        self.glass(cv, rx, 10, rw, 34, 13, FROST, 165);
-        cv.stroke_round(rx, 10, rw, 34, 13, WHITE, 85, 1.0);
-        icon::draw(cv, Icon::Search, rx + 10, 17, 20, SUBINK);
-        icon::draw(cv, Icon::Sliders, rx + 44, 17, 22, if self.cc_open { self.accent } else { SUBINK });
-        icon::draw(cv, Icon::Bell, rx + 78, 17, 20, SUBINK);
-        if !self.notifs.is_empty() {
-            cv.fill_circle(rx + 78 + 16, 16, 3, self.accent);
+        let items = self.bar_items();
+        let full = self.topbar == 0;
+        if full {
+            // one frosted bar across the top edge
+            self.glass(cv, 0, 0, self.w, 32, 0, FROST, 175);
+            cv.fill_rect_blend(0, 31, self.w as usize, 1, (0, 0, 0), 28);
+        } else {
+            // two floating pills
+            let l = (items[0].0 .0, 10, items[1].0 .0 + items[1].0 .2 - items[0].0 .0, 34);
+            let r0 = items[2].0;
+            let r = (r0.0, 10, self.w - 14 - r0.0, 34);
+            for p in [l, r] {
+                self.glass(cv, p.0, p.1, p.2, p.3, 13, FROST, 165);
+                cv.stroke_round(p.0, p.1, p.2, p.3, 13, WHITE, 85, 1.0);
+            }
         }
-        font::draw(cv, &self.clock, rx + 118, 18, INK, F_MENU, true);
+        for (r, item) in &items {
+            let (x, y, w, h) = *r;
+            let hov = inside(self.mx, self.my, x, y, w, h) && *item != Bar::AppName;
+            let open = match item {
+                Bar::Status => self.cc_open,
+                Bar::Bell | Bar::Clock => self.notif_open,
+                Bar::Launcher | Bar::Search => self.lib_open,
+                _ => false,
+            };
+            if hov || open {
+                cv.fill_round(x + 2, y + 4, w - 4, h - 8, 7, (0, 0, 0), if open { 30 } else { 18 });
+            }
+            let cy = y + h / 2;
+            match item {
+                Bar::Launcher => cv.blit_rgba_scaled((x + 9) as usize, (cy - 9) as usize, 18, 18, assets::LOGO_RGBA, assets::LOGO_W, assets::LOGO_H),
+                Bar::AppName => {
+                    let name = self.z.last().map(|&t| self.title(t)).unwrap_or("Desktop");
+                    font::draw(cv, name, x + 6, cy - 8, INK, F_MENU, true);
+                }
+                Bar::Search => icon::draw(cv, Icon::Search, x + 7, cy - 10, 20, INK),
+                Bar::Status => {
+                    // Wi-Fi, Bluetooth and volume, as they really are
+                    let net = self.net_status();
+                    let dim = (150, 152, 160);
+                    let (wc, bc) = (if net.0 { INK } else { dim }, if net.1 { INK } else { dim });
+                    icon::draw(cv, Icon::Wifi, x + 6, cy - 10, 20, wc);
+                    if !net.0 {
+                        cv.aa_line16((x + 9) * 16, (cy + 8) * 16, (x + 25) * 16, (cy - 8) * 16, 22, dim, 255);
+                    }
+                    icon::draw(cv, Icon::Bluetooth, x + 34, cy - 10, 20, bc);
+                    let vol = if self.mute || self.volume <= 0.0 { Icon::SpeakerSlash } else { Icon::Speaker };
+                    icon::draw(cv, vol, x + 62, cy - 10, 20, INK);
+                }
+                Bar::Bell => {
+                    icon::draw(cv, Icon::Bell, x + 7, cy - 10, 20, INK);
+                    if !self.notifs.is_empty() {
+                        cv.fill_circle(x + 24, cy - 7, 3, self.accent);
+                    }
+                }
+                Bar::Clock => {
+                    font::draw(cv, &self.bar_clock(), x + 8, cy - 8, INK, F_MENU, true);
+                }
+            }
+        }
+    }
+
+    /// (Wi-Fi connected, Bluetooth on). False until those drivers exist.
+    fn net_status(&self) -> (bool, bool) {
+        (false, false)
     }
 
     fn draw_cc(&self, cv: &mut Canvas) {
@@ -3080,7 +3186,7 @@ impl Shell {
     /// on screen as (index into `notifs`, rect).
     fn notif_layout(&self) -> (R, R, Vec<(usize, R)>) {
         let x = self.w - NOTIF_W - 12 + ((1.0 - self.notif_pos) * (NOTIF_W + 24) as f32) as i32;
-        let y = 52;
+        let y = top() - 2;
         let (head, card_h, gap, pad) = (54, 68, 8, 12);
         let max_h = self.h - y - 12;
         let fit = ((max_h - head - pad) / (card_h + gap)).max(1) as usize;
@@ -3172,7 +3278,7 @@ impl Shell {
         let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
         let (tw, th) = (NOTIF_W - 24, 68);
         let tx = self.w - 12 - tw + ((1.0 - ease) * (tw + 24) as f32) as i32;
-        let ty = 52;
+        let ty = top() - 2;
         soft_shadow(cv, tx, ty, tw, th, 14);
         self.glass(cv, tx, ty, tw, th, 14, (244, 245, 248), 200);
         cv.stroke_round(tx, ty, tw, th, 14, (0, 0, 0), 30, 1.0);
@@ -3188,7 +3294,18 @@ impl Shell {
         if ww < 8 || hh < 8 {
             return;
         }
-        let (_, _, dsz) = self.dock_icon_rect(app);
+        let (ix, iy, dsz) = self.dock_icon_rect(self.win_app(app).unwrap_or(app));
+        // Genie: a minimizing or restoring window pours into its dock icon.
+        if w.genie && self.min_effect == 0 && self.animations {
+            if let Some(e) = &self.ext[app] {
+                let t = 1.0 - ((w.aw - dsz as f32) / (w.nw - dsz).max(1) as f32).clamp(0.0, 1.0);
+                if t < 0.995 {
+                    let from = (w.nx, w.ny, w.nw, w.nh);
+                    cv.blit_shm_genie(e.shm.frames(), e.bw, e.bh, TITLE_H, (246, 247, 250), from, (ix, iy, dsz, dsz), t);
+                }
+                return;
+            }
+        }
         if w.min && ww <= dsz + 8 {
             return; // tucked away into the dock
         }
@@ -3699,6 +3816,7 @@ impl Shell {
                 label = Some((app, (ix, iy, s, s)));
             }
         }
+        self.draw_previews(cv);
         // Edge Rail: the name slides out next to the hovered icon
         if let Some((app, (ix, iy, s, _))) = label {
             let name = APP_NAMES[app];
@@ -3736,6 +3854,73 @@ impl Shell {
                     cv.fill_round(r.0, r.1, r.2, r.3, 9, WHITE, 190);
                 }
                 icon::draw(cv, ic, r.0 + (r.2 - 24) / 2, r.1 + (r.3 - 24) / 2, 24, SUBINK);
+            }
+        }
+    }
+
+    /// Preview cards for the windows of the dock icon under the pointer:
+    /// (window, card rect).
+    fn dock_previews(&self) -> Vec<(usize, R)> {
+        let Some(app) = self.preview_app else { return Vec::new() };
+        let wins: Vec<usize> = self.app_windows(app).into_iter().rev().take(4).collect();
+        if wins.is_empty() {
+            return Vec::new();
+        }
+        let (p, _) = launcher_layout(self.w, self.h);
+        let (ix, iy, s) = self.dock_icon_rect(app);
+        let (cw, ch, gap) = (232, 168, 10);
+        let n = wins.len() as i32;
+        let style = launcher();
+        let mut out = Vec::new();
+        if matches!(style, L_RAIL_LEFT | L_RAIL_RIGHT) {
+            let x = if style == L_RAIL_LEFT { p.0 + p.2 + 12 } else { p.0 - 12 - cw };
+            let total = n * ch + (n - 1) * gap;
+            let y0 = (iy + s / 2 - total / 2).clamp(top() + 4, self.h - total - 8);
+            for (k, &i) in wins.iter().enumerate() {
+                out.push((i, (x, y0 + k as i32 * (ch + gap), cw, ch)));
+            }
+        } else {
+            let total = n * cw + (n - 1) * gap;
+            let x0 = (ix + s / 2 - total / 2).clamp(8, self.w - total - 8);
+            let y = if style == L_DOCK_TOP { p.1 + p.3 + 12 } else { p.1 - 12 - ch };
+            for (k, &i) in wins.iter().enumerate() {
+                out.push((i, (x0 + k as i32 * (cw + gap), y, cw, ch)));
+            }
+        }
+        out
+    }
+
+    /// The area that keeps the previews open (cards plus the gap to the dock).
+    fn preview_zone(&self) -> Option<R> {
+        let cards = self.dock_previews();
+        let (p, _) = launcher_layout(self.w, self.h);
+        let first = cards.first()?.1;
+        let last = cards.last()?.1;
+        let (x0, y0) = (first.0.min(last.0), first.1.min(last.1));
+        let (x1, y1) = ((first.0 + first.2).max(last.0 + last.2), (first.1 + first.3).max(last.1 + last.3));
+        // stretch toward the launcher panel so the pointer can cross the gap
+        let (x0, y0, x1, y1) = (x0.min(p.0.max(x0 - 40)), y0.min(p.1), x1.max((p.0 + p.2).min(x1 + 40)), y1.max(p.1 + p.3));
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+
+    fn draw_previews(&self, cv: &mut Canvas) {
+        for (i, (x, y, w, h)) in self.dock_previews() {
+            let Some(e) = &self.ext[i] else { continue };
+            let hov = inside(self.mx, self.my, x, y, w, h);
+            soft_shadow(cv, x, y, w, h, 14);
+            self.glass(cv, x, y, w, h, 14, FROST, if hov { 235 } else { 215 });
+            cv.stroke_round(x, y, w, h, 14, if hov { self.accent } else { WHITE }, if hov { 200 } else { 110 }, 1.0);
+            let t = ellipsize(self.title(i), F_SMALL, true, w - 24);
+            font::draw(cv, &t, x + 12, y + 9, INK, F_SMALL, true);
+            // the window's last frame, scaled to fit
+            let (aw, ah) = (w - 20, h - 42);
+            let sc = ((aw * 1000) / e.bw.max(1) as i32).min((ah * 1000) / e.bh.max(1) as i32);
+            let (dw, dh) = (e.bw as i32 * sc / 1000, e.bh as i32 * sc / 1000);
+            let (dx, dy) = (x + (w - dw) / 2, y + 32 + (ah - dh) / 2);
+            cv.blit_shm(dx, dy, dw, dh, e.shm.frames(), e.bw, e.bh, 6, None, 256);
+            if self.wins[i].min {
+                cv.fill_round(x + w - 70, y + h - 24, 62, 18, 9, (0, 0, 0), 60);
+                font::draw_centered(cv, "minimized", x + w - 70, y + h - 22, 62, WHITE, 12, false);
             }
         }
     }
@@ -3947,6 +4132,19 @@ fn soft_shadow(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32) {
     }
 }
 
+/// Easing step for `dt` ms: 1 - 0.66^(dt/16), so motion takes the same
+/// time whatever the frame rate.
+fn ease_k(dt: u64) -> f32 {
+    let steps = dt as f32 / 16.0;
+    let mut keep = 1.0f32;
+    let whole = steps as u32;
+    for _ in 0..whole.min(8) {
+        keep *= 0.66;
+    }
+    keep *= 1.0 - 0.34 * (steps - whole as f32);
+    (1.0 - keep).clamp(0.05, 0.97)
+}
+
 /// Cube root (Newton's method; no libm in the kernel).
 fn cbrt(x: f32) -> f32 {
     if x <= 0.0 {
@@ -3966,6 +4164,24 @@ fn lock_ms(locking: bool) -> u64 {
     } else {
         560
     }
+}
+
+/// Top bar items.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    Launcher,
+    AppName,
+    Search,
+    Status,
+    Bell,
+    Clock,
+}
+
+/// Height of the area the top bar takes (windows and panels start below).
+static TOP_INSET: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(40);
+
+fn top() -> i32 {
+    TOP_INSET.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Launcher style (Settings > Desktop & Dock), see `win::S_LAUNCHER`.
@@ -3995,7 +4211,7 @@ fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
             let step = (ph - pad * 2 - icon) / (n - 1).max(1);
             let pw = icon + pad * 2;
             let px = if launcher() == L_RAIL_LEFT { 0 } else { w - pw };
-            let py = 54 + (h - 54 - ph) / 2;
+            let py = top() + (h - top() - ph) / 2;
             let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (px + pad, py + pad + i as i32 * step, icon, icon))).collect();
             ((px, py, pw, ph), slots)
         }
@@ -4015,7 +4231,7 @@ fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
             let (gap, pad) = (icon / 3, 12i32);
             let dw = n * icon + (n - 1) * gap + pad * 2;
             let dh = icon + pad * 2;
-            let dy = if style == L_DOCK_TOP { 52 } else { h - dh - 14 };
+            let dy = if style == L_DOCK_TOP { top() } else { h - dh - 14 };
             let dx = w / 2 - dw / 2;
             let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (dx + pad + i as i32 * (icon + gap), dy + pad, icon, icon))).collect();
             ((dx, dy, dw, dh), slots)

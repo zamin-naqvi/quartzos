@@ -859,6 +859,12 @@ impl Ui {
                 self.down = false;
                 self.release = Some((x, y));
                 self.drag = None;
+                // decide "double click" now, so the frame that handles this
+                // release sees it (it used to arrive a frame too late)
+                let now = crate::process::clock_ms();
+                self.double = now.wrapping_sub(self.last_click_ms) < 450 && (x - self.last_click_pos.0).abs() < 8 && (y - self.last_click_pos.1).abs() < 8;
+                self.last_click_ms = if self.double { 0 } else { now };
+                self.last_click_pos = (x, y);
             }
             Event::MouseLeave => {
                 self.mx = -1;
@@ -870,15 +876,10 @@ impl Ui {
 
     /// Call after drawing a frame: consumes the click.
     pub fn end_frame(&mut self) {
-        if let Some(p) = self.release.take() {
-            let now = crate::process::clock_ms();
-            self.double = now - self.last_click_ms < 450 && (p.0 - self.last_click_pos.0).abs() < 6 && (p.1 - self.last_click_pos.1).abs() < 6;
-            self.last_click_ms = if self.double { 0 } else { now };
-            self.last_click_pos = p;
+        if self.release.take().is_some() {
             self.press = None;
-        } else {
-            self.double = false;
         }
+        self.double = false;
         self.hover_hand = false;
     }
 

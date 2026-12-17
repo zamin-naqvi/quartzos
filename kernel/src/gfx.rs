@@ -911,6 +911,68 @@ impl Canvas {
         }
     }
 
+    /// Genie effect: draw a window (title strip + its shared-memory content)
+    /// warped from `from` toward the dock icon `to`; `t` 0 = window, 1 = icon.
+    /// Rows nearest the icon narrow first, the rest pour in behind them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_shm_genie(&mut self, frames: &[u64], bw: u32, bh: u32, title_h: i32, title_col: Rgb, from: (i32, i32, i32, i32), to: (i32, i32, i32, i32), t: f32) {
+        let (fx, fy, fw, fh) = from;
+        let (tx, ty, tw, th) = to;
+        if fw <= 0 || fh <= 0 || bw == 0 || bh == 0 {
+            return;
+        }
+        let native = self.rs == 16 && self.gs == 8 && self.bs == 0;
+        let read = |idx: usize| -> u32 {
+            let f = frames[idx / 1024];
+            unsafe { (crate::vmm::phys_to_virt(f) as *const u32).add(idx % 1024).read() }
+        };
+        let sm = |v: f32| v * v * (3.0 - 2.0 * v);
+        let down = ty >= fy;
+        let tc = self.pack(title_col);
+        let mut prev: Option<i32> = None;
+        for j in 0..fh {
+            let v = j as f32 / fh as f32;
+            let lead = if down { v } else { 1.0 - v };
+            let k = sm((t * 1.7 - (1.0 - lead) * 0.7).clamp(0.0, 1.0));
+            let ym = sm((t * 1.25 - (1.0 - lead) * 0.25).clamp(0.0, 1.0));
+            let left = fx as f32 + (tx - fx) as f32 * k;
+            let right = (fx + fw) as f32 + ((tx + tw) - (fx + fw)) as f32 * k;
+            let src_y = fy as f32 + j as f32;
+            let y = (src_y + (ty as f32 + v * th as f32 - src_y) * ym) as i32;
+            let (l, r) = (left as i32, right as i32);
+            if r <= l {
+                continue;
+            }
+            let (y0, y1) = match prev {
+                Some(p) if p < y => (p + 1, y),
+                Some(p) if p > y => (y, p - 1),
+                _ => (y, y),
+            };
+            prev = Some(y);
+            let sy = if j < title_h { 0 } else { (((j - title_h) as i64 * bh as i64) / (fh - title_h).max(1) as i64).min(bh as i64 - 1) as usize };
+            for yy in y0..=y1 {
+                if yy < 0 || yy >= self.h as i32 {
+                    continue;
+                }
+                let row = yy as usize * self.w;
+                for x in l.max(0)..r.min(self.w as i32) {
+                    let p = if j < title_h {
+                        tc
+                    } else {
+                        let sx = (((x - l) as i64 * bw as i64) / (r - l) as i64).min(bw as i64 - 1) as usize;
+                        let v = read(sy * bw as usize + sx) & 0x00ff_ffff;
+                        if native {
+                            v
+                        } else {
+                            self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+                        }
+                    };
+                    self.buf[row + x as usize] = p;
+                }
+            }
+        }
+    }
+
     /// Copy the top-left `w` x `h` pixels of a `bw`-wide shared-memory
     /// buffer at 1:1 (no scaling), e.g. while a window is being resized.
     pub fn blit_shm_crop(&mut self, x: i32, y: i32, w: i32, h: i32, frames: &[u64], bw: u32, bh: u32) {

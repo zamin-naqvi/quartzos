@@ -160,7 +160,8 @@ pub const FS_APPEND: u64 = 1;
 /// Writable files live under this prefix. They are kept in memory (no disk
 /// driver yet) and are lost at reboot.
 pub const HOME: &str = "home/";
-pub const MAX_FILE: usize = 4 * 1024 * 1024;
+/// Largest single file under `home/` (a 4K wallpaper is ~25 MB of RGB).
+pub const MAX_FILE: usize = 32 * 1024 * 1024;
 /// Total bytes all files under `home/` may take.
 pub const HOME_CAPACITY: usize = 64 * 1024 * 1024;
 
@@ -277,6 +278,10 @@ pub mod win {
     pub const S_LAUNCHER: u32 = 23;
     /// Window open animation: 0 shape morph, 1 spatial expansion, 2 fluid unfold.
     pub const S_OPEN_ANIM: u32 = 24;
+    /// Top bar: 0 full-width bar, 1 floating pills.
+    pub const S_TOPBAR: u32 = 25;
+    /// Minimize effect: 0 genie, 1 scale.
+    pub const S_MIN_EFFECT: u32 = 26;
     /// Not a setting: lock the screen now.
     pub const S_LOCK_NOW: u32 = 100;
     /// Not a setting: open the desktop's widget editor.
@@ -316,6 +321,8 @@ pub mod win {
         pub cursor_size: u32,
         pub launcher: u32,
         pub open_anim: u32,
+        pub topbar: u32,
+        pub min_effect: u32,
     }
 
     impl Default for Settings {
@@ -345,12 +352,14 @@ pub mod win {
                 cursor_size: 100,
                 launcher: 0,
                 open_anim: 0,
+                topbar: 0,
+                min_effect: 0,
             }
         }
     }
 
     /// Size of an encoded `SETTINGS` message.
-    pub const SETTINGS_LEN: usize = 25 * 4;
+    pub const SETTINGS_LEN: usize = 27 * 4;
 
     impl Settings {
         pub fn encode(&self) -> [u8; SETTINGS_LEN] {
@@ -381,6 +390,8 @@ pub mod win {
                 self.cursor_size,
                 self.launcher,
                 self.open_anim,
+                self.topbar,
+                self.min_effect,
             ];
             for (i, x) in v.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -421,6 +432,8 @@ pub mod win {
                 cursor_size: o(22, d.cursor_size),
                 launcher: o(23, d.launcher),
                 open_anim: o(24, d.open_anim),
+                topbar: o(25, 0),
+                min_effect: o(26, 0),
             })
         }
     }

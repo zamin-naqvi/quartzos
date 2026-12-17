@@ -966,6 +966,22 @@ fn page_desktop(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
     }
     lay.note(c, "The window's frame animates first; its content fades in at the end.");
 
+    lay.heading(c, "Minimizing");
+    let r = lay.group(c, &[60])[0];
+    label(c, r, "Effect", None);
+    let seg = Rect::new(r.x + r.w - 236, r.y + 14, 220, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Genie", "Scale"], s.min_effect.min(1) as usize) {
+        acts.push(Act::Set(win::S_MIN_EFFECT, i as u32));
+    }
+
+    lay.heading(c, "Top bar");
+    let r = lay.group(c, &[60])[0];
+    label(c, r, "Style", Some("Status icons, the active app and the clock"));
+    let seg = Rect::new(r.x + r.w - 276, r.y + 14, 260, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Full width", "Floating"], s.topbar.min(1) as usize) {
+        acts.push(Act::Set(win::S_TOPBAR, i as u32));
+    }
+
     lay.heading(c, "Dock size");
     let r = lay.group(c, &[60])[0];
     label(c, r, "Icon size", None);

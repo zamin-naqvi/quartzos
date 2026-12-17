@@ -1,0 +1,13 @@
+{wait:5}
+{click:640,400}
+{wait:3}
+{click:316,747}
+{wait:4}
+{shot:g-open}
+{click:316,747}
+{wait:1}
+{shot:g-min}
+{wait:2}
+{click:316,730}
+{wait:1}
+{shot:g-preview}
