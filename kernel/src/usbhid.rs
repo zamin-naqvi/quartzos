@@ -175,6 +175,20 @@ fn bits(data: &[u8], f: &Field) -> i32 {
 impl Pointer {
     /// Parse a HID report descriptor. None if it has no X/Y pointer input.
     pub fn parse(desc: &[u8]) -> Option<Pointer> {
+        Self::collect(desc)?.into_iter().find(|p| p.x.is_some() && p.y.is_some())
+    }
+
+    /// Every pointer with relative X/Y in a descriptor (mouse collections;
+    /// a touchpad's absolute finger reports are left out).
+    pub fn parse_relative(desc: &[u8]) -> Vec<Pointer> {
+        Self::collect(desc)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.x.is_some_and(|f| !f.abs) && p.y.is_some_and(|f| !f.abs))
+            .collect()
+    }
+
+    fn collect(desc: &[u8]) -> Option<Vec<Pointer>> {
         #[derive(Clone, Copy, Default)]
         struct Globals {
             page: u32,
@@ -286,7 +300,7 @@ impl Pointer {
             }
             i += 1 + n;
         }
-        found.into_iter().find(|p| p.x.is_some() && p.y.is_some())
+        Some(found)
     }
 
     /// The fixed 3-byte boot mouse report (for boot mice whose descriptor

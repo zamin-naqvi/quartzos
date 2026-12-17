@@ -158,6 +158,11 @@ pub fn devices() -> Vec<Device> {
     DEVICES.lock().clone()
 }
 
+/// Functions of a class/subclass, any programming interface.
+pub fn find_class(class: u8, subclass: u8) -> Vec<Device> {
+    DEVICES.lock().iter().filter(|d| d.class == class && d.subclass == subclass).copied().collect()
+}
+
 pub fn find(class: u8, subclass: u8, prog_if: u8) -> Vec<Device> {
     DEVICES.lock().iter().filter(|d| d.class == class && d.subclass == subclass && d.prog_if == prog_if).copied().collect()
 }

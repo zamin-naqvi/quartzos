@@ -95,9 +95,19 @@ pub fn init() {
     // Enable IRQ12 (bit1) in the controller config byte.
     write_cmd(0x20);
     let cfg = if wait_output_full() { read_data() } else { 0 };
-    let cfg = cfg | 0x02;
+    // IRQ12 on, aux clock on (bit 5 off: some firmware leaves it disabled)
+    let cfg = (cfg | 0x02) & !0x20;
     write_cmd(0x60);
     write_data(cfg);
+
+    // Reset the device (ThinkPad TrackPoints want this): ACK, then 0xAA 0x00.
+    write_cmd(0xD4);
+    write_data(0xFF);
+    for _ in 0..12 {
+        if wait_output_full() && read_data() == 0x00 {
+            break; // the device ID that follows a passed self-test
+        }
+    }
 
     mouse_cmd(0xF6); // defaults
 

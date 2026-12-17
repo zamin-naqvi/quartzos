@@ -1,0 +1,357 @@
+//! Laptop touchpads over I2C: Intel LPSS (Serial IO) I2C controllers, which
+//! are Synopsys DesignWare cores, and the HID-over-I2C protocol.
+//!
+//! Finding devices: every Intel serial-bus PCI function (class 0C/80) whose
+//! registers identify as a DesignWare I2C master is woken (PCI D0, LPSS
+//! reset released) and set up for ~150-330 kHz (safe for any LPSS input
+//! clock up to 216 MHz). Touchpads and touch screens sit at a handful of
+//! well-known addresses with the HID descriptor at register 0x0001 (Elan,
+//! Wacom) or 0x0020 (Synaptics); each is probed and the descriptor checked
+//! before anything else is sent. The ACPI tables name the exact address, but
+//! reading them needs an AML interpreter, which QuartzOS doesn't have yet.
+//!
+//! Precision touchpads start in "mouse mode": they send ordinary relative
+//! mouse reports (motion and buttons) until the host switches them to
+//! multi-touch reports. QuartzOS keeps them in mouse mode and feeds those
+//! reports to the shared pointer. Absolute (touch screen / pen) reports are
+//! ignored for now.
+//!
+//! No interrupts yet: a kernel thread reads the input register every few
+//! milliseconds. A read with no new report returns a zero length (HID over
+//! I2C spec). Reads queue the bytes in the controller FIFO and sleep while
+//! the bus clocks them in, so polling costs almost no CPU.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::usbhid::Pointer;
+use crate::{apic, pci, sched, serial_println, vmm};
+
+// DesignWare I2C registers
+const IC_CON: u64 = 0x00;
+const IC_TAR: u64 = 0x04;
+const IC_DATA_CMD: u64 = 0x10;
+const IC_SS_SCL_HCNT: u64 = 0x14;
+const IC_SS_SCL_LCNT: u64 = 0x18;
+const IC_FS_SCL_HCNT: u64 = 0x1c;
+const IC_FS_SCL_LCNT: u64 = 0x20;
+const IC_INTR_MASK: u64 = 0x30;
+const IC_RAW_INTR_STAT: u64 = 0x34;
+const IC_RX_TL: u64 = 0x38;
+const IC_TX_TL: u64 = 0x3c;
+const IC_CLR_INTR: u64 = 0x40;
+const IC_CLR_TX_ABRT: u64 = 0x54;
+const IC_CLR_STOP_DET: u64 = 0x60;
+const IC_ENABLE: u64 = 0x6c;
+const IC_STATUS: u64 = 0x70;
+const IC_SDA_HOLD: u64 = 0x7c;
+const IC_TX_ABRT_SOURCE: u64 = 0x80;
+const IC_ENABLE_STATUS: u64 = 0x9c;
+const IC_COMP_PARAM_1: u64 = 0xf4;
+const IC_COMP_TYPE: u64 = 0xfc;
+const DW_I2C_TYPE: u32 = 0x4457_0140;
+/// LPSS private registers (reset control) after the I2C block.
+const LPSS_RESETS: u64 = 0x204;
+const LPSS_REMAP_LO: u64 = 0x240;
+const LPSS_REMAP_HI: u64 = 0x244;
+
+const ST_TFNF: u32 = 1 << 1;
+const ST_RFNE: u32 = 1 << 3;
+const INTR_TX_ABRT: u32 = 1 << 6;
+const INTR_STOP_DET: u32 = 1 << 9;
+const CMD_READ: u32 = 1 << 8;
+const CMD_STOP: u32 = 1 << 9;
+const CMD_RESTART: u32 = 1 << 10;
+
+/// (address, HID descriptor register) pairs touch devices use.
+const CANDIDATES: [(u8, u16); 7] = [(0x15, 0x0001), (0x2c, 0x0020), (0x20, 0x0001), (0x2c, 0x0001), (0x10, 0x0001), (0x0a, 0x0001), (0x14, 0x0001)];
+
+fn r32(a: u64) -> u32 {
+    unsafe { core::ptr::read_volatile(a as *const u32) }
+}
+fn w32(a: u64, v: u32) {
+    unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+}
+fn wait_until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = apic::now_ms();
+    while apic::now_ms().saturating_sub(t0) <= ms {
+        if f() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    f()
+}
+
+/// One DesignWare I2C master.
+struct Bus {
+    name: alloc::string::String,
+    base: u64,
+    /// RX FIFO depth (reads we may have in flight).
+    fifo: usize,
+    tar: Option<u8>,
+}
+
+impl Bus {
+    fn r(&self, o: u64) -> u32 {
+        r32(self.base + o)
+    }
+    fn w(&self, o: u64, v: u32) {
+        w32(self.base + o, v)
+    }
+
+    fn disable(&self) -> bool {
+        self.w(IC_ENABLE, 0);
+        wait_until(25, || self.r(IC_ENABLE_STATUS) & 1 == 0)
+    }
+
+    fn setup(&mut self) -> bool {
+        if !self.disable() {
+            return false;
+        }
+        // master, fast mode, restart allowed, slave off
+        self.w(IC_CON, 0x01 | (2 << 1) | 0x20 | 0x40);
+        // ~150 kHz at a 100 MHz input clock, ~330 kHz at 216 MHz: both
+        // within the 400 kHz fast-mode limits.
+        self.w(IC_FS_SCL_HCNT, 0xf0);
+        self.w(IC_FS_SCL_LCNT, 0x1a0);
+        self.w(IC_SS_SCL_HCNT, 0x264);
+        self.w(IC_SS_SCL_LCNT, 0x2c2);
+        self.w(IC_SDA_HOLD, 0x1c);
+        self.w(IC_RX_TL, 0);
+        self.w(IC_TX_TL, 0);
+        self.w(IC_INTR_MASK, 0);
+        let _ = self.r(IC_CLR_INTR);
+        self.tar = None;
+        true
+    }
+
+    fn set_target(&mut self, addr: u8) {
+        if self.tar == Some(addr) {
+            return;
+        }
+        self.disable();
+        self.w(IC_TAR, addr as u32);
+        self.w(IC_ENABLE, 1);
+        self.tar = Some(addr);
+    }
+
+    /// Write `wr`, then (after a repeated start) read `rd.len()` bytes.
+    /// `sleepy` sleeps between FIFO refills instead of spinning (polling).
+    /// Err carries the abort source (0 = timeout).
+    fn xfer(&mut self, addr: u8, wr: &[u8], rd: &mut [u8], sleepy: bool) -> Result<(), u32> {
+        self.set_target(addr);
+        let _ = self.r(IC_CLR_TX_ABRT);
+        let _ = self.r(IC_CLR_INTR);
+        while self.r(IC_STATUS) & ST_RFNE != 0 {
+            let _ = self.r(IC_DATA_CMD);
+        }
+        let n = rd.len();
+        let total = wr.len() + n;
+        let (mut sent, mut got) = (0usize, 0usize);
+        let t0 = apic::now_ms();
+        while sent < total || got < n {
+            while sent < total && self.r(IC_STATUS) & ST_TFNF != 0 {
+                let v = if sent < wr.len() {
+                    let mut v = wr[sent] as u32;
+                    if sent == wr.len() - 1 && n == 0 {
+                        v |= CMD_STOP;
+                    }
+                    v
+                } else {
+                    let k = sent - wr.len();
+                    if k - got.min(k) >= self.fifo {
+                        break; // RX FIFO would overflow
+                    }
+                    let mut v = CMD_READ;
+                    if k == 0 && !wr.is_empty() {
+                        v |= CMD_RESTART;
+                    }
+                    if k == n - 1 {
+                        v |= CMD_STOP;
+                    }
+                    v
+                };
+                self.w(IC_DATA_CMD, v);
+                sent += 1;
+            }
+            while got < n && self.r(IC_STATUS) & ST_RFNE != 0 {
+                rd[got] = self.r(IC_DATA_CMD) as u8;
+                got += 1;
+            }
+            if self.r(IC_RAW_INTR_STAT) & INTR_TX_ABRT != 0 {
+                let src = self.r(IC_TX_ABRT_SOURCE);
+                let _ = self.r(IC_CLR_TX_ABRT);
+                return Err(src.max(1));
+            }
+            if apic::now_ms().saturating_sub(t0) > 80 {
+                // stuck: reset the controller
+                self.setup();
+                return Err(0);
+            }
+            if sleepy && (got < n || sent < total) {
+                sched::sleep_ms(1);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        wait_until(10, || self.r(IC_RAW_INTR_STAT) & (INTR_STOP_DET | INTR_TX_ABRT) != 0);
+        let abort = self.r(IC_RAW_INTR_STAT) & INTR_TX_ABRT != 0;
+        let src = self.r(IC_TX_ABRT_SOURCE);
+        let _ = self.r(IC_CLR_STOP_DET);
+        let _ = self.r(IC_CLR_TX_ABRT);
+        if abort {
+            return Err(src.max(1));
+        }
+        Ok(())
+    }
+}
+
+/// A HID-over-I2C device feeding the pointer.
+struct Device {
+    bus: usize,
+    addr: u8,
+    input_len: usize,
+    pointers: Vec<Pointer>,
+    buf: Vec<u8>,
+}
+
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+/// Wake an LPSS function and return its DesignWare I2C master, if it is one.
+fn open_controller(d: &pci::Device) -> Option<Bus> {
+    // PCI power management: go to D0.
+    if (d.read32(0x04) >> 16) & 0x10 != 0 {
+        let mut cap = (d.read32(0x34) & 0xfc) as u8;
+        let mut guard = 0;
+        while cap != 0 && guard < 48 {
+            let hdr = d.read32(cap);
+            if hdr & 0xff == 0x01 {
+                let pmcsr = d.read32(cap + 4);
+                if pmcsr & 3 != 0 {
+                    d.write32(cap + 4, pmcsr & !3);
+                    apic::delay_ms(10);
+                }
+                break;
+            }
+            cap = ((hdr >> 8) & 0xfc) as u8;
+            guard += 1;
+        }
+    }
+    let bar = d.bar_mem(0)?;
+    d.enable_mmio_dma();
+    let base = vmm::map_mmio(bar, 0x1000);
+    if r32(base + IC_COMP_TYPE) != DW_I2C_TYPE {
+        // maybe held in LPSS reset: release it and look again
+        w32(base + LPSS_RESETS, 0x7);
+        apic::delay_ms(2);
+        if r32(base + IC_COMP_TYPE) != DW_I2C_TYPE {
+            return None;
+        }
+    }
+    w32(base + LPSS_RESETS, 0x7);
+    w32(base + LPSS_REMAP_LO, bar as u32);
+    w32(base + LPSS_REMAP_HI, (bar >> 32) as u32);
+    let p1 = r32(base + IC_COMP_PARAM_1);
+    let fifo = (((p1 >> 8) & 0xff) as usize + 1).clamp(8, 256);
+    let mut b = Bus { name: alloc::format!("{:02x}:{:02x}.{}", d.bus, d.dev, d.func), base, fifo, tar: None };
+    if !b.setup() {
+        serial_println!("i2c : {}: controller did not stop", b.name);
+        return None;
+    }
+    Some(b)
+}
+
+/// Probe one address; set the device up if it is a HID device with a
+/// relative pointer (a touchpad).
+fn probe(bus: &mut Bus, bi: usize, addr: u8, desc_reg: u16) -> Option<Device> {
+    let mut d = [0u8; 30];
+    bus.xfer(addr, &desc_reg.to_le_bytes(), &mut d, false).ok()?;
+    let (len, ver) = (le16(&d, 0), le16(&d, 2));
+    let (rd_len, rd_reg, input_len, cmd_reg) = (le16(&d, 4) as usize, le16(&d, 6), le16(&d, 10) as usize, le16(&d, 16));
+    if len != 30 || ver != 0x0100 || rd_len == 0 || rd_len > 8192 || !(3..=1024).contains(&input_len) {
+        return None;
+    }
+    let (vid, pid) = (le16(&d, 20), le16(&d, 22));
+    serial_println!("i2c : {} addr {:#04x}: HID device {:04x}:{:04x}, report descriptor {} bytes, input {} bytes", bus.name, addr, vid, pid, rd_len, input_len);
+    let c = cmd_reg.to_le_bytes();
+    // power on, reset, then clear the reset's zero-length report
+    let _ = bus.xfer(addr, &[c[0], c[1], 0x00, 0x08], &mut [], false);
+    apic::delay_ms(2);
+    let _ = bus.xfer(addr, &[c[0], c[1], 0x00, 0x01], &mut [], false);
+    apic::delay_ms(100);
+    let mut junk = vec![0u8; input_len];
+    let _ = bus.xfer(addr, &[], &mut junk, false);
+    let mut rdesc = vec![0u8; rd_len];
+    if let Err(e) = bus.xfer(addr, &rd_reg.to_le_bytes(), &mut rdesc, false) {
+        serial_println!("i2c : {:#04x}: report descriptor read failed ({:#x})", addr, e);
+        return None;
+    }
+    let pointers = Pointer::parse_relative(&rdesc);
+    if pointers.is_empty() {
+        serial_println!("i2c : {:#04x}: no mouse reports (touch screen or pen); not used yet", addr);
+        return None;
+    }
+    serial_println!("i2c : {:#04x}: touchpad ready ({} pointer report(s))", addr, pointers.len());
+    Some(Device { bus: bi, addr, input_len, pointers, buf: vec![0u8; input_len] })
+}
+
+static PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Are there Intel LPSS serial-bus functions (so the touchpad thread should
+/// run)?
+pub fn present() -> bool {
+    PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Note candidate controllers (cheap; the real work is in [`touchpad_main`]).
+pub fn init() {
+    let any = pci::find_class(0x0c, 0x80).iter().any(|d| d.vendor == 0x8086);
+    PRESENT.store(any, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Kernel thread: find touchpads, then poll them.
+pub fn touchpad_main() {
+    let mut buses: Vec<Bus> = Vec::new();
+    for d in pci::find_class(0x0c, 0x80).iter().filter(|d| d.vendor == 0x8086) {
+        if let Some(b) = open_controller(d) {
+            serial_println!("i2c : {}: DesignWare I2C controller ({:04x}), FIFO {}", b.name, d.device, b.fifo);
+            buses.push(b);
+        }
+    }
+    let mut devs: Vec<Device> = Vec::new();
+    for bi in 0..buses.len() {
+        for &(addr, reg) in &CANDIDATES {
+            if devs.iter().any(|d| d.bus == bi && d.addr == addr) {
+                continue;
+            }
+            if let Some(d) = probe(&mut buses[bi], bi, addr, reg) {
+                devs.push(d);
+            }
+        }
+    }
+    if devs.is_empty() {
+        serial_println!("i2c : no I2C touchpad found");
+        return;
+    }
+    loop {
+        for d in devs.iter_mut() {
+            let bus = &mut buses[d.bus];
+            if bus.xfer(d.addr, &[], &mut d.buf, true).is_err() {
+                sched::sleep_ms(20);
+                continue;
+            }
+            let len = le16(&d.buf, 0) as usize;
+            if len < 3 || len > d.input_len {
+                continue; // no new report
+            }
+            let report = &d.buf[2..len];
+            for p in &d.pointers {
+                p.report(report);
+            }
+        }
+        sched::sleep_ms(2);
+    }
+}

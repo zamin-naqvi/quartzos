@@ -422,6 +422,8 @@ struct Shell {
     last_input: u64,
     /// The wallpaper choice changed: rebuild the layers next frame.
     wall_reload: bool,
+    /// Lock/unlock animation in progress: (locking, start time).
+    lock_anim: Option<(bool, u64)>,
     bg: Vec<u32>,
     blur: Vec<u32>,
     dirty: bool,
@@ -615,6 +617,7 @@ impl Shell {
             wallpaper: 0,
             last_input: 0,
             wall_reload: false,
+            lock_anim: None,
             bg: Vec::new(),
             blur: Vec::new(),
             dirty: true,
@@ -847,11 +850,7 @@ impl Shell {
                 mouse::set_speed(self.pointer_speed);
             }
             win::S_MUTE => self.mute = v != 0,
-            win::S_LOCK_NOW => {
-                self.cc_open = false;
-                self.notif_open = false;
-                self.locked = true;
-            }
+            win::S_LOCK_NOW => self.lock_screen(),
             win::S_EDIT_WIDGETS => {
                 self.widgets.editing = true;
                 self.cc_open = false;
@@ -1417,7 +1416,7 @@ impl Shell {
                 }
             }
             MenuAct::QuitApp(app) => self.quit_app(app),
-            MenuAct::Lock => self.locked = true,
+            MenuAct::Lock => self.lock_screen(),
             MenuAct::EditWidgets => self.widgets.editing = true,
             MenuAct::WidgetSize(i) => {
                 if let Some(w) = self.widgets.list.get_mut(i) {
@@ -1622,11 +1621,14 @@ impl Shell {
         }
         // Auto-lock after the chosen idle time.
         if !self.locked && self.auto_lock > 0 && now.wrapping_sub(self.last_input) > self.auto_lock as u64 * 60_000 {
-            self.locked = true;
-            self.cc_open = false;
-            self.notif_open = false;
-            self.menu = None;
+            self.lock_screen();
+        }
+        // lock/unlock animation: repaint every frame until it ends
+        if let Some((locking, t0)) = self.lock_anim {
             self.dirty = true;
+            if now.wrapping_sub(t0) >= lock_ms(locking) {
+                self.lock_anim = None;
+            }
         }
 
         self.service_windows(now);
@@ -1641,6 +1643,7 @@ impl Shell {
             while kbd::pop_char().is_some() {}
             if key || click {
                 self.locked = false;
+                self.lock_anim = self.animations.then_some((false, now));
                 self.last_input = now;
                 self.last_mouse = (mx, my);
                 self.dirty = true;
@@ -2516,8 +2519,11 @@ impl Shell {
             font::draw(cv, sub, (self.w - sw) / 2, self.h / 2 + 8, (200, 202, 210), F_BODY, false);
             return;
         }
-        if self.locked {
-            self.draw_lock(cv, now);
+        // The lock screen is a frosted sheet over the desktop. Unlocking lifts
+        // it off the top while the dock rises into place; locking drops it.
+        let cover = self.lock_cover(now);
+        if self.locked && cover >= 0.999 {
+            self.draw_lock(cv, 0);
             self.dim_brightness(cv);
             return;
         }
@@ -2529,7 +2535,7 @@ impl Shell {
         if self.widgets.editing {
             self.widgets.draw_gallery(cv, &self.blur, self.accent, self.w, self.dock_top(), self.mx, self.my);
         }
-        self.draw_dock(cv);
+        self.draw_dock(cv, (cover * 130.0) as i32);
         self.draw_pills(cv);
         if self.cc_pos > 0.01 {
             self.draw_cc(cv);
@@ -2543,7 +2549,54 @@ impl Shell {
         }
         self.draw_menu(cv);
         self.draw_ripples(cv, now);
+        if cover > 0.001 {
+            let dy = -((1.0 - cover) * self.h as f32) as i32;
+            self.draw_lock(cv, dy);
+        }
         self.dim_brightness(cv);
+    }
+
+    /// How much of the screen the lock sheet covers (1 = all), following
+    /// the lock/unlock animation.
+    fn lock_cover(&self, now: u64) -> f32 {
+        match self.lock_anim {
+            None => {
+                if self.locked {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Some((locking, t0)) => {
+                let p = (now.wrapping_sub(t0) as f32 / lock_ms(locking) as f32).min(1.0);
+                if locking {
+                    // ease in-out: settles softly onto the screen
+                    if p < 0.5 {
+                        4.0 * p * p * p
+                    } else {
+                        let q = 1.0 - p;
+                        1.0 - 4.0 * q * q * q
+                    }
+                } else {
+                    // ease out: quick lift, gentle finish
+                    let q = 1.0 - p;
+                    q * q * q
+                }
+            }
+        }
+    }
+
+    /// Lock the screen (animated when animations are on).
+    fn lock_screen(&mut self) {
+        if self.locked {
+            return;
+        }
+        self.locked = true;
+        self.cc_open = false;
+        self.notif_open = false;
+        self.menu = None;
+        self.lock_anim = self.animations.then(|| (true, apic::now_ms()));
+        self.dirty = true;
     }
 
     fn dim_brightness(&self, cv: &mut Canvas) {
@@ -2556,26 +2609,42 @@ impl Shell {
         }
     }
 
-    fn draw_lock(&self, cv: &mut Canvas, now: u64) {
-        // the wallpaper, gently darkened so white text reads on any photo
-        cv.fill_rect_blend(0, 0, self.w as usize, self.h as usize, (8, 10, 16), 110);
+    /// The lock sheet, moved `dy` px vertically (0 = covering the screen).
+    fn draw_lock(&self, cv: &mut Canvas, dy: i32) {
+        let (w, h) = (self.w, self.h);
+        // frosted wallpaper, darkened so white text reads on any photo
+        cv.blit_cached_shifted(&self.blur, dy);
+        let (top, bottom) = (dy.max(0), (dy + h).min(h));
+        if bottom > top {
+            cv.fill_rect_blend(0, top as usize, w as usize, (bottom - top) as usize, (8, 10, 16), 96);
+        }
+        // a soft shadow under the sheet's edge while it moves
+        if dy < 0 {
+            for i in 0..26 {
+                let y = dy + h + i;
+                if (0..h).contains(&y) {
+                    cv.fill_rect_blend(0, y as usize, w as usize, 1, (0, 0, 0), (52 - i * 2) as u8);
+                }
+            }
+        }
+        // the text leads the sheet a little (parallax)
+        let ty = dy + dy / 5;
         let dw = font::measure(&self.date, F_HEAD, true);
-        font::draw(cv, &self.date, (self.w - dw) / 2, self.h / 5 - 6, (236, 238, 244), F_HEAD, true);
+        font::draw(cv, &self.date, (w - dw) / 2, h / 5 - 6 + ty, (236, 238, 244), F_HEAD, true);
         let cw = font::measure(&self.clock, F_CLOCK, true);
-        font::draw(cv, &self.clock, (self.w - cw) / 2, self.h / 5 + 24, WHITE, F_CLOCK, true);
+        font::draw(cv, &self.clock, (w - cw) / 2, h / 5 + 24 + ty, WHITE, F_CLOCK, true);
         // waiting notifications, as one quiet line
         let n = self.notifs.len();
         if n > 0 {
             let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
             let sw = font::measure(&s, F_SMALL, true) + 28;
-            let (sx, sy) = ((self.w - sw) / 2, self.h / 5 + 112);
+            let (sx, sy) = ((w - sw) / 2, h / 5 + 112 + ty);
             cv.fill_round(sx, sy, sw, 28, 9, WHITE, 40);
             font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
         }
-        let _ = now;
         let hint = "Click or press any key to unlock";
         let hw = font::measure(hint, F_MENU, false);
-        font::draw(cv, hint, (self.w - hw) / 2, self.h - 64, (214, 216, 224), F_MENU, false);
+        font::draw(cv, hint, (w - hw) / 2, h - 64 + dy, (214, 216, 224), F_MENU, false);
     }
 
     fn draw_pills(&self, cv: &mut Canvas) {
@@ -3229,8 +3298,10 @@ impl Shell {
         let _ = now;
     }
 
-    fn draw_dock(&self, cv: &mut Canvas) {
+    /// The dock, moved `shift` px down (it rises into place on unlock).
+    fn draw_dock(&self, cv: &mut Canvas, shift: i32) {
         let (dx, dy, icon_s, gap, pad) = dock_geom(self.w, self.h);
+        let dy = dy + shift;
         let n = DOCK.len() as i32;
         let dw = n * icon_s + (n - 1) * gap + pad * 2;
         let dh = icon_s + pad * 2;
@@ -3457,6 +3528,15 @@ fn dock_geom(w: i32, h: i32) -> (i32, i32, i32, i32, i32) {
     let n = DOCK.len() as i32;
     let dw = n * icon + (n - 1) * gap + pad * 2;
     (w / 2 - dw / 2, h - icon - pad * 2 - 14, icon, gap, pad)
+}
+
+/// Length of the unlock (lift) and lock (drop) animations.
+fn lock_ms(locking: bool) -> u64 {
+    if locking {
+        420
+    } else {
+        560
+    }
 }
 
 /// Title-bar buttons of a window at (x, y), width ww: minimize, maximize,

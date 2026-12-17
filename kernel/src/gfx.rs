@@ -667,6 +667,19 @@ impl Canvas {
         }
     }
 
+    /// Copy a full-screen packed layer moved down by `dy` rows (negative =
+    /// up); rows it doesn't cover are left as they are.
+    pub fn blit_cached_shifted(&mut self, buf: &[u32], dy: i32) {
+        let (w, h) = (self.w, self.h as i32);
+        if buf.len() < w * self.h {
+            return;
+        }
+        for y in dy.max(0)..(h + dy).min(h) {
+            let (d, s) = (y as usize * w, (y - dy) as usize * w);
+            self.buf[d..d + w].copy_from_slice(&buf[s..s + w]);
+        }
+    }
+
     /// Copy a precomputed full-screen packed layer into the backbuffer.
     pub fn blit_cached(&mut self, buf: &[u32]) {
         let n = (self.w * self.h).min(buf.len());

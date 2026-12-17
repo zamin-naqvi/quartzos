@@ -30,6 +30,7 @@ mod gfx;
 mod hda;
 mod heap;
 mod homestore;
+mod i2chid;
 mod icon;
 mod interrupts;
 mod ipc;
@@ -221,6 +222,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     serial_println!("pci : {npci} functions; {ndisks} SATA disk(s)");
     homestore::init();
     hda::init();
+    i2chid::init();
 
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
@@ -237,6 +239,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         }
         if xhci::present() {
             sched::spawn_kernel("usb", xhci::usb_main);
+        }
+        if i2chid::present() {
+            sched::spawn_kernel("touchpad", i2chid::touchpad_main);
         }
         sched::start();
         desktop::run(&boot_info.framebuffer, cores, total_mib);
