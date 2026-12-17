@@ -15,7 +15,7 @@ use crate::sync::IrqMutex;
 /// Physical frame size (4 KiB).
 pub const FRAME_SIZE: u64 = 4096;
 /// Highest physical address reachable through the HHDM (see boot/src/paging.rs).
-const HHDM_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+const HHDM_LIMIT: u64 = 1 << 40;
 
 struct Bitmap {
     /// Backing store: one bit per frame, reached via the HHDM.
@@ -104,8 +104,8 @@ pub fn init(boot_info: &BootInfo) {
             max_addr = max_addr.max(r.start + r.len);
         }
     }
-    // The bootloader's HHDM only covers the low 4 GiB, and the kernel reaches
-    // every frame it hands out through the HHDM. Never manage frames above it.
+    // The bootloader maps all RAM into the HHDM (at least 4 GiB, at most
+    // 1 TiB), and the kernel reaches every frame it hands out through it.
     let max_addr = max_addr.min(HHDM_LIMIT);
     let total_frames = (max_addr / FRAME_SIZE) as usize;
     let words_needed = total_frames.div_ceil(64);

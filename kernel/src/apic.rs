@@ -138,6 +138,11 @@ pub fn now_ms() -> u64 {
     (rdtsc() - BOOT_TSC.load(Ordering::Relaxed)) / per_ms
 }
 
+/// Calibrated TSC rate in kHz.
+pub fn tsc_khz() -> u64 {
+    TSC_PER_MS.load(Ordering::Relaxed)
+}
+
 /// Timer ticks since boot (sched::TICK_HZ per second).
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)

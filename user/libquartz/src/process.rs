@@ -118,6 +118,22 @@ pub fn restart() -> Result<()> {
     sys::check(unsafe { sys::syscall1(nr::POWER, quartz_abi::POWER_RESTART) }).map(|_| ())
 }
 
+/// The kernel's hardware report (`HW_INFO`): `key=value` lines.
+pub fn hw_info() -> alloc::string::String {
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let n = unsafe { sys::syscall2(nr::HW_INFO, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    let n = sys::check(n).unwrap_or(0) as usize;
+    if n > buf.len() {
+        buf.resize(n, 0);
+        let m = unsafe { sys::syscall2(nr::HW_INFO, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        let m = sys::check(m).unwrap_or(0) as usize;
+        buf.truncate(m.min(buf.len()));
+    } else {
+        buf.truncate(n);
+    }
+    alloc::string::String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub fn sys_info() -> SysInfo {
     let mut s = SysInfo::default();
     unsafe { sys::syscall1(nr::SYS_INFO, &mut s as *mut _ as u64) };

@@ -396,7 +396,15 @@ fn setup_stream(base: u64, index: u32, tag: u32) -> Option<Stream> {
 }
 
 fn init_controller(dev: &pci::Device) -> Result<Hda, &'static str> {
-    let bar = dev.bar_mem(0).ok_or("no MMIO BAR")?;
+    let was = dev.wake_d0();
+    let bar = match dev.bar_mem(0) {
+        Some(b) => b,
+        None => {
+            let b = dev.assign_bar64().ok_or("no MMIO BAR (and none could be assigned)")?;
+            serial_println!("hda : {:02x}:{:02x}.{}: firmware left BAR 0 empty (was D{was}); assigned {b:#x}", dev.bus, dev.dev, dev.func);
+            b
+        }
+    };
     dev.enable_mmio_dma();
     let base = vmm::map_mmio(bar, 0x4000);
     // controller reset
@@ -493,7 +501,15 @@ fn sched_sleep(ms: u64) {
 
 /// Find and start the first HD Audio controller.
 pub fn init() {
-    for dev in pci::find(0x04, 0x03, 0x00).iter().chain(pci::find(0x04, 0x03, 0x80).iter()) {
+    // Plain HD Audio controllers, plus Intel Smart Sound (class 04.01) ones:
+    // those also run the HD Audio register interface ("legacy" mode), which
+    // drives the codec (speakers, headphones, jack microphone). Digital
+    // microphone arrays behind the DSP need its firmware and stay silent.
+    let sst: Vec<pci::Device> = pci::find_class(0x04, 0x01).into_iter().filter(|d| d.vendor == 0x8086).collect();
+    for d in &sst {
+        crate::serial_println!("hda : Intel Smart Sound controller {:04x} at {:02x}:{:02x}.{}: trying HD Audio legacy mode", d.device, d.bus, d.dev, d.func);
+    }
+    for dev in pci::find(0x04, 0x03, 0x00).iter().chain(pci::find(0x04, 0x03, 0x80).iter()).chain(sst.iter()) {
         match init_controller(dev) {
             Ok(h) => {
                 PRESENT.store(h.out.is_some(), Ordering::Release);

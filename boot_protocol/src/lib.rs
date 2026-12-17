@@ -12,7 +12,7 @@
 pub const BOOT_MAGIC: u64 = 0x_0053_4e4f_5752_414b; // "KARWONS\0"-ish tag
 
 /// Current protocol revision. Bump whenever the layout changes.
-pub const BOOT_PROTOCOL_REVISION: u64 = 1;
+pub const BOOT_PROTOCOL_REVISION: u64 = 2;
 
 /// Base of the Higher Half Direct Map. Every byte of usable physical memory is
 /// mapped at `phys + HHDM_OFFSET` by the bootloader, so the kernel can reach any
@@ -114,6 +114,9 @@ pub struct BootInfo {
     pub kernel_phys_base: u64,
     /// Virtual base the kernel image is mapped at.
     pub kernel_virt_base: u64,
+    /// Physical address of the SMBIOS entry point (3.0 preferred), or 0.
+    /// Added in revision 2.
+    pub smbios_addr: u64,
 }
 
 impl BootInfo {

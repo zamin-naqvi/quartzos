@@ -101,7 +101,7 @@ fn cc_layout(x: i32, y: i32) -> CcLayout {
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
@@ -122,7 +122,7 @@ const PROGRAMS: [(usize, &str); 11] = [
 ];
 
 /// Names of the settings in `desktop.conf`.
-const PREF_KEYS: [(&str, u32); 19] = [
+const PREF_KEYS: [(&str, u32); 24] = [
     ("accent", win::S_ACCENT),
     ("animations", win::S_ANIMATIONS),
     ("transitions", win::S_TRANSITIONS),
@@ -142,6 +142,11 @@ const PREF_KEYS: [(&str, u32); 19] = [
     ("auto_lock", win::S_AUTO_LOCK),
     ("reduce_transparency", win::S_REDUCE_TRANSPARENCY),
     ("pointer_speed", win::S_POINTER_SPEED),
+    ("window_glass", win::S_WINDOW_GLASS),
+    ("blur", win::S_BLUR),
+    ("cursor_size", win::S_CURSOR_SIZE),
+    ("launcher", win::S_LAUNCHER),
+    ("open_animation", win::S_OPEN_ANIM),
 ];
 
 /// The value of setting `key` in `s` (as sent with `SET_SETTING`).
@@ -166,6 +171,11 @@ fn setting_value(s: &win::Settings, key: u32) -> u32 {
         win::S_AUTO_LOCK => s.auto_lock,
         win::S_REDUCE_TRANSPARENCY => s.reduce_transparency as u32,
         win::S_POINTER_SPEED => s.pointer_speed,
+        win::S_WINDOW_GLASS => s.window_glass,
+        win::S_BLUR => s.blur,
+        win::S_CURSOR_SIZE => s.cursor_size,
+        win::S_LAUNCHER => s.launcher,
+        win::S_OPEN_ANIM => s.open_anim,
         _ => 0,
     }
 }
@@ -416,6 +426,11 @@ struct Shell {
     auto_lock: u32,
     reduce_transparency: bool,
     pointer_speed: u32,
+    window_glass: u32,
+    blur_px: u32,
+    cursor_size: u32,
+    launcher: u32,
+    open_anim: u32,
     /// 0 built-in wallpaper, 1 the custom picture file.
     wallpaper: u32,
     /// Last keyboard/mouse activity (for auto-lock).
@@ -424,6 +439,10 @@ struct Shell {
     wall_reload: bool,
     /// Lock/unlock animation in progress: (locking, start time).
     lock_anim: Option<(bool, u64)>,
+    /// Lock screen background (wallpaper with depth), built per wallpaper.
+    lock_bg: Vec<u32>,
+    /// Swipe-up in progress on the lock screen: (press y, time).
+    drag_unlock: Option<(i32, u64)>,
     /// home/input.log: log version last written, and when.
     ilog_saved: u64,
     ilog_at: u64,
@@ -453,10 +472,10 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     let (bg, blur) = cv.wallpaper_layers(assets::WALL_RGB, assets::WALL_W, assets::WALL_H);
     shell.bg = bg;
     shell.blur = blur;
+    shell.build_lock_layer(&mut cv);
     if h >= 1000 {
-        // native resolution on a big screen: default to larger text and dock
+        // native resolution on a big screen: default to a larger dock
         // (a saved preference still wins)
-        shell.apply_setting(win::S_TEXT_SIZE, 2);
         shell.apply_setting(win::S_DOCK_SIZE, 2);
     }
     shell.load_prefs();
@@ -487,6 +506,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
         shell.update(now);
         if shell.wall_reload {
             shell.rebuild_wallpaper(&cv);
+            shell.build_lock_layer(&mut cv);
         }
         if shell.dirty {
             let t = apic::now_ms();
@@ -497,7 +517,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
             // the diff may have painted over the cursor's old spot; clean it,
             // then force a fresh cursor draw
             if let Some((ox, oy)) = shell.cursor_prev {
-                cv.present_region(ox, oy, cursor::SIZE as i32, cursor::SIZE as i32);
+                cv.present_region(ox, oy, cursor::size() as i32, cursor::size() as i32);
             }
             shell.dirty = false;
             shell.cursor_prev = None;
@@ -633,10 +653,17 @@ impl Shell {
             auto_lock: 0,
             reduce_transparency: false,
             pointer_speed: 100,
+            window_glass: 35,
+            blur_px: 12,
+            cursor_size: 100,
+            launcher: 0,
+            open_anim: 0,
             wallpaper: 0,
             last_input: 0,
             wall_reload: false,
             lock_anim: None,
+            lock_bg: Vec::new(),
+            drag_unlock: None,
             ilog_saved: 0,
             ilog_at: 0,
             ps2_reported: false,
@@ -674,7 +701,7 @@ impl Shell {
     /// Repaint only the cursor: restore clean UI where it was, then blit it at the
     /// new position. Runs every loop; costs ~a few hundred pixels.
     fn present_cursor(&mut self, cv: &mut Canvas) {
-        let s = cursor::SIZE as i32;
+        let s = cursor::size() as i32;
         let hot = self.sprite().hot;
         let nx = self.mx - hot.0;
         let ny = self.my - hot.1;
@@ -686,7 +713,7 @@ impl Shell {
         }
         self.cursor_force = false;
         let spr = &self.cursors[self.cursor_shape.index()];
-        cv.present_overlay(nx, ny, &spr.rgba, cursor::SIZE, cursor::SIZE);
+        cv.present_overlay(nx, ny, &spr.rgba, cursor::size(), cursor::size());
         self.cursor_prev = Some((nx, ny));
     }
 
@@ -821,6 +848,11 @@ impl Shell {
             auto_lock: self.auto_lock,
             reduce_transparency: self.reduce_transparency,
             pointer_speed: self.pointer_speed,
+            window_glass: self.window_glass,
+            blur: self.blur_px,
+            cursor_size: self.cursor_size,
+            launcher: self.launcher,
+            open_anim: self.open_anim,
             mute: self.mute,
         }
     }
@@ -874,6 +906,22 @@ impl Shell {
                 mouse::set_speed(self.pointer_speed);
             }
             win::S_MUTE => self.mute = v != 0,
+            win::S_WINDOW_GLASS => self.window_glass = v.min(100),
+            win::S_BLUR => {
+                self.blur_px = v.min(24);
+                crate::gfx::BLUR_RADIUS.store(self.blur_px, core::sync::atomic::Ordering::Relaxed);
+                self.load_wallpaper();
+            }
+            win::S_CURSOR_SIZE => {
+                self.cursor_size = v.clamp(100, 300);
+                cursor::set_scale(self.cursor_size);
+                self.build_cursor();
+            }
+            win::S_LAUNCHER => {
+                self.launcher = v.min(5);
+                LAUNCHER.store(self.launcher, core::sync::atomic::Ordering::Relaxed);
+            }
+            win::S_OPEN_ANIM => self.open_anim = v.min(2),
             win::S_LOCK_NOW => self.lock_screen(),
             win::S_EDIT_WIDGETS => {
                 self.widgets.editing = true;
@@ -1310,9 +1358,13 @@ impl Shell {
         );
     }
 
+    /// Top of the launcher when it sits at the bottom (else the screen bottom).
     fn dock_top(&self) -> i32 {
-        let (_, dy, _, _, _) = dock_geom(self.w, self.h);
-        dy
+        let (p, _) = launcher_layout(self.w, self.h);
+        match launcher() {
+            L_DOCK | L_WORKBENCH | L_SHELF => p.1,
+            _ => self.h,
+        }
     }
 
     /// Can this window be resized and maximized?
@@ -1581,7 +1633,14 @@ impl Shell {
     }
 
     fn work_area(&self) -> (i32, i32, i32, i32) {
-        (10, 54, self.w - 20, self.dock_top() - 54 - 8)
+        let (p, _) = launcher_layout(self.w, self.h);
+        match launcher() {
+            L_RAIL_LEFT => (p.2 + 10, 54, self.w - p.2 - 20, self.h - 54 - 10),
+            L_RAIL_RIGHT => (10, 54, self.w - p.2 - 20, self.h - 54 - 10),
+            L_DOCK_TOP => (10, p.1 + p.3 + 8, self.w - 20, self.h - p.1 - p.3 - 18),
+            L_SHELF => (10, 54, self.w - 20, self.h - 54 - 10),
+            _ => (10, 54, self.w - 20, self.dock_top() - 54 - 8),
+        }
     }
 
     /// The launcher app a window belongs to.
@@ -1617,11 +1676,14 @@ impl Shell {
     }
 
     fn dock_icon_rect(&self, app: usize) -> (i32, i32, i32) {
-        let (dx, dy, icon, gap, pad) = dock_geom(self.w, self.h);
-        if let Some(slot) = DOCK.iter().position(|&a| a == app) {
-            (dx + pad + slot as i32 * (icon + gap), dy + pad, icon)
-        } else {
-            (20, 12, 30) // left pill fallback
+        let (_, slots) = launcher_layout(self.w, self.h);
+        match slots.iter().find(|(a, _)| *a == app) {
+            Some((_, r)) => (r.0, r.1, r.2),
+            None if launcher() == L_SHELF => {
+                let b = shelf_button(self.w, self.h);
+                (b.0, b.1, b.2)
+            }
+            None => (20, 12, 30), // left pill fallback
         }
     }
 
@@ -1682,11 +1744,21 @@ impl Shell {
             crate::ilog!("ps/2: {}", mouse::diag());
             crate::ilog!("touch: {}", crate::inputlog::touchpad());
         }
-        let v = crate::inputlog::version();
+        let v = crate::inputlog::version() ^ crate::serial::klog_version() << 20;
         if v != self.ilog_saved && now.wrapping_sub(self.ilog_at) > 2000 {
             self.ilog_saved = v;
             self.ilog_at = now;
             let _ = crate::memfs::write("home/input.log", crate::inputlog::text().as_bytes(), false);
+            let all = crate::serial::klog_text();
+            let _ = crate::memfs::write("home/system.log", all.as_bytes(), false);
+            // driver lines only, short enough to read with `cat` on screen
+            let keys = ["hda", "usb", "xhci", "uvc", "cam", "i2c", "ps/2", "pci : 00", "smp", "apic", "memory map", "heap: ", "home:"];
+            let hw: String = all
+                .lines()
+                .filter(|l| keys.iter().any(|k| l.contains(k)) && !l.contains("selftest"))
+                .map(|l| alloc::format!("{l}\n"))
+                .collect();
+            let _ = crate::memfs::write("home/hardware.log", hw.as_bytes(), false);
         }
         // lock/unlock animation: repaint every frame until it ends
         if let Some((locking, t0)) = self.lock_anim {
@@ -1706,14 +1778,76 @@ impl Shell {
         if self.locked {
             let key = kbd::pop_char().is_some();
             while kbd::pop_char().is_some() {}
-            if key || click {
+            // swipe up: press, drag the sheet up, let go past a fifth of the
+            // screen (a plain click unlocks too)
+            if click && self.drag_unlock.is_none() {
+                self.drag_unlock = Some((my, now));
+            }
+            let mut unlock = key;
+            if let Some((sy, _)) = self.drag_unlock {
+                self.dirty = true;
+                if !down {
+                    self.drag_unlock = None;
+                    let lift = sy - my;
+                    if lift > self.h / 5 || lift.abs() < 8 {
+                        unlock = true;
+                        // continue the lift from where the finger let go
+                        let start = (lift.max(0) as f32 / self.h as f32).clamp(0.0, 0.9);
+                        let back = ((1.0 - cbrt(1.0 - start)) * lock_ms(false) as f32) as u64;
+                        self.lock_anim = self.animations.then_some((false, now.saturating_sub(back)));
+                    }
+                }
+            }
+            if unlock {
                 self.locked = false;
-                self.lock_anim = self.animations.then_some((false, now));
+                self.drag_unlock = None;
+                if key {
+                    self.lock_anim = self.animations.then_some((false, now));
+                }
                 self.last_input = now;
                 self.last_mouse = (mx, my);
                 self.dirty = true;
             }
             return;
+        }
+
+        // Windows key: tap = launcher; Win+L lock, Win+D desktop, Win+E
+        // Files, Win+I Settings, Win+T Terminal, Win+M Task Manager
+        if kbd::take_super_tap() {
+            self.lib_open = !self.lib_open;
+            self.cc_open = false;
+            self.notif_open = false;
+            self.dirty = true;
+        }
+        if let Some(k) = kbd::take_super_key() {
+            match k {
+                b'l' => self.lock_screen(),
+                b'd' => {
+                    let any_open = (0..self.wins.len()).any(|i| self.wins[i].open && !self.wins[i].min);
+                    for i in 0..self.wins.len() {
+                        if self.wins[i].open {
+                            self.wins[i].min = any_open;
+                        }
+                    }
+                }
+                b'e' => self.launch_or_focus(1),
+                b'i' => self.launch_or_focus(3),
+                b't' => self.launch_or_focus(0),
+                b'm' => self.launch_or_focus(2),
+                b'a' => {
+                    self.cc_open = !self.cc_open;
+                    self.notif_open = false;
+                }
+                b'n' => {
+                    self.notif_open = !self.notif_open;
+                    self.cc_open = false;
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            if self.locked {
+                return;
+            }
         }
 
         // keyboard -> focused window (terminal, or a program window)
@@ -2174,8 +2308,53 @@ impl Shell {
             }
         }
 
+        // the launcher is drawn above windows, so it takes clicks first
+        match launcher() {
+            L_SHELF => {
+                let b = shelf_button(self.w, self.h);
+                if inside(mx, my, b.0, b.1, b.2, b.3) {
+                    self.lib_open = true;
+                    self.cc_open = false;
+                    self.notif_open = false;
+                    return;
+                }
+            }
+            L_WORKBENCH => {
+                let wins = self.running_windows();
+                if let Some(k) = workbench_chips(self.w, self.h, wins.len()).iter().position(|r| inside(mx, my, r.0, r.1, r.2, r.3)) {
+                    let i = wins[k];
+                    if self.wins[i].min {
+                        self.wins[i].min = false;
+                        raise(&mut self.z, i);
+                    } else if self.z.last() == Some(&i) {
+                        self.wins[i].min = true;
+                    } else {
+                        raise(&mut self.z, i);
+                    }
+                    return;
+                }
+                let (sd, all) = workbench_buttons(self.w, self.h);
+                if inside(mx, my, sd.0, sd.1, sd.2, sd.3) {
+                    let any = (0..self.wins.len()).any(|i| self.wins[i].open && !self.wins[i].min);
+                    for i in 0..self.wins.len() {
+                        if self.wins[i].open {
+                            self.wins[i].min = any;
+                        }
+                    }
+                    return;
+                }
+                if inside(mx, my, all.0, all.1, all.2, all.3) {
+                    self.lib_open = true;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let (lp, _) = launcher_layout(self.w, self.h);
+        let on_launcher = launcher() != L_SHELF && inside(mx, my, lp.0, lp.1, lp.2, lp.3);
+
         // windows (top of z-order first)
-        let order: Vec<usize> = self.z.iter().rev().copied().collect();
+        let order: Vec<usize> = if on_launcher { Vec::new() } else { self.z.iter().rev().copied().collect() };
         for app in order {
             if !self.wins[app].open || self.wins[app].min {
                 continue;
@@ -2586,7 +2765,14 @@ impl Shell {
         }
         // The lock screen is a frosted sheet over the desktop. Unlocking lifts
         // it off the top while the dock rises into place; locking drops it.
-        let cover = self.lock_cover(now);
+        let mut cover = self.lock_cover(now);
+        // being dragged up: the sheet follows the pointer
+        if self.locked {
+            if let Some((sy, _)) = self.drag_unlock {
+                let lift = (sy - self.my).max(0) as f32;
+                cover = (1.0 - lift / self.h as f32).clamp(0.0, 1.0);
+            }
+        }
         if self.locked && cover >= 0.999 {
             self.draw_lock(cv, 0);
             self.dim_brightness(cv);
@@ -2617,6 +2803,7 @@ impl Shell {
         if cover > 0.001 {
             let dy = -((1.0 - cover) * self.h as f32) as i32;
             self.draw_lock(cv, dy);
+            self.draw_lock_edge(cv, dy);
         }
         self.dim_brightness(cv);
     }
@@ -2674,16 +2861,79 @@ impl Shell {
         }
     }
 
+    /// Build the lock screen's background once per wallpaper: the photo with
+    /// atmospheric depth (darker sky and ground, a soft light behind the
+    /// clock).
+    fn build_lock_layer(&mut self, cv: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        cv.blit_cached(&self.bg);
+        // gentle overall dim, then deeper at the top and bottom edges
+        cv.fill_rect_blend(0, 0, w as usize, h as usize, (6, 8, 14), 46);
+        for y in 0..h {
+            let t = y * 1000 / h.max(1);
+            let a = if t < 360 {
+                (360 - t) * 150 / 360
+            } else if t > 640 {
+                (t - 640) * 190 / 360
+            } else {
+                0
+            };
+            if a > 0 {
+                cv.fill_rect_blend(0, y as usize, w as usize, 1, (4, 6, 12), a as u8);
+            }
+        }
+        // atmospheric light: a wide, soft bloom behind the clock
+        let (cx, cy) = (w / 2, h * 3 / 10);
+        for k in 0..14 {
+            let rw = w * (30 + k * 5) / 100;
+            let rh = h * (10 + k * 2) / 100;
+            cv.fill_round(cx - rw / 2, cy - rh / 2, rw, rh, rh / 2, (255, 246, 232), 4);
+        }
+        // a darker vignette at the sides
+        for x in 0..w / 6 {
+            let a = ((w / 6 - x) * 70 / (w / 6).max(1)) as u8;
+            cv.fill_rect_blend(x as usize, 0, 1, h as usize, (4, 6, 12), a);
+            cv.fill_rect_blend((w - 1 - x) as usize, 0, 1, h as usize, (4, 6, 12), a);
+        }
+        self.lock_bg = cv.snapshot();
+    }
+
     /// The lock sheet, moved `dy` px vertically (0 = covering the screen).
     fn draw_lock(&self, cv: &mut Canvas, dy: i32) {
         let (w, h) = (self.w, self.h);
-        // frosted wallpaper, darkened so white text reads on any photo
-        cv.blit_cached_shifted(&self.blur, dy);
-        let (top, bottom) = (dy.max(0), (dy + h).min(h));
-        if bottom > top {
-            cv.fill_rect_blend(0, top as usize, w as usize, (bottom - top) as usize, (8, 10, 16), 96);
+        cv.blit_cached_shifted(if self.lock_bg.is_empty() { &self.blur } else { &self.lock_bg }, dy);
+        let ty = dy + dy / 5;
+        // small lock indicator
+        icon::draw(cv, Icon::Lock, w / 2 - 11, 34 + ty, 22, (236, 238, 244));
+        // huge clock, minimal date underneath
+        let size = if h >= 1000 { 200 } else { 150 };
+        let cw = font::measure_clock(&self.clock, size, true);
+        let top = font::clock_digit_top(size, true);
+        let dh = font::clock_digit_height(size, true);
+        let cy = h * 3 / 10 - dh / 2 + ty;
+        font::draw_clock(cv, &self.clock, (w - cw) / 2, cy - top, WHITE, size, true);
+        let dw = font::measure(&self.date, F_HEAD, false);
+        font::draw(cv, &self.date, (w - dw) / 2, cy + dh + 26, (232, 234, 240), F_HEAD, false);
+        // waiting notifications, as one quiet line
+        let n = self.notifs.len();
+        if n > 0 {
+            let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
+            let sw = font::measure(&s, F_SMALL, true) + 28;
+            let (sx, sy) = ((w - sw) / 2, cy + dh + 66);
+            cv.fill_round(sx, sy, sw, 28, 9, WHITE, 36);
+            font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
         }
-        // a soft shadow under the sheet's edge while it moves
+        // swipe-up affordance: a handle and a quiet hint
+        let hint = "Swipe up or press any key";
+        let hw = font::measure(hint, F_SMALL, false);
+        font::draw(cv, hint, (w - hw) / 2, h - 58 + dy, (214, 216, 224), F_SMALL, false);
+        cv.fill_round(w / 2 - 60, h - 26 + dy, 120, 5, 3, WHITE, 200);
+        let _ = (self.drag_unlock, &cv);
+    }
+
+    /// The soft shadow under the lock sheet's bottom edge while it moves.
+    fn draw_lock_edge(&self, cv: &mut Canvas, dy: i32) {
+        let (w, h) = (self.w, self.h);
         if dy < 0 {
             for i in 0..26 {
                 let y = dy + h + i;
@@ -2692,27 +2942,7 @@ impl Shell {
                 }
             }
         }
-        // the text leads the sheet a little (parallax)
-        let ty = dy + dy / 5;
-        let dw = font::measure(&self.date, F_HEAD, true);
-        font::draw(cv, &self.date, (w - dw) / 2, h / 5 - 6 + ty, (236, 238, 244), F_HEAD, true);
-        let fc = if h >= 1000 { 96 } else { F_CLOCK };
-        let cw = font::measure(&self.clock, fc, true);
-        font::draw(cv, &self.clock, (w - cw) / 2, h / 5 + 24 + ty, WHITE, fc, true);
-        // waiting notifications, as one quiet line
-        let n = self.notifs.len();
-        if n > 0 {
-            let s = if n == 1 { "1 notification".to_string() } else { format!("{n} notifications") };
-            let sw = font::measure(&s, F_SMALL, true) + 28;
-            let (sx, sy) = ((w - sw) / 2, h / 5 + 40 + fc * 6 / 5 + ty);
-            cv.fill_round(sx, sy, sw, 28, 9, WHITE, 40);
-            font::draw_centered(cv, &s, sx, sy + 7, sw, WHITE, F_SMALL, true);
-        }
-        let hint = "Click or press any key to unlock";
-        let hw = font::measure(hint, F_MENU, false);
-        font::draw(cv, hint, (w - hw) / 2, h - 64 + dy, (214, 216, 224), F_MENU, false);
     }
-
     fn draw_pills(&self, cv: &mut Canvas) {
         // left pill
         let (lx, lw) = self.left_pill();
@@ -2954,7 +3184,7 @@ impl Shell {
         if !w.open {
             return;
         }
-        let (x, y, ww, hh) = w.rect();
+        let (mut x, mut y, mut ww, mut hh) = w.rect();
         if ww < 8 || hh < 8 {
             return;
         }
@@ -2962,12 +3192,52 @@ impl Shell {
         if w.min && ww <= dsz + 8 {
             return; // tucked away into the dock
         }
-        soft_shadow(cv, x, y, ww, hh, 11);
+        // How far the open/close animation is (1 = at full size).
+        let p = ((w.aw / w.nw.max(1) as f32 + w.ah / w.nh.max(1) as f32) / 2.0).clamp(0.0, 1.0);
+        let moving = p < 0.995 && self.transitions && self.animations && !w.maxed;
+        let smooth = |v: f32| v * v * (3.0 - 2.0 * v);
+        let mut rad = 11;
+        if moving {
+            match self.open_anim {
+                // Shape Morph: a rounded tile that squares off into the window
+                0 => {
+                    let r0 = (ww.min(hh) / 2) as f32;
+                    rad = (r0 + (11.0 - r0) * smooth(p)) as i32;
+                }
+                // Fluid Unfold: opens across first, then unfolds downwards
+                2 => {
+                    let (cx, cy) = (x + ww / 2, y + hh / 2);
+                    let fw = (w.nw as f32 * smooth((p * 1.6).min(1.0))) as i32;
+                    let fh = (w.nh as f32 * smooth(((p - 0.35) / 0.65).clamp(0.0, 1.0))) as i32;
+                    ww = fw.max(dsz);
+                    hh = fh.max(TITLE_H.min(dsz));
+                    x = cx - ww / 2;
+                    y = cy - hh / 2;
+                    rad = (14 - (3.0 * p) as i32).max(8);
+                }
+                // Spatial Expansion: the rect itself flies and grows
+                _ => {}
+            }
+        }
+        rad = rad.min(ww / 2).min(hh / 2).max(2);
+        soft_shadow(cv, x, y, ww, hh, rad);
         // frosted (Mica) window body + a slightly lighter header
-        self.glass(cv, x, y, ww, hh, 11, (252, 252, 254), 216);
-        self.glass(cv, x, y, ww, TITLE_H, 11, (246, 247, 250), 198);
-        cv.fill_rect((x + 1) as usize, (y + TITLE_H) as usize, (ww - 2).max(0) as usize, 1, BORDER);
-        cv.stroke_round(x, y, ww, hh, 11, BORDER, 220, 1.0);
+        self.glass(cv, x, y, ww, hh, rad, (252, 252, 254), 216);
+        if moving && p < 0.55 {
+            // the shell alone: tinted, with the app's icon (no content yet)
+            cv.fill_round(x, y, ww, hh, rad, self.accent, ((0.55 - p) * 180.0) as u8);
+            cv.stroke_round(x, y, ww, hh, rad, WHITE, 90, 1.0);
+            if let Some(a) = self.win_app(app) {
+                let s = (ww.min(hh) as f32 * 0.46) as i32;
+                if s > 8 {
+                    self.draw_app_tile(cv, a, x + (ww - s) / 2, y + (hh - s) / 2, s);
+                }
+            }
+            return;
+        }
+        self.glass(cv, x, y, ww, TITLE_H.min(hh), rad, (246, 247, 250), 198);
+        cv.fill_rect((x + 1).max(0) as usize, (y + TITLE_H).max(0) as usize, (ww - 2).max(0) as usize, 1, BORDER);
+        cv.stroke_round(x, y, ww, hh, rad, BORDER, 220, 1.0);
 
         self.draw_controls(cv, app, x, y, ww, focused);
 
@@ -2984,21 +3254,14 @@ impl Shell {
             font::draw(cv, &t, tx, y + (TITLE_H - 16) / 2, if focused { INK } else { DIM }, F_MENU, true);
         }
 
-        // Shared-element morph: while the window is still small (growing out
-        // of / shrinking into its icon), show the app icon instead of content.
-        let grow = ww as f32 / w.nw.max(1) as f32;
-        if grow < 0.72 && self.transitions {
-            if let Some(a) = self.win_app(app) {
-                let s = (ww.min(hh) as f32 * 0.5) as i32;
-                if s > 8 {
-                    self.draw_app_tile(cv, a, x + (ww - s) / 2, y + TITLE_H / 2 + (hh - s) / 2, s);
-                }
-            }
-            return;
-        }
+        // content fades in over the last part of the animation
+        let fade = if moving { (((p - 0.55) / 0.4).clamp(0.0, 1.0) * 256.0) as u32 } else { 256 };
 
         if let Some(e) = &self.ext[app] {
             let (cw, ch) = (ww - 2, hh - TITLE_H - 2);
+            if ch < 4 {
+                return;
+            }
             let (_, _, tw, th) = self.target_rect(app);
             let settled = (w.aw - tw).abs() < 1.0 && (w.ah - th).abs() < 1.0;
             if e.resizable && settled && (e.bw as i32 != ww || e.bh as i32 != hh - TITLE_H) {
@@ -3008,7 +3271,8 @@ impl Shell {
                 cv.fill_round(x + 1, y + TITLE_H + 1, cw, ch, 10, (250, 250, 252), 255);
                 cv.blit_shm_crop(x + 1, y + TITLE_H + 1, bw, bh, e.shm.frames(), e.bw, e.bh);
             } else {
-                cv.blit_shm(x + 1, y + TITLE_H + 1, cw, ch, e.shm.frames(), e.bw, e.bh, 10);
+                let glass = (!self.reduce_transparency && self.window_glass > 0).then(|| (&self.blur[..], 256 - self.window_glass * 2));
+                cv.blit_shm(x + 1, y + TITLE_H + 1, cw, ch, e.shm.frames(), e.bw, e.bh, 10, glass, fade);
             }
         } else if ww >= 160 && hh >= 110 {
             self.render_app(cv, app, x, y + TITLE_H, ww, hh - TITLE_H, now);
@@ -3364,27 +3628,122 @@ impl Shell {
         let _ = now;
     }
 
-    /// The dock, moved `shift` px down (it rises into place on unlock).
+    /// The launcher in the chosen style, moved `shift` px off its screen
+    /// edge (it slides into place on unlock).
     fn draw_dock(&self, cv: &mut Canvas, shift: i32) {
-        let (dx, dy, icon_s, gap, pad) = dock_geom(self.w, self.h);
-        let dy = dy + shift;
-        let n = DOCK.len() as i32;
-        let dw = n * icon_s + (n - 1) * gap + pad * 2;
-        let dh = icon_s + pad * 2;
-        soft_shadow(cv, dx, dy, dw, dh, 20);
-        self.glass(cv, dx, dy, dw, dh, 20, FROST, 160);
-        cv.stroke_round(dx, dy, dw, dh, 20, WHITE, 85, 1.0);
-        for (slot, &app) in DOCK.iter().enumerate() {
-            let ix = dx + pad + slot as i32 * (icon_s + gap);
-            let iy = dy + pad;
-            let grow = if inside(self.mx, self.my, ix, iy - 8, icon_s, icon_s + 8) { 6 } else { 0 };
-            self.draw_app_tile(cv, app, ix - grow, iy - grow - grow / 2, icon_s + grow * 2);
+        let (w, h) = (self.w, self.h);
+        let (p, slots) = launcher_layout(w, h);
+        let style = launcher();
+        // move away from the edge it hugs
+        let (sx, sy) = match style {
+            L_RAIL_LEFT => (-shift, 0),
+            L_RAIL_RIGHT => (shift, 0),
+            L_DOCK_TOP => (0, -shift),
+            _ => (0, shift),
+        };
+        let mv = |r: R| (r.0 + sx, r.1 + sy, r.2, r.3);
+        let (px, py, pw, ph) = mv(p);
+        match style {
+            L_RAIL_LEFT | L_RAIL_RIGHT => {
+                // attached to the edge: round only the inner corners by
+                // drawing the panel partly off screen
+                let (x, ww) = if style == L_RAIL_LEFT { (px - 18, pw + 18) } else { (px, pw + 18) };
+                soft_shadow(cv, x, py, ww, ph, 18);
+                self.glass(cv, x, py, ww, ph, 18, FROST, 170);
+                cv.stroke_round(x, py, ww, ph, 18, WHITE, 85, 1.0);
+            }
+            L_WORKBENCH => {
+                self.glass(cv, px, py, pw, ph, 0, FROST, 182);
+                cv.fill_rect(px.max(0) as usize, py.max(0) as usize, pw as usize, 1, (255, 255, 255));
+                cv.fill_rect_blend(px.max(0) as usize, (py + 1).max(0) as usize, pw as usize, 1, (0, 0, 0), 24);
+            }
+            L_SHELF => {
+                let hov = inside(self.mx, self.my, px, py, pw, ph);
+                soft_shadow(cv, px, py, pw, ph, 16);
+                self.glass(cv, px, py, pw, ph, 16, FROST, if hov { 210 } else { 175 });
+                cv.stroke_round(px, py, pw, ph, 16, WHITE, 90, 1.0);
+                // a 3x3 grid of dots
+                for k in 0..9 {
+                    let (gx, gy) = (px + 16 + (k % 3) * 10, py + 16 + (k / 3) * 10);
+                    cv.fill_round(gx, gy, 6, 6, 3, if self.lib_open { self.accent } else { INK }, 230);
+                }
+                return;
+            }
+            _ => {
+                soft_shadow(cv, px, py, pw, ph, 20);
+                self.glass(cv, px, py, pw, ph, 20, FROST, 160);
+                cv.stroke_round(px, py, pw, ph, 20, WHITE, 85, 1.0);
+            }
+        }
+        let mut label: Option<(usize, R)> = None;
+        for &(app, r) in &slots {
+            let (ix, iy, s, _) = mv(r);
+            let hov = inside(self.mx, self.my, ix, iy, s, s);
+            let grow = if hov { s / 9 } else { 0 };
+            let (gx, gy) = match style {
+                L_DOCK => (ix - grow, iy - grow - grow / 2),
+                L_DOCK_TOP => (ix - grow, iy - grow + grow / 2),
+                _ => (ix - grow, iy - grow),
+            };
+            self.draw_app_tile(cv, app, gx, gy, s + grow * 2);
             if self.app_running(app) {
-                cv.fill_circle(ix + icon_s / 2, dy + dh - 3, 2, (70, 70, 78));
+                match style {
+                    L_RAIL_LEFT => cv.fill_round(px + 2, iy + s / 2 - 8, 3, 16, 2, (60, 62, 70), 255),
+                    L_RAIL_RIGHT => cv.fill_round(px + pw - 5, iy + s / 2 - 8, 3, 16, 2, (60, 62, 70), 255),
+                    L_WORKBENCH => cv.fill_round(ix + s / 2 - 6, py + ph - 4, 12, 3, 2, self.accent, 255),
+                    L_DOCK_TOP => cv.fill_circle(ix + s / 2, py + 3, 2, (70, 70, 78)),
+                    _ => cv.fill_circle(ix + s / 2, py + ph - 3, 2, (70, 70, 78)),
+                }
+            }
+            if hov && matches!(style, L_RAIL_LEFT | L_RAIL_RIGHT) {
+                label = Some((app, (ix, iy, s, s)));
+            }
+        }
+        // Edge Rail: the name slides out next to the hovered icon
+        if let Some((app, (ix, iy, s, _))) = label {
+            let name = APP_NAMES[app];
+            let tw = font::measure(name, F_MENU, true) + 24;
+            let lx = if style == L_RAIL_LEFT { px + pw + 8 } else { px - 8 - tw };
+            let ly = iy + (s - 30) / 2;
+            soft_shadow(cv, lx, ly, tw, 30, 10);
+            self.glass(cv, lx, ly, tw, 30, 10, FROST, 225);
+            cv.stroke_round(lx, ly, tw, 30, 10, (0, 0, 0), 26, 1.0);
+            font::draw_centered(cv, name, lx, ly + 7, tw, INK, F_MENU, true);
+            let _ = ix;
+        }
+        if style == L_WORKBENCH {
+            // running windows, then show-desktop and all-apps buttons
+            let wins = self.running_windows();
+            for (k, r) in workbench_chips(w, h, wins.len()).iter().enumerate() {
+                let i = wins[k];
+                let r = mv(*r);
+                let focused = self.z.last() == Some(&i) && !self.wins[i].min;
+                let hov = inside(self.mx, self.my, r.0, r.1, r.2, r.3);
+                cv.fill_round(r.0, r.1, r.2, r.3, 9, WHITE, if focused { 235 } else if hov { 190 } else { 120 });
+                if focused {
+                    cv.fill_round(r.0 + 10, r.1 + r.3 - 3, r.2 - 20, 3, 2, self.accent, 255);
+                }
+                let is = r.3 - 12;
+                if let Some(a) = self.win_app(i) {
+                    self.draw_app_tile(cv, a, r.0 + 6, r.1 + 6, is);
+                }
+                let t = ellipsize(self.title(i), F_SMALL, focused, r.2 - is - 20);
+                font::draw(cv, &t, r.0 + is + 12, r.1 + (r.3 - 14) / 2, if self.wins[i].min { DIM } else { INK }, F_SMALL, focused);
+            }
+            let (sd, all) = workbench_buttons(w, h);
+            for (r, ic) in [(mv(sd), Icon::Expand), (mv(all), Icon::Dots)] {
+                if inside(self.mx, self.my, r.0, r.1, r.2, r.3) {
+                    cv.fill_round(r.0, r.1, r.2, r.3, 9, WHITE, 190);
+                }
+                icon::draw(cv, ic, r.0 + (r.2 - 24) / 2, r.1 + (r.3 - 24) / 2, 24, SUBINK);
             }
         }
     }
 
+    /// Program and built-in windows that are open, oldest first.
+    fn running_windows(&self) -> Vec<usize> {
+        (0..self.wins.len()).filter(|&i| self.wins[i].open && !self.wins[i].closing && (i < NAPPS || self.ext[i].is_some())).collect()
+    }
     fn draw_app_tile(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, s: i32) {
         let (w, h, rgba) = match app_icon(app) {
             Some(fi) => assets::APP_ICONS[fi],
@@ -3588,12 +3947,16 @@ fn soft_shadow(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32) {
     }
 }
 
-fn dock_geom(w: i32, h: i32) -> (i32, i32, i32, i32, i32) {
-    let icon = DOCK_ICON.load(core::sync::atomic::Ordering::Relaxed);
-    let (gap, pad) = (icon / 3, 12i32);
-    let n = DOCK.len() as i32;
-    let dw = n * icon + (n - 1) * gap + pad * 2;
-    (w / 2 - dw / 2, h - icon - pad * 2 - 14, icon, gap, pad)
+/// Cube root (Newton's method; no libm in the kernel).
+fn cbrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut r = x.max(0.3);
+    for _ in 0..12 {
+        r -= (r * r * r - x) / (3.0 * r * r);
+    }
+    r
 }
 
 /// Length of the unlock (lift) and lock (drop) animations.
@@ -3605,6 +3968,88 @@ fn lock_ms(locking: bool) -> u64 {
     }
 }
 
+/// Launcher style (Settings > Desktop & Dock), see `win::S_LAUNCHER`.
+static LAUNCHER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub const L_DOCK: u32 = 0;
+pub const L_RAIL_LEFT: u32 = 1;
+pub const L_RAIL_RIGHT: u32 = 2;
+pub const L_DOCK_TOP: u32 = 3;
+pub const L_WORKBENCH: u32 = 4;
+pub const L_SHELF: u32 = 5;
+
+fn launcher() -> u32 {
+    LAUNCHER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where the launcher and each pinned app sit: (panel, [(app, icon rect)]).
+/// The App Shelf has no pinned icons; its single button is [`shelf_button`].
+fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
+    let big = DOCK_ICON.load(core::sync::atomic::Ordering::Relaxed);
+    let n = DOCK.len() as i32;
+    match launcher() {
+        L_RAIL_LEFT | L_RAIL_RIGHT => {
+            // slim vertical rail attached to the screen edge
+            let icon = (big - 8).clamp(36, 52);
+            let (gap, pad) = (icon / 4, 10);
+            let ph = (n * icon + (n - 1) * gap + pad * 2).min(h - 70);
+            let step = (ph - pad * 2 - icon) / (n - 1).max(1);
+            let pw = icon + pad * 2;
+            let px = if launcher() == L_RAIL_LEFT { 0 } else { w - pw };
+            let py = 54 + (h - 54 - ph) / 2;
+            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (px + pad, py + pad + i as i32 * step, icon, icon))).collect();
+            ((px, py, pw, ph), slots)
+        }
+        L_WORKBENCH => {
+            // full-width strip on the bottom edge: pinned apps on the left
+            let icon = (big - 18).clamp(30, 44);
+            let bh = icon + 16;
+            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (12 + i as i32 * (icon + 8), h - bh + 8, icon, icon))).collect();
+            ((0, h - bh, w, bh), slots)
+        }
+        L_SHELF => {
+            let b = shelf_button(w, h);
+            (b, Vec::new())
+        }
+        style => {
+            let icon = big;
+            let (gap, pad) = (icon / 3, 12i32);
+            let dw = n * icon + (n - 1) * gap + pad * 2;
+            let dh = icon + pad * 2;
+            let dy = if style == L_DOCK_TOP { 52 } else { h - dh - 14 };
+            let dx = w / 2 - dw / 2;
+            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (dx + pad + i as i32 * (icon + gap), dy + pad, icon, icon))).collect();
+            ((dx, dy, dw, dh), slots)
+        }
+    }
+}
+
+/// The App Shelf's launcher button (bottom-left corner).
+fn shelf_button(_w: i32, h: i32) -> R {
+    (16, h - 16 - 52, 52, 52)
+}
+
+/// Workbench right-hand section: (show desktop, all apps) buttons.
+fn workbench_buttons(w: i32, h: i32) -> (R, R) {
+    let (panel, _) = launcher_layout(w, h);
+    let s = panel.3 - 16;
+    ((w - 12 - s, panel.1 + 8, s, s), (w - 20 - 2 * s, panel.1 + 8, s, s))
+}
+
+/// Workbench middle section: one chip per open window.
+fn workbench_chips(w: i32, h: i32, count: usize) -> Vec<R> {
+    let (panel, slots) = launcher_layout(w, h);
+    let start = slots.last().map_or(12, |s| s.1 .0 + s.1 .2) + 24;
+    let (sd, _) = workbench_buttons(w, h);
+    let end = sd.0 - panel.3 - 24;
+    let cw = if count == 0 { 0 } else { ((end - start) / count as i32 - 6).min(200) };
+    (0..count).map(|i| (start + i as i32 * (cw + 6), panel.1 + 8, cw, panel.3 - 16)).collect()
+}
+
+fn dock_hit(mx: i32, my: i32, w: i32, h: i32) -> Option<usize> {
+    let (_, slots) = launcher_layout(w, h);
+    let lift = if matches!(launcher(), L_DOCK) { 8 } else { 0 };
+    slots.iter().find(|(_, r)| inside(mx, my, r.0, r.1 - lift, r.2, r.3 + lift)).map(|(a, _)| *a)
+}
 /// Title-bar buttons of a window at (x, y), width ww: minimize, maximize,
 /// close (right to left ends at the window's right edge).
 fn ctl_rects(x: i32, y: i32, ww: i32) -> [R; 3] {
@@ -3648,16 +4093,6 @@ fn ellipsize(s: &str, size: i32, bold: bool, max: i32) -> String {
     }
     let trimmed = out.trim_end().to_string();
     trimmed + "..."
-}
-
-fn dock_hit(mx: i32, my: i32, w: i32, h: i32) -> Option<usize> {
-    let (dx, dy, icon, gap, pad) = dock_geom(w, h);
-    for (slot, &app) in DOCK.iter().enumerate() {
-        if inside(mx, my, dx + pad + slot as i32 * (icon + gap), dy + pad - 8, icon, icon + 8) {
-            return Some(app);
-        }
-    }
-    None
 }
 
 // tiny trig (no libm), good for angles we use

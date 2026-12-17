@@ -199,6 +199,37 @@ fn translate(code: u8, shift: bool) -> u8 {
 }
 
 static CTRL: AtomicBool = AtomicBool::new(false);
+/// The Windows (Super) key is held; it was combined with another key; it
+/// was tapped alone (consumed by [`take_super_tap`]).
+static SUPER: AtomicBool = AtomicBool::new(false);
+static SUPER_USED: AtomicBool = AtomicBool::new(false);
+static SUPER_TAP: AtomicBool = AtomicBool::new(false);
+/// A Super+letter shortcut waiting for the desktop (0 = none).
+static SUPER_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The Windows key was pressed and released on its own.
+pub fn take_super_tap() -> bool {
+    SUPER_TAP.swap(false, Ordering::Relaxed)
+}
+
+/// A Windows-key shortcut (lowercase letter), e.g. b'l' for Win+L.
+pub fn take_super_key() -> Option<u8> {
+    match SUPER_KEY.swap(0, Ordering::Relaxed) {
+        0 => None,
+        k => Some(k),
+    }
+}
+
+/// Note a shortcut from another keyboard (USB HID).
+pub fn super_shortcut(c: u8) {
+    SUPER_KEY.store(c, Ordering::Relaxed);
+}
+
+/// A Windows-key tap from another keyboard (USB HID).
+pub fn super_tap() {
+    SUPER_TAP.store(true, Ordering::Relaxed);
+}
+
 /// The previous byte was the 0xE0 extended-key prefix.
 static EXTENDED: AtomicBool = AtomicBool::new(false);
 
@@ -216,6 +247,18 @@ pub fn on_scancode(code: u8) {
         match code {
             0x1D => CTRL.store(true, Ordering::Relaxed),  // right Ctrl down
             0x9D => CTRL.store(false, Ordering::Relaxed), // right Ctrl up
+            // Windows / Super key: down, and up (a tap opens the launcher)
+            0x5B | 0x5C => {
+                if !SUPER.swap(true, Ordering::Relaxed) {
+                    SUPER_USED.store(false, Ordering::Relaxed);
+                }
+            }
+            0xDB | 0xDC => {
+                SUPER.store(false, Ordering::Relaxed);
+                if !SUPER_USED.load(Ordering::Relaxed) {
+                    SUPER_TAP.store(true, Ordering::Relaxed);
+                }
+            }
             0x48 | 0x50 | 0x4D | 0x4B => {
                 let dir = match code {
                     0x48 => b'A',
@@ -240,6 +283,12 @@ pub fn on_scancode(code: u8) {
         _ if code & 0x80 == 0 => {
             let ch = translate(code, SHIFT.load(Ordering::Relaxed));
             if ch == 0 {
+                return;
+            }
+            if SUPER.load(Ordering::Relaxed) {
+                // Win+key: a desktop shortcut, not typing
+                SUPER_USED.store(true, Ordering::Relaxed);
+                SUPER_KEY.store(ch.to_ascii_lowercase(), Ordering::Relaxed);
                 return;
             }
             let ch = if CTRL.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {

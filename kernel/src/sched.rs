@@ -99,6 +99,8 @@ struct Scheduler {
     next_tid: Tid,
     total_ticks: u64,
     idle_ticks: u64,
+    /// Per CPU: ticks and idle ticks (for per-core load graphs).
+    cpu_ticks: [(u64, u64); MAX_CPUS],
 }
 
 impl Scheduler {
@@ -261,6 +263,7 @@ pub fn init() {
         next_tid: 2,
         total_ticks: 0,
         idle_ticks: 0,
+        cpu_ticks: [(0, 0); MAX_CPUS],
     });
     let idle = spawn_kernel("idle", idle_main).expect("no memory for the idle thread");
     with(|s| {
@@ -475,8 +478,10 @@ pub fn tick() {
         // CPU time is counted on every CPU: busy = 1 - idle/total.
         s.total_ticks += 1;
         let cur = s.current[cpu];
+        s.cpu_ticks[cpu].0 += 1;
         if cur == s.idle[cpu] {
             s.idle_ticks += 1;
+            s.cpu_ticks[cpu].1 += 1;
         }
         s.threads.get_mut(&cur).unwrap().ticks += 1;
         let mut i = 0;
@@ -715,4 +720,9 @@ pub fn kernel_ticks() -> u64 {
         let idle = s.idle;
         s.threads.iter().filter(|(t, th)| th.pid == 0 && !idle.contains(*t)).map(|(_, th)| th.ticks).sum()
     })
+}
+
+/// (ticks, idle ticks) of each online CPU.
+pub fn cpu_ticks() -> Vec<(u64, u64)> {
+    with(|s| s.cpu_ticks[..s.online.max(1)].to_vec())
 }

@@ -1,0 +1,11 @@
+{wait:5}
+{shot:tour-lock}
+{click:640,400}
+{wait:3}
+{shot:tour-desktop}
+{click:964,747}
+{wait:4}
+{shot:tour-taskman}
+{click:1036,747}
+{wait:4}
+{shot:tour-settings}

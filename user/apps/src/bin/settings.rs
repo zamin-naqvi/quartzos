@@ -123,7 +123,7 @@ struct St {
     search_focus: bool,
     key: Option<u8>,
     /// Slider values while dragging: brightness, volume, warmth, speed.
-    sl: [u32; 4],
+    sl: [u32; 7],
     // wallpaper
     pics: Vec<String>,
     thumbs: Vec<Thumb>,
@@ -166,7 +166,7 @@ fn main(_args: Args) -> i32 {
         query: String::new(),
         search_focus: false,
         key: None,
-        sl: [0; 4],
+        sl: [0; 7],
         pics: Vec::new(),
         thumbs: Vec::new(),
         scanned: false,
@@ -205,6 +205,9 @@ fn sync_sliders(st: &mut St, s: &Settings) {
         s.volume,
         s.night_warmth,
         (s.pointer_speed.clamp(40, 250) - 40) * 100 / 210,
+        s.window_glass.min(100),
+        s.blur.min(24) * 100 / 24,
+        (s.cursor_size.clamp(100, 300) - 100) / 2,
     ];
 }
 
@@ -767,11 +770,28 @@ fn page_appearance(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, act
         lay.note(c, &m);
     } else if st.pics.is_empty() {
         lay.note(c, "Photos you take with Camera, or JPEG/BMP files in home/Pictures, show up here.");
+    } else {
+        lay.note(c, "Built-in photos from Unsplash. Your own pictures in home/ appear after them.");
     }
 
     lay.heading(c, "Glass");
-    let r = lay.group(c, &[56])[0];
-    switch_row(st, c, r, "Reduce transparency", Some("Solid panels instead of frosted glass"), s, win::S_REDUCE_TRANSPARENCY, true, acts);
+    let rows = lay.group(c, &[56, 56, 56]);
+    switch_row(st, c, rows[0], "Reduce transparency", Some("Solid panels and windows instead of frosted glass"), s, win::S_REDUCE_TRANSPARENCY, true, acts);
+    let on = !s.reduce_transparency;
+    let col = if on { s.accent } else { rgb(180, 182, 190) };
+    for (k, (name, idx, key)) in [("Window glass", 4usize, win::S_WINDOW_GLASS), ("Blur strength", 5, win::S_BLUR)].iter().enumerate() {
+        let r = rows[k + 1];
+        c.text(name, r.x + 16, r.y + (r.h - gui::line_height(14)) / 2, 14, false, if on { theme::INK } else { theme::DIM });
+        let mut v = st.sl[*idx];
+        if st.ui.slider(c, 10 + k as u32, Rect::new(r.x + 150, r.y + r.h / 2 - 10, r.w - 210, 20), &mut v, col) && on {
+            st.sl[*idx] = v;
+            let val = if *key == win::S_BLUR { v * 24 / 100 } else { v };
+            acts.push(Act::Set(*key, val));
+        }
+        let shown = if *key == win::S_BLUR { format!("{} px", v * 24 / 100) } else { format!("{v}%") };
+        value(c, r, &shown);
+    }
+    lay.note(c, "Window glass lets the wallpaper show through app backgrounds.");
 }
 
 fn page_text(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
@@ -899,7 +919,54 @@ fn page_notifications(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, 
 }
 
 fn page_desktop(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
-    lay.heading(c, "Dock");
+    lay.heading(c, "Launcher");
+    let styles: [(&str, &str); 6] = [
+        ("Dock", "Floating, bottom"),
+        ("Edge Rail", "Left edge"),
+        ("Edge Rail", "Right edge"),
+        ("Dock", "Floating, top"),
+        ("Workbench", "Bottom strip"),
+        ("App Shelf", "One button"),
+    ];
+    let cols = if lay.w > 600 { 3 } else { 2 };
+    let rows_n = (styles.len() as i32 + cols - 1) / cols;
+    let g = lay.group(c, &[rows_n * 96 + 16])[0];
+    let cw = (g.w - 32 - (cols - 1) * 12) / cols;
+    for (i, (name, sub)) in styles.iter().enumerate() {
+        let (col, row) = (i as i32 % cols, i as i32 / cols);
+        let b = Rect::new(g.x + 16 + col * (cw + 12), g.y + 16 + row * 96, cw, 84);
+        let sel = s.launcher == i as u32;
+        c.round(b, 12, if sel { gui::blend(theme::CARD, s.accent, 110) } else if st.ui.hovered(b) { theme::HOVER } else { CONTENT_BG });
+        c.stroke(b, 12, if sel { s.accent } else { theme::BORDER });
+        // a tiny screen with the launcher drawn where it goes
+        let m = Rect::new(b.x + 12, b.y + 14, 72, 48);
+        c.round(m, 6, rgb(206, 214, 226));
+        let bar = match i {
+            1 => Rect::new(m.x, m.y + 8, 8, m.h - 16),
+            2 => Rect::new(m.x + m.w - 8, m.y + 8, 8, m.h - 16),
+            3 => Rect::new(m.x + 14, m.y + 4, m.w - 28, 7),
+            4 => Rect::new(m.x, m.y + m.h - 8, m.w, 8),
+            5 => Rect::new(m.x + 4, m.y + m.h - 12, 8, 8),
+            _ => Rect::new(m.x + 14, m.y + m.h - 11, m.w - 28, 7),
+        };
+        c.round(bar, 3, if sel { s.accent } else { rgb(90, 96, 110) });
+        c.text(name, b.x + 96, b.y + 22, 14, sel, theme::INK);
+        c.text(sub, b.x + 96, b.y + 44, 12, false, theme::DIM);
+        if st.ui.clicked(b) && !sel {
+            acts.push(Act::Set(win::S_LAUNCHER, i as u32));
+        }
+    }
+
+    lay.heading(c, "Opening windows");
+    let r = lay.group(c, &[60])[0];
+    label(c, r, "Animation", None);
+    let seg = Rect::new(r.x + r.w - 396, r.y + 14, 380, 32);
+    if let Some(i) = segmented(&mut st.ui, c, seg, &["Shape Morph", "Spatial Expansion", "Fluid Unfold"], s.open_anim.min(2) as usize) {
+        acts.push(Act::Set(win::S_OPEN_ANIM, i as u32));
+    }
+    lay.note(c, "The window's frame animates first; its content fades in at the end.");
+
+    lay.heading(c, "Dock size");
     let r = lay.group(c, &[60])[0];
     label(c, r, "Icon size", None);
     let seg = Rect::new(r.x + r.w - 276, r.y + 14, 260, 32);
@@ -922,6 +989,29 @@ fn page_desktop(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
     if small_button(&mut st.ui, c, r.x + r.w - 16, r.y + 13, "Edit widgets") {
         acts.push(Act::Set(win::S_EDIT_WIDGETS, 1));
     }
+
+    lay.heading(c, "Keyboard shortcuts");
+    let keys = [
+        ("Windows key", "Open or close the app launcher"),
+        ("Win + L", "Lock the screen"),
+        ("Win + D", "Show the desktop (minimize everything)"),
+        ("Win + E", "Files"),
+        ("Win + I", "Settings"),
+        ("Win + T", "Terminal"),
+        ("Win + M", "Task Manager"),
+        ("Win + A / Win + N", "Control Centre / notifications"),
+        ("Esc", "Close menus, panels and the launcher"),
+    ];
+    let heights: Vec<i32> = keys.iter().map(|_| 40).collect();
+    let rows = lay.group(c, &heights);
+    for (k, (a, b)) in keys.iter().enumerate() {
+        let r = rows[k];
+        let kw = gui::text_width(a, 13, true) + 18;
+        let kr = Rect::new(r.x + 16, r.y + 8, kw, 24);
+        c.round(kr, 6, SEG_BG);
+        c.text_centered(a, kr, 13, true, theme::INK);
+        c.text(b, r.x + 32 + kw.max(150), r.y + (r.h - gui::line_height(14)) / 2, 14, false, theme::SUBINK);
+    }
 }
 
 fn page_pointer(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {
@@ -935,6 +1025,16 @@ fn page_pointer(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: 
         acts.push(Act::Set(win::S_POINTER_SPEED, 40 + v * 210 / 100));
     }
     lay.note(c, "For mice and touchpads. Tablets and touch screens follow your finger exactly.");
+
+    lay.heading(c, "Pointer size");
+    let r = lay.group(c, &[56])[0];
+    let mut v = st.sl[6];
+    c.icon(Icon::Cursor, r.x + 16, r.y + 20, 16, theme::DIM);
+    c.icon(Icon::Cursor, r.x + r.w - 44, r.y + 12, 32, theme::DIM);
+    if st.ui.slider(c, 12, Rect::new(r.x + 50, r.y + r.h / 2 - 10, r.w - 110, 20), &mut v, s.accent) {
+        st.sl[6] = v;
+        acts.push(Act::Set(win::S_CURSOR_SIZE, 100 + v * 2));
+    }
 
     lay.heading(c, "Pointer style");
     let r = lay.group(c, &[150])[0];
@@ -1069,29 +1169,77 @@ fn page_apps(st: &mut St, c: &mut Canvas, lay: &mut Lay, _s: &Settings) {
 
 fn page_about(_st: &mut St, c: &mut Canvas, lay: &mut Lay, _s: &Settings) {
     let i = process::sys_info();
-    let ai = audio::info();
-    lay.heading(c, "System");
-    let vendor = core::str::from_utf8(&i.cpu_vendor).unwrap_or("?").trim_matches('\0').to_string();
-    let vendor = match vendor.as_str() {
-        "GenuineIntel" => String::from("Intel"),
-        "AuthenticAMD" => String::from("AMD"),
-        _ => vendor,
-    };
-    let disp = if i.display != 0 { format!("{} x {}", i.display >> 16, i.display & 0xffff) } else { String::from("Unknown") };
+    let hw: Vec<(String, String)> = process::hw_info().lines().filter_map(|l| l.split_once('=')).map(|(a, b)| (String::from(a), String::from(b))).collect();
+    let get = |k: &str| hw.iter().find(|(a, _)| a == k).map_or(String::new(), |(_, b)| b.clone());
+    let all = |k: &str| -> Vec<String> { hw.iter().filter(|(a, _)| a == k).map(|(_, b)| b.clone()).collect() };
     let up = i.uptime_ms / 1000;
+
+    // this computer
+    let model = format!("{} {}", get("vendor"), get("product"));
+    let model = model.trim().to_string();
+    let r = lay.group(c, &[96])[0];
+    c.round(Rect::new(r.x + 18, r.y + 18, 60, 60), 16, rgb(88, 104, 240));
+    c.icon(Icon::Desktop, r.x + 32, r.y + 32, 32, theme::WHITE);
+    c.text(if model.is_empty() { "This computer" } else { &model }, r.x + 96, r.y + 24, 18, true, theme::INK);
+    c.text(&format!("QuartzOS 0.5  -  ABI v{}  -  x86-64 UEFI", i.abi_version), r.x + 96, r.y + 52, 13, false, theme::DIM);
+
+    lay.heading(c, "Hardware");
+    let brand = get("cpu_brand");
+    let cpu = if brand.is_empty() { get("cpu") } else { brand };
+    let dimms = all("dimm");
+    let installed: u64 = dimms.iter().filter_map(|d| d.split('|').next()?.parse::<u64>().ok()).sum::<u64>() << 20;
+    let first: Vec<String> = dimms.first().map_or(Vec::new(), |d| d.split('|').map(String::from).collect());
+    let mem = if installed > 0 {
+        let ty = first.get(1).cloned().unwrap_or_default();
+        let sp = first.get(2).filter(|s| s.as_str() != "0").map_or(String::new(), |s| format!(" {s} MT/s"));
+        format!("{} {ty}{sp} ({} usable)", size_str(installed as usize), size_str(i.mem_total as usize))
+    } else {
+        format!("{} usable", size_str(i.mem_total as usize))
+    };
+    let gpu = all("gpu").first().map_or(String::from("-"), |g| {
+        let f: Vec<&str> = g.split('|').collect();
+        format!("{} ({})", f.first().copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))
+    });
+    let disks: Vec<String> = all("disk")
+        .iter()
+        .map(|d| {
+            let f: Vec<&str> = d.split('|').collect();
+            let b: usize = f.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            if b > 0 { format!("{} {}", f.get(1).copied().unwrap_or(""), size_str(b)) } else { String::from(f.get(1).copied().unwrap_or("")) }
+        })
+        .collect();
     let rows_v = [
-        ("Version", format!("QuartzOS 0.4 (ABI v{})", i.abi_version)),
-        ("Processor", format!("{vendor}, {} core{}", i.cores, if i.cores == 1 { "" } else { "s" })),
-        ("Memory", format!("{} total, {} free", size_str(i.mem_total as usize), size_str(i.mem_free as usize))),
-        ("Display", disp),
-        ("Sound", String::from(if ai.flags & 1 != 0 { "Intel High Definition Audio" } else { "None" })),
-        ("Uptime", format!("{}h {:02}m {:02}s", up / 3600, (up / 60) % 60, up % 60)),
-        ("Processes", format!("{}", i.process_count)),
-        ("Kernel heap", format!("{} of {}", size_str(i.kernel_heap_used as usize), size_str(i.kernel_heap_total as usize))),
+        ("Processor", format!("{cpu}  ({} logical)", i.cores)),
+        ("Memory", mem),
+        ("Graphics", gpu),
+        ("Display", get("display")),
+        ("Storage", if disks.is_empty() { String::from("-") } else { disks.join(", ") }),
+        ("Sound", get("audio")),
+        ("Camera", get("camera")),
+        ("Touch input", get("touch")),
+        ("Firmware", get("bios")),
     ];
     let heights: Vec<i32> = rows_v.iter().map(|_| 46).collect();
     let rows = lay.group(c, &heights);
     for (k, (a, b)) in rows_v.iter().enumerate() {
+        label(c, rows[k], a, None);
+        let v = gui::ellipsize(if b.is_empty() { "-" } else { b }, 14, false, rows[k].w - 180);
+        value(c, rows[k], &v);
+    }
+
+    lay.heading(c, "Software");
+    let soft = [
+        ("Version", format!("QuartzOS 0.5 (ABI v{})", i.abi_version)),
+        ("Kernel", String::from("QuartzOS kernel, Rust, preemptive SMP")),
+        ("Bootloader", String::from("QuartzOS UEFI loader")),
+        ("Uptime", format!("{}h {:02}m {:02}s", up / 3600, (up / 60) % 60, up % 60)),
+        ("Processes", format!("{}", i.process_count)),
+        ("Kernel heap", format!("{} of {}", size_str(i.kernel_heap_used as usize), size_str(i.kernel_heap_total as usize))),
+        ("Licence", String::from("Own code; fonts OFL, photos Unsplash")),
+    ];
+    let heights: Vec<i32> = soft.iter().map(|_| 46).collect();
+    let rows = lay.group(c, &heights);
+    for (k, (a, b)) in soft.iter().enumerate() {
         label(c, rows[k], a, None);
         value(c, rows[k], b);
     }
@@ -1115,12 +1263,16 @@ fn size_str(b: usize) -> String {
 /// Every picture under home/ (newest camera shots first, then by name).
 fn scan_pictures(st: &mut St) {
     st.scanned = true;
-    let mut pics: Vec<String> = fs::list()
+    let all = fs::list();
+    let mut pics: Vec<String> = all.iter().filter(|p| p.starts_with("wallpapers/") && imgcodec::is_image_name(p)).cloned().collect();
+    pics.sort();
+    let mut mine: Vec<String> = all
         .into_iter()
         .filter(|p| p.starts_with("home/") && !p.ends_with('/') && !p.starts_with("home/.config") && imgcodec::is_image_name(p))
         .collect();
-    pics.sort_by(|a, b| b.cmp(a));
-    pics.truncate(24);
+    mine.sort_by(|a, b| b.cmp(a));
+    mine.truncate(24);
+    pics.extend(mine);
     st.thumbs = pics.iter().map(|_| Thumb::Pending).collect();
     st.pics = pics;
 }

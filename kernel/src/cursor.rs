@@ -10,7 +10,24 @@ use alloc::vec::Vec;
 use crate::gfx::Rgb;
 use crate::icon::{self, Icon};
 
-pub const SIZE: usize = 30;
+/// Sprite side at 100 %.
+const BASE: usize = 30;
+
+static SCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(100);
+
+/// Pointer size in percent (100..300); rebuild the sprites afterwards.
+pub fn set_scale(pct: u32) {
+    SCALE.store(pct.clamp(100, 300) as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Current sprite side in pixels.
+pub fn size() -> usize {
+    BASE * SCALE.load(core::sync::atomic::Ordering::Relaxed) / 100
+}
+
+fn k() -> f32 {
+    SCALE.load(core::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
@@ -46,8 +63,9 @@ fn double_arrow(c: f32, s: f32) -> Vec<(f32, f32)> {
         (-4.5, 1.8),
         (-4.5, 5.0),
     ];
-    let m = SIZE as f32 / 2.0;
-    base.iter().map(|&(x, y)| (m + x * c - y * s, m + x * s + y * c)).collect()
+    let m = size() as f32 / 2.0;
+    let f = k();
+    base.iter().map(|&(x, y)| (m + (x * c - y * s) * f, m + (x * s + y * c) * f)).collect()
 }
 
 pub const THEME_NAMES: [&str; 3] = ["Midnight", "Snow", "Accent"];
@@ -76,9 +94,9 @@ fn inside_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
 
 /// 4x4-supersampled coverage of a polygon given in sprite pixels.
 fn poly_mask(pts: &[(f32, f32)]) -> Vec<u8> {
-    let mut m = vec![0u8; SIZE * SIZE];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    let mut m = vec![0u8; size() * size()];
+    for y in 0..size() {
+        for x in 0..size() {
             let mut hits = 0u32;
             for sy in 0..4 {
                 for sx in 0..4 {
@@ -89,38 +107,38 @@ fn poly_mask(pts: &[(f32, f32)]) -> Vec<u8> {
                     }
                 }
             }
-            m[y * SIZE + x] = (hits * 255 / 16) as u8;
+            m[y * size() + x] = (hits * 255 / 16) as u8;
         }
     }
     m
 }
 
 fn dilate(m: &[u8]) -> Vec<u8> {
-    let mut o = vec![0u8; SIZE * SIZE];
-    for y in 0..SIZE as i32 {
-        for x in 0..SIZE as i32 {
+    let mut o = vec![0u8; size() * size()];
+    for y in 0..size() as i32 {
+        for x in 0..size() as i32 {
             let mut v = 0u8;
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     let (xx, yy) = (x + dx, y + dy);
-                    if xx >= 0 && yy >= 0 && xx < SIZE as i32 && yy < SIZE as i32 {
+                    if xx >= 0 && yy >= 0 && xx < size() as i32 && yy < size() as i32 {
                         // diagonal neighbours count a little less: rounder outline
-                        let s = m[(yy * SIZE as i32 + xx) as usize];
+                        let s = m[(yy * size() as i32 + xx) as usize];
                         let s = if dx != 0 && dy != 0 { (s as u32 * 3 / 4) as u8 } else { s };
                         v = v.max(s);
                     }
                 }
             }
-            o[(y * SIZE as i32 + x) as usize] = v;
+            o[(y * size() as i32 + x) as usize] = v;
         }
     }
     o
 }
 
 fn blur(m: &[u8], r: i32) -> Vec<u8> {
-    let n = SIZE as i32;
+    let n = size() as i32;
     let pass = |src: &[u8], horiz: bool| -> Vec<u8> {
-        let mut o = vec![0u8; SIZE * SIZE];
+        let mut o = vec![0u8; size() * size()];
         for y in 0..n {
             for x in 0..n {
                 let mut sum = 0u32;
@@ -141,8 +159,8 @@ fn blur(m: &[u8], r: i32) -> Vec<u8> {
 fn compose(mask: &[u8], fill: Rgb, outline: Rgb) -> Vec<u8> {
     let ring = dilate(mask);
     let shadow = blur(&ring, 2);
-    let mut out = vec![0u8; SIZE * SIZE * 4];
-    let n = SIZE as i32;
+    let mut out = vec![0u8; size() * size() * 4];
+    let n = size() as i32;
     for y in 0..n {
         for x in 0..n {
             let i = (y * n + x) as usize;
@@ -181,7 +199,8 @@ fn colors(theme: u32, accent: Rgb) -> (Rgb, Rgb) {
 
 pub fn build(shape: Shape, theme: u32, accent: Rgb) -> Sprite {
     let (fill, outline) = colors(theme, accent);
-    let off = 3.0f32;
+    let off = 3.0f32 * k();
+    let f = k();
     match shape {
         Shape::Arrow => {
             let pts: Vec<(f32, f32)> = [
@@ -194,19 +213,20 @@ pub fn build(shape: Shape, theme: u32, accent: Rgb) -> Sprite {
                 (12.4, 12.2),
             ]
             .iter()
-            .map(|&(x, y)| (x + off, y + off))
+            .map(|&(x, y)| (x * f + off, y * f + off))
             .collect();
-            Sprite { rgba: compose(&poly_mask(&pts), fill, outline), hot: (3, 3) }
+            Sprite { rgba: compose(&poly_mask(&pts), fill, outline), hot: (off as i32, off as i32) }
         }
         Shape::Hand => {
-            let mut tmp = vec![0u8; SIZE * SIZE * 4];
-            icon::stamp_rgba(&mut tmp, SIZE, SIZE, Icon::Hand, 3, 3, 22, (255, 255, 255));
-            let mask: Vec<u8> = (0..SIZE * SIZE).map(|i| tmp[i * 4 + 3]).collect();
+            let mut tmp = vec![0u8; size() * size() * 4];
+            let o = (3.0 * f) as i32;
+            icon::stamp_rgba(&mut tmp, size(), size(), Icon::Hand, o, o, (22.0 * f) as i32, (255, 255, 255));
+            let mask: Vec<u8> = (0..size() * size()).map(|i| tmp[i * 4 + 3]).collect();
             // hotspot: the highest point of the pointing finger
-            let mut hot = (SIZE as i32 / 2, 3);
-            'find: for y in 0..SIZE {
-                for x in 0..SIZE {
-                    if mask[y * SIZE + x] > 128 {
+            let mut hot = (size() as i32 / 2, (3.0 * f) as i32);
+            'find: for y in 0..size() {
+                for x in 0..size() {
+                    if mask[y * size() + x] > 128 {
                         hot = (x as i32 + 1, y as i32);
                         break 'find;
                     }
@@ -222,23 +242,32 @@ pub fn build(shape: Shape, theme: u32, accent: Rgb) -> Sprite {
                 Shape::ResizeNwse => (D, D),
                 _ => (D, -D),
             };
-            let m = SIZE as i32 / 2;
+            let m = size() as i32 / 2;
             Sprite { rgba: compose(&poly_mask(&double_arrow(c, s)), fill, outline), hot: (m, m) }
         }
         Shape::Text => {
-            let mut mask = vec![0u8; SIZE * SIZE];
-            let cx = SIZE / 2;
-            let mut set = |x: usize, y: usize| mask[y * SIZE + x] = 255;
-            for y in 6..24 {
-                set(cx, y);
-            }
-            for x in cx - 3..=cx + 3 {
-                if x != cx {
-                    set(x, 5);
-                    set(x, 24);
+            let n = size();
+            let mut mask = vec![0u8; n * n];
+            let cx = n / 2;
+            let s = |v: f32| (v * f) as usize;
+            let t = (f as usize).max(1);
+            let mut set = |x: usize, y: usize| {
+                if x < n && y < n {
+                    mask[y * n + x] = 255;
+                }
+            };
+            for y in s(6.0)..s(24.0) {
+                for d in 0..t {
+                    set(cx + d, y);
                 }
             }
-            Sprite { rgba: compose(&mask, fill, outline), hot: (cx as i32, 15) }
+            for x in cx - s(3.0)..=cx + s(3.0) + t - 1 {
+                for d in 0..t {
+                    set(x, s(5.0) + d);
+                    set(x, s(24.0) + d);
+                }
+            }
+            Sprite { rgba: compose(&mask, fill, outline), hot: (cx as i32, s(15.0) as i32) }
         }
     }
 }

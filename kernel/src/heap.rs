@@ -25,6 +25,11 @@ const HEAP_MAX: usize = 512 * 1024 * 1024;
 
 static SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Has the heap been set up (can `alloc` be used)?
+pub fn ready() -> bool {
+    SIZE.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Heap size chosen at boot.
 pub fn size() -> usize {
     SIZE.load(core::sync::atomic::Ordering::Relaxed)
@@ -55,10 +60,11 @@ static ALLOCATOR: KernelHeap = KernelHeap(IrqMutex::new(Heap::empty()));
 /// so the heap grows with the screen: `screen_bytes` is width*height*4.
 /// It never takes more than half the free memory.
 pub fn init(screen_bytes: usize) {
-    let want = (24 * 1024 * 1024 + screen_bytes * 7).max(HEAP_MIN);
-    let half_free = pmm::free_frames() * 4096 / 2;
-    let size = want.min(HEAP_MAX).min(half_free.max(HEAP_MIN)) & !0xfff;
-    SIZE.store(size, core::sync::atomic::Ordering::Relaxed);
+    // the screen buffers, plus 1/32 of RAM for everything else (file data,
+    // the log, window lists), within [32 MiB, 512 MiB] and half of free RAM
+    let free = pmm::free_frames() * 4096;
+    let want = (24 * 1024 * 1024 + screen_bytes * 7 + free / 32).max(HEAP_MIN);
+    let size = want.min(HEAP_MAX).min((free / 2).max(HEAP_MIN)) & !0xfff;
     let flags = Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE;
     let pages = size / 4096;
     for i in 0..pages as u64 {
@@ -67,6 +73,7 @@ pub fn init(screen_bytes: usize) {
     }
     // SAFETY: the region is freshly mapped, writable, and used by nothing else.
     unsafe { ALLOCATOR.0.lock().init(HEAP_BASE as *mut u8, size) };
+    SIZE.store(size, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// (used, free) heap bytes.

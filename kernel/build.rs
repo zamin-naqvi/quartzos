@@ -16,7 +16,10 @@ const LOGO_SIZE: u32 = 240;
 const WALL_W: u32 = 1280;
 const WALL_H: u32 = 800;
 /// UI font pixel sizes to pre-rasterize. The kernel snaps to the nearest.
-const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28, 40, 64, 96];
+const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28, 40, 64];
+/// Clock display face (Urbanist) sizes: widgets and the lock screen.
+const CLOCK_SIZES: &[u32] = &[48, 72, 104, 150, 200];
+const CLOCK_CHARS: &str = "0123456789: APM";
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -229,7 +232,7 @@ fn embed_fonts(manifest_dir: &str) {
     for (weight_name, bold) in [("REGULAR", false), ("BOLD", true)] {
         let mut faces = String::new();
         for &px in FONT_SIZES {
-            let (meta, atlas, ascent, line) = rasterize_face(&inter, px, bold);
+            let (meta, atlas, ascent, line) = rasterize_face(&inter, px, bold, None);
             let meta_name = format!("font_{}_{}.meta", weight_name.to_lowercase(), px);
             let atlas_name = format!("font_{}_{}.atlas", weight_name.to_lowercase(), px);
             std::fs::write(out.join(&meta_name), &meta).unwrap();
@@ -245,6 +248,28 @@ fn embed_fonts(manifest_dir: &str) {
         writeln!(body, "pub static {weight_name}: &[FaceData] = &[\n{faces}];").unwrap();
     }
 
+    for (set, file) in [("CLOCK_LIGHT", "Urbanist-Light.ttf"), ("CLOCK_MEDIUM", "Urbanist-Medium.ttf")] {
+        let path = format!("{manifest_dir}/../assets/fonts/{file}");
+        println!("cargo:rerun-if-changed={path}");
+        let f = Font::from_bytes(std::fs::read(&path).expect("read Urbanist").as_slice(), FontSettings::default()).expect("parse Urbanist");
+        let mut faces = String::new();
+        for &px in CLOCK_SIZES {
+            let (meta, atlas, ascent, line) = rasterize_face(&f, px, false, Some(CLOCK_CHARS));
+            let mn = format!("clock_{}_{}.meta", set.to_lowercase(), px);
+            let an = format!("clock_{}_{}.atlas", set.to_lowercase(), px);
+            std::fs::write(out.join(&mn), &meta).unwrap();
+            std::fs::write(out.join(&an), &atlas).unwrap();
+            writeln!(
+                faces,
+                "    FaceData {{ px: {px}, ascent: {ascent}, line_height: {line}, \
+                 meta: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{mn}\")), \
+                 atlas: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{an}\")) }},"
+            )
+            .unwrap();
+        }
+        writeln!(body, "pub static {set}: &[FaceData] = &[\n{faces}];").unwrap();
+    }
+
     std::fs::write(out.join("font_gen.rs"), body).unwrap();
 }
 
@@ -252,7 +277,7 @@ fn embed_fonts(manifest_dir: &str) {
 ///
 /// Covers ASCII 0x20..=0x7E (95 glyphs). Each 14-byte meta record is:
 ///   off:u32 LE, w:u16, h:u16, adv:i16, xmin:i16, top:i16   (all LE)
-fn rasterize_face(font: &fontdue::Font, px: u32, bold: bool) -> (Vec<u8>, Vec<u8>, i32, i32) {
+fn rasterize_face(font: &fontdue::Font, px: u32, bold: bool, only: Option<&str>) -> (Vec<u8>, Vec<u8>, i32, i32) {
     let fpx = px as f32;
     let lm = font.horizontal_line_metrics(fpx).expect("line metrics");
     let ascent = lm.ascent;
@@ -264,6 +289,12 @@ fn rasterize_face(font: &fontdue::Font, px: u32, bold: bool) -> (Vec<u8>, Vec<u8
     for code in 0x20u8..=0x7E {
         let ch = code as char;
         let (m, mut bitmap) = font.rasterize(ch, fpx);
+        // faces limited to a few characters store empty glyphs for the rest
+        let (m, mut bitmap) = if only.is_some_and(|o| !o.contains(ch)) {
+            (fontdue::Metrics { width: 0, height: 0, ..m }, Vec::new())
+        } else {
+            (m, bitmap)
+        };
         if bold && m.width > 0 && m.height > 0 {
             bitmap = dilate_h(&bitmap, m.width, m.height);
         }

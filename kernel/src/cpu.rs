@@ -102,3 +102,22 @@ pub unsafe fn fxsave(st: *mut FpuState) {
 pub unsafe fn fxrstor(st: *const FpuState) {
     core::arch::asm!("fxrstor64 [{}]", in(reg) st, options(nostack, preserves_flags));
 }
+
+/// The processor's marketing name (CPUID 0x80000002..4), e.g.
+/// "11th Gen Intel(R) Core(TM) i7-1185G7 @ 3.00GHz".
+pub fn brand() -> alloc::string::String {
+    use core::arch::x86_64::__cpuid;
+    let max = __cpuid(0x8000_0000).eax;
+    if max < 0x8000_0004 {
+        return alloc::string::String::new();
+    }
+    let mut b = alloc::vec::Vec::with_capacity(48);
+    for leaf in 0x8000_0002u32..=0x8000_0004 {
+        let r = __cpuid(leaf);
+        for v in [r.eax, r.ebx, r.ecx, r.edx] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let s: alloc::string::String = b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+    s.trim().into()
+}

@@ -74,15 +74,44 @@ pub fn init() {
     COM1_PORT.lock().init();
 }
 
-/// Writes to COM1 and, during boot, the on-screen log.
+/// Writes to COM1, the kernel log buffer and, during boot, the screen.
 struct Tee<'a>(&'a mut SerialPort);
 
 impl Write for Tee<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let _ = self.0.write_str(s);
         crate::earlycon::write(s);
+        klog_push(s);
         Ok(())
     }
+}
+
+/// The kernel log (everything printed with `serial_println!`), kept so it
+/// can be read on machines without a serial port: the desktop saves it as
+/// `home/system.log`. Holds the first 192 KiB (boot and driver messages).
+static KLOG: IrqMutex<alloc::string::String> = IrqMutex::new(alloc::string::String::new());
+static KLOG_VER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const KLOG_MAX: usize = 192 * 1024;
+
+fn klog_push(s: &str) {
+    // the heap may not exist yet early in boot
+    if !crate::heap::ready() {
+        return;
+    }
+    if let Some(mut l) = KLOG.try_lock() {
+        if l.len() + s.len() <= KLOG_MAX {
+            l.push_str(s);
+            KLOG_VER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn klog_version() -> u64 {
+    KLOG_VER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn klog_text() -> alloc::string::String {
+    KLOG.lock().clone()
 }
 
 #[doc(hidden)]

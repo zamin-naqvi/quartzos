@@ -173,6 +173,13 @@ fn isqrt(n: i32) -> i32 {
     x
 }
 
+/// App background colours (`libquartz::gui::theme` BG, SIDEBAR, and the
+/// Settings page grey) that turn into window glass, as 0x00RRGGBB.
+/// Blur radius for the frosted layer (Settings > Appearance > Blur).
+pub static BLUR_RADIUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(9);
+
+pub const GLASS_KEYS: [u32; 4] = [0xFAFAFC, 0xF3F4F7, 0xF7F7F9, 0xECEDF1];
+
 /// Blend two packed pixels: `w` = 0..=256 parts of `b` (per byte lane, so
 /// the channel order doesn't matter).
 #[inline]
@@ -685,7 +692,10 @@ impl Canvas {
         }
         let bg: Vec<u32> = cover.iter().map(|&c| self.pack(c)).collect();
         let mut blurred = cover;
-        blur_vec(&mut blurred, w, h, 9, 2);
+        let radius = BLUR_RADIUS.load(core::sync::atomic::Ordering::Relaxed) as i32;
+        if radius > 0 {
+            blur_vec(&mut blurred, w, h, radius, 3);
+        }
         let blur: Vec<u32> = blurred.iter().map(|&c| self.pack(c)).collect();
         (bg, blur)
     }
@@ -753,6 +763,11 @@ impl Canvas {
             let (d, s) = (y as usize * w, (y - dy) as usize * w);
             self.buf[d..d + w].copy_from_slice(&buf[s..s + w]);
         }
+    }
+
+    /// A copy of the backbuffer (to cache a composed layer).
+    pub fn snapshot(&self) -> Vec<u32> {
+        self.buf.clone()
     }
 
     /// Copy a precomputed full-screen packed layer into the backbuffer.
@@ -844,7 +859,9 @@ impl Canvas {
     /// 0x00RRGGBB, row-major, spread over 4 KiB `frames`) into the rect
     /// (x, y, w, h), scaling nearest-neighbour if the sizes differ (window
     /// animations). The bottom `radius` rows are clipped to rounded corners.
-    pub fn blit_shm(&mut self, x: i32, y: i32, w: i32, h: i32, frames: &[u64], bw: u32, bh: u32, radius: i32) {
+    /// With `glass` = (blurred wallpaper, opacity 0..=256), pixels in the
+    /// app's background colours ([`GLASS_KEYS`]) show the blur through them.
+    pub fn blit_shm(&mut self, x: i32, y: i32, w: i32, h: i32, frames: &[u64], bw: u32, bh: u32, radius: i32, glass: Option<(&[u32], u32)>, fade: u32) {
         if w <= 0 || h <= 0 || bw == 0 || bh == 0 {
             return;
         }
@@ -882,11 +899,14 @@ impl Canvas {
                 }
                 let sx = (i as u64 * bw as u64 / w as u64) as usize;
                 let v = read(sy * bw as usize + sx) & 0x00ff_ffff;
-                self.buf[row + px as usize] = if native {
-                    v
-                } else {
-                    self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+                let p = if native { v } else { self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8)) };
+                let out = match glass {
+                    // the app's plain background colours become frosted glass
+                    Some((blur, a)) if GLASS_KEYS.contains(&v) => lerp_px(blur[row + px as usize], p, a),
+                    _ => p,
                 };
+                let d = &mut self.buf[row + px as usize];
+                *d = if fade >= 256 { out } else { lerp_px(*d, out, fade) };
             }
         }
     }

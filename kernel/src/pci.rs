@@ -46,7 +46,96 @@ pub fn write32(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
     }
 }
 
+/// Next free address for BARs we assign ourselves (0 = not set up yet).
+static NEXT_BAR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl Device {
+    /// Put the function in power state D0 (from D3hot). Leaving D3 resets
+    /// functions without No_Soft_Reset, so BAR 0/1 and the command register
+    /// are saved and restored around it. Returns the previous state.
+    pub fn wake_d0(&self) -> u32 {
+        if (self.read32(0x04) >> 16) & 0x10 == 0 {
+            return 0;
+        }
+        let (cmd, b0, b1) = (self.read32(0x04) & 0xffff, self.read32(0x10), self.read32(0x14));
+        let mut cap = (self.read32(0x34) & 0xfc) as u8;
+        for _ in 0..48 {
+            if cap == 0 {
+                break;
+            }
+            let hdr = self.read32(cap);
+            if hdr & 0xff == 0x01 {
+                let pmcsr = self.read32(cap + 4);
+                let was = pmcsr & 3;
+                if was != 0 {
+                    self.write32(cap + 4, pmcsr & !3);
+                    crate::apic::delay_ms(20);
+                    if self.read32(0x10) != b0 || self.read32(0x14) != b1 {
+                        self.write32(0x10, b0);
+                        self.write32(0x14, b1);
+                    }
+                    self.write32(0x04, cmd);
+                }
+                return was;
+            }
+            cap = ((hdr >> 8) & 0xfc) as u8;
+        }
+        0
+    }
+    /// Give an unassigned 64-bit memory BAR 0 an address, the way Windows does:
+    /// top-down from the top of the CPU's physical address space, where the
+    /// PCI root bridge's 64-bit window ends on Intel client platforms. Skips
+    /// anything another device's BAR already uses.
+    pub fn assign_bar64(&self) -> Option<u64> {
+            let d = self;
+        use core::sync::atomic::Ordering::Relaxed;
+        let lo = d.read32(0x10);
+        if lo & 1 != 0 || (lo >> 1) & 3 != 2 {
+            return None; // only 64-bit memory BARs
+        }
+        // size it with memory decoding off
+        let cmd = d.read32(0x04) & 0xffff;
+        d.write32(0x04, cmd & !0x2);
+        let hi = d.read32(0x14);
+        d.write32(0x10, 0xffff_ffff);
+        d.write32(0x14, 0xffff_ffff);
+        let mask = (d.read32(0x14) as u64) << 32 | (d.read32(0x10) & !0xf) as u64;
+        d.write32(0x10, lo);
+        d.write32(0x14, hi);
+        if mask == 0 {
+            d.write32(0x04, cmd);
+            return None;
+        }
+        let size = (!mask).wrapping_add(1).max(0x1000);
+        if size > 0x10_0000 {
+            d.write32(0x04, cmd);
+            return None;
+        }
+        if NEXT_BAR.load(Relaxed) == 0 {
+            let bits = (unsafe { core::arch::x86_64::__cpuid(0x8000_0008) }.eax & 0xff).clamp(36, 46);
+            NEXT_BAR.store((1u64 << bits) - 0x20_0000, Relaxed);
+        }
+        // addresses other devices already decode
+        let mut used: Vec<u64> = Vec::new();
+        for o in devices() {
+            for n in 0..6 {
+                if let Some(b) = o.bar_mem(n) {
+                    used.push(b);
+                }
+            }
+        }
+        let mut addr = NEXT_BAR.load(Relaxed).div_ceil(size) * size;
+        while used.iter().any(|&u| u >= addr && u < addr + size) {
+            addr += size;
+        }
+        NEXT_BAR.store(addr + size, Relaxed);
+        d.write32(0x10, (lo & 0xf) | addr as u32);
+        d.write32(0x14, (addr >> 32) as u32);
+        d.write32(0x04, cmd | 0x2 | 0x4);
+        let got = d.bar_mem(0)?;
+        (got == addr).then_some(addr)
+    }
+
     pub fn read32(&self, off: u8) -> u32 {
         read32(self.bus, self.dev, self.func, off)
     }
@@ -96,13 +185,40 @@ fn probe(bus: u8, dev: u8, func: u8) -> Option<Device> {
     })
 }
 
-fn kind(d: &Device) -> &'static str {
+/// A PCI vendor's name, for the few vendors a PC usually has.
+pub fn vendor_name(v: u16) -> &'static str {
+    match v {
+        0x8086 => "Intel",
+        0x1002 | 0x1022 => "AMD",
+        0x10de => "NVIDIA",
+        0x144d => "Samsung",
+        0x15b7 => "SanDisk / WD",
+        0x1c5c => "SK hynix",
+        0x1987 => "Phison",
+        0x10ec => "Realtek",
+        0x14e4 => "Broadcom",
+        0x168c | 0x17cb => "Qualcomm",
+        0x1234 => "QEMU",
+        0x1af4 => "Red Hat (virtio)",
+        0x80ee => "VirtualBox",
+        0x15ad => "VMware",
+        _ => "Unknown vendor",
+    }
+}
+
+pub fn kind(d: &Device) -> &'static str {
     match (d.class, d.subclass, d.prog_if) {
         (0x01, 0x06, 0x01) => "SATA controller (AHCI)",
         (0x01, 0x01, _) => "IDE controller",
         (0x01, 0x08, 0x02) => "NVMe controller",
         (0x01, _, _) => "storage controller",
+        (0x02, 0x80, _) => "wireless network controller",
         (0x02, _, _) => "network controller",
+        (0x03, 0x00, _) => "VGA display controller",
+        (0x04, 0x01, _) => "audio DSP (Smart Sound)",
+        (0x04, 0x03, _) => "HD Audio controller",
+        (0x0c, 0x80, _) => "serial bus (I2C/SPI/UART)",
+        (0x11, _, _) => "signal processing (thermal)",
         (0x03, _, _) => "display controller",
         (0x04, _, _) => "multimedia controller",
         (0x06, 0x00, _) => "host bridge",

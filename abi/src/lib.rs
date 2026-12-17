@@ -82,6 +82,10 @@ pub mod nr {
     /// restart (`POWER_RESTART`). Returns `Error` only if powering off
     /// failed. (v3)
     pub const POWER: u64 = 19;
+    /// `HW_INFO(buf, len)`: hardware report as UTF-8 `key=value` lines
+    /// (computer, CPU and per-core load, memory modules, GPU, disks, PCI,
+    /// drivers). Returns the full length; copies at most `len` bytes.
+    pub const HW_INFO: u64 = 20;
     /// `(ptr, count) -> taken` — queue `count` interleaved stereo `i16`
     /// samples (48 kHz) for playback; takes fewer when 0.5 s is already
     /// queued for this process. (v3)
@@ -186,7 +190,8 @@ pub const HOME_CAPACITY: usize = 64 * 1024 * 1024;
 /// * `SETTINGS {accent: u32 (0xRRGGBB), animations: u32, transitions: u32,
 ///   cursor_theme: u32, brightness: u32 (30..100), volume: u32, wallpaper: u32,
 ///   text_size, bold_text, dnd, banners, night, night_warmth, dock_size,
-///   clock_24h, auto_lock, reduce_transparency, pointer_speed, mute}` (all `u32`;
+///   clock_24h, auto_lock, reduce_transparency, pointer_speed, mute, window_glass, blur, cursor_size,
+///   launcher, open_anim}` (all `u32`;
 ///   see [`win::Settings`]). Readers accept the older 8-word form.
 pub mod win {
     pub const PORT: &str = "quartz.window";
@@ -261,6 +266,17 @@ pub mod win {
     pub const S_POINTER_SPEED: u32 = 18;
     /// Output muted.
     pub const S_MUTE: u32 = 19;
+    /// Window glass: how see-through app window backgrounds are, 0..100.
+    pub const S_WINDOW_GLASS: u32 = 20;
+    /// Blur strength of glass and panels (blur radius in px, 0..24).
+    pub const S_BLUR: u32 = 21;
+    /// Pointer size in percent (100..300).
+    pub const S_CURSOR_SIZE: u32 = 22;
+    /// Launcher: 0 dock (bottom), 1 edge rail (left), 2 edge rail (right),
+    /// 3 dock (top), 4 workbench (bottom strip), 5 app shelf (button).
+    pub const S_LAUNCHER: u32 = 23;
+    /// Window open animation: 0 shape morph, 1 spatial expansion, 2 fluid unfold.
+    pub const S_OPEN_ANIM: u32 = 24;
     /// Not a setting: lock the screen now.
     pub const S_LOCK_NOW: u32 = 100;
     /// Not a setting: open the desktop's widget editor.
@@ -295,6 +311,11 @@ pub mod win {
         pub reduce_transparency: bool,
         pub pointer_speed: u32,
         pub mute: bool,
+        pub window_glass: u32,
+        pub blur: u32,
+        pub cursor_size: u32,
+        pub launcher: u32,
+        pub open_anim: u32,
     }
 
     impl Default for Settings {
@@ -319,12 +340,17 @@ pub mod win {
                 reduce_transparency: false,
                 pointer_speed: 100,
                 mute: false,
+                window_glass: 35,
+                blur: 12,
+                cursor_size: 100,
+                launcher: 0,
+                open_anim: 0,
             }
         }
     }
 
     /// Size of an encoded `SETTINGS` message.
-    pub const SETTINGS_LEN: usize = 20 * 4;
+    pub const SETTINGS_LEN: usize = 25 * 4;
 
     impl Settings {
         pub fn encode(&self) -> [u8; SETTINGS_LEN] {
@@ -350,6 +376,11 @@ pub mod win {
                 self.reduce_transparency as u32,
                 self.pointer_speed,
                 self.mute as u32,
+                self.window_glass,
+                self.blur,
+                self.cursor_size,
+                self.launcher,
+                self.open_anim,
             ];
             for (i, x) in v.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -385,6 +416,11 @@ pub mod win {
                 reduce_transparency: o(17, 0) != 0,
                 pointer_speed: o(18, d.pointer_speed),
                 mute: o(19, 0) != 0,
+                window_glass: o(20, d.window_glass),
+                blur: o(21, d.blur),
+                cursor_size: o(22, d.cursor_size),
+                launcher: o(23, d.launcher),
+                open_anim: o(24, d.open_anim),
             })
         }
     }

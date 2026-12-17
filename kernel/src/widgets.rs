@@ -153,13 +153,9 @@ fn dial_fine(pos: i32, div: i32) -> (i32, i32) {
     (ax + (bx - ax) * f / div, ay + (by - ay) * f / div)
 }
 
-/// Thick line as a row of discs (no floating point).
+/// Anti-aliased line, `r` px half-width, round caps.
 fn thick(cv: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: i32, c: Rgb) {
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let n = (dx.abs().max(dy.abs()) / r.max(1)).max(1) * 2;
-    for k in 0..=n {
-        cv.fill_circle(x0 + dx * k / n, y0 + dy * k / n, r, c);
-    }
+    cv.aa_line16(x0 * 16 + 8, y0 * 16 + 8, x1 * 16 + 8, y1 * 16 + 8, (r * 2).max(1) * 13, c, 255);
 }
 
 // ----------------------------------------------------------------- dates
@@ -506,7 +502,8 @@ fn draw_clock(cv: &mut Canvas, w: &Widget, t: &rtc::DateTime, accent: Rgb) {
         face(cv, x + 92, y + hh / 2, 64);
         let tx = x + 180;
         let time = format!("{:02}:{:02}", t.hour, t.min);
-        font::draw(cv, &time, tx, y + 34, INK, 64, true);
+        let top = font::clock_digit_top(72, false);
+        font::draw_clock(cv, &time, tx, y + 40 - top, INK, 72, false);
         let wd = WDAY.get(t.wday as usize % 7).copied().unwrap_or("");
         font::draw(cv, wd, tx + 2, y + 108, accent, 16, true);
         let mo = MONTHS.get((t.month as usize).saturating_sub(1).min(11)).copied().unwrap_or("");

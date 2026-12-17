@@ -115,6 +115,7 @@ fn main() -> Status {
     let memmap_capacity = (MEMMAP_PAGES * 4096) / core::mem::size_of::<MemoryRegion>();
 
     let rsdp = find_rsdp();
+    let smbios = find_smbios();
     bprintln!("rsdp at {rsdp:#018x}; stack_top {stack_top:#x}; exiting boot services");
     say("QuartzOS loader: starting the kernel");
 
@@ -151,6 +152,7 @@ fn main() -> Status {
         rsdp_addr: rsdp,
         kernel_phys_base: prep.kernel_phys_base,
         kernel_virt_base: prep.kernel_virt_base,
+        smbios_addr: smbios,
     };
 
     // The kernel reads BootInfo through the HHDM window.
@@ -261,6 +263,25 @@ fn find_rsdp() -> u64 {
         acpi2
     } else {
         acpi1
+    }
+}
+
+/// The SMBIOS entry point (hardware inventory: RAM sticks, CPU, model).
+fn find_smbios() -> u64 {
+    let (mut v2, mut v3) = (0u64, 0u64);
+    uefi::system::with_config_table(|entries| {
+        for e in entries {
+            if e.guid == ConfigTableEntry::SMBIOS3_GUID {
+                v3 = e.address as u64;
+            } else if e.guid == ConfigTableEntry::SMBIOS_GUID {
+                v2 = e.address as u64;
+            }
+        }
+    });
+    if v3 != 0 {
+        v3
+    } else {
+        v2
     }
 }
 

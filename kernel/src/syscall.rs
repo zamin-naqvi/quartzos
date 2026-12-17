@@ -375,6 +375,15 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             Ok(0)
         }
         nr::KILL => process::kill(sched::current_pid(), a[0]).map(|_| 0),
+        nr::HW_INFO => {
+            let text = crate::hwinfo::report();
+            let b = text.as_bytes();
+            let n = (a[1] as usize).min(b.len());
+            if n > 0 {
+                copy_out(a[0], &b[..n])?;
+            }
+            Ok(b.len() as u64)
+        }
         nr::PROC_LIST => {
             let cap = (a[1] as usize).min(256);
             let list = process::list();

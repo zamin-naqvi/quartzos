@@ -29,6 +29,8 @@ pub struct Keyboard {
     caps: bool,
     /// Key being held for repeat: (usage, next repeat time).
     repeat: Option<(u8, u64)>,
+    /// The GUI key was combined with another key since it went down.
+    gui_used: bool,
 }
 
 /// Console-protocol bytes for one key usage (empty if it produces none).
@@ -96,7 +98,29 @@ impl Keyboard {
         if r[2..8].iter().all(|&k| k == 0x01) {
             return;
         }
+        // GUI (Windows) keys: tap alone = launcher; with a letter = shortcut
+        let gui = r[0] & 0x88 != 0;
+        let had_gui = self.mods & 0x88 != 0;
+        let keys_now = r[2..8].iter().any(|&k| k >= 4);
+        if gui && keys_now {
+            self.gui_used = true;
+        }
+        if had_gui && !gui && !self.gui_used {
+            kbd::super_tap();
+        }
+        if !had_gui && gui {
+            self.gui_used = false;
+        }
         self.mods = r[0];
+        if gui {
+            for &k in &r[2..8] {
+                if (4..=29).contains(&k) && !self.prev.contains(&k) {
+                    kbd::super_shortcut(b'a' + (k - 4));
+                }
+            }
+            self.prev.copy_from_slice(&r[2..8]);
+            return;
+        }
         let shift = self.mods & MOD_SHIFT != 0;
         let ctrl = self.mods & MOD_CTRL != 0;
         let mut out = Vec::new();

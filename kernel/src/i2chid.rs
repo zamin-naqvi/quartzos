@@ -245,7 +245,7 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
         Some(b) => b,
         None => {
             // The firmware left it unassigned (Windows assigns it itself).
-            match assign_bar(d) {
+            match d.assign_bar64() {
                 Some(b) => {
                     ilog!("i2c : {name}: firmware gave no BAR (was D{}); assigned {:#x}", pm_before, b);
                     b
@@ -284,67 +284,11 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
 }
 
 
-/// Next free address for BARs we assign ourselves (0 = not set up yet).
 /// Intel PCH I2C controllers live at devices 0x15 (I2C0-3), 0x19 (I2C4-5)
 /// and 0x10 (I2C6-7). Other serial-bus functions (0x1f.5 is the BIOS SPI
 /// flash controller) must never be touched.
 fn is_i2c_slot(d: &pci::Device) -> bool {
     d.vendor == 0x8086 && d.bus == 0 && matches!(d.dev, 0x10 | 0x15 | 0x19)
-}
-
-static NEXT_BAR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Give an unassigned 64-bit memory BAR 0 an address, the way Windows does:
-/// top-down from the top of the CPU's physical address space, where the
-/// PCI root bridge's 64-bit window ends on Intel client platforms. Skips
-/// anything another device's BAR already uses.
-fn assign_bar(d: &pci::Device) -> Option<u64> {
-    use core::sync::atomic::Ordering::Relaxed;
-    let lo = d.read32(0x10);
-    if lo & 1 != 0 || (lo >> 1) & 3 != 2 {
-        return None; // only 64-bit memory BARs
-    }
-    // size it with memory decoding off
-    let cmd = d.read32(0x04) & 0xffff;
-    d.write32(0x04, cmd & !0x2);
-    let hi = d.read32(0x14);
-    d.write32(0x10, 0xffff_ffff);
-    d.write32(0x14, 0xffff_ffff);
-    let mask = (d.read32(0x14) as u64) << 32 | (d.read32(0x10) & !0xf) as u64;
-    d.write32(0x10, lo);
-    d.write32(0x14, hi);
-    if mask == 0 {
-        d.write32(0x04, cmd);
-        return None;
-    }
-    let size = (!mask).wrapping_add(1).max(0x1000);
-    if size > 0x10_0000 {
-        d.write32(0x04, cmd);
-        return None;
-    }
-    if NEXT_BAR.load(Relaxed) == 0 {
-        let bits = (unsafe { core::arch::x86_64::__cpuid(0x8000_0008) }.eax & 0xff).clamp(36, 46);
-        NEXT_BAR.store((1u64 << bits) - 0x20_0000, Relaxed);
-    }
-    // addresses other devices already decode
-    let mut used: Vec<u64> = Vec::new();
-    for o in pci::devices() {
-        for n in 0..6 {
-            if let Some(b) = o.bar_mem(n) {
-                used.push(b);
-            }
-        }
-    }
-    let mut addr = NEXT_BAR.load(Relaxed).div_ceil(size) * size;
-    while used.iter().any(|&u| u >= addr && u < addr + size) {
-        addr += size;
-    }
-    NEXT_BAR.store(addr + size, Relaxed);
-    d.write32(0x10, (lo & 0xf) | addr as u32);
-    d.write32(0x14, (addr >> 32) as u32);
-    d.write32(0x04, cmd | 0x2 | 0x4);
-    let got = d.bar_mem(0)?;
-    (got == addr).then_some(addr)
 }
 
 fn le16(b: &[u8], o: usize) -> u16 {

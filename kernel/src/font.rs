@@ -87,7 +87,10 @@ pub fn set_prefs(step: i32, bold: bool) {
 
 /// Draw `s` with its top-left at (`x`, `y`). Returns the pen x after the string.
 pub fn draw(cv: &mut Canvas, s: &str, x: i32, y: i32, color: Rgb, size: i32, bold: bool) -> i32 {
-    let f = face(size, bold);
+    draw_face(cv, face(size, bold), s, x, y, color)
+}
+
+fn draw_face(cv: &mut Canvas, f: &FaceData, s: &str, x: i32, y: i32, color: Rgb) -> i32 {
     let mut pen = x;
     for ch in s.chars() {
         if let Some(g) = f.glyph(ch) {
@@ -130,7 +133,10 @@ pub fn draw_centered(cv: &mut Canvas, s: &str, x: i32, y: i32, w: i32, color: Rg
 
 /// Width in pixels of `s` at `size`.
 pub fn measure(s: &str, size: i32, bold: bool) -> i32 {
-    let f = face(size, bold);
+    measure_face(face(size, bold), s)
+}
+
+fn measure_face(f: &FaceData, s: &str) -> i32 {
     let mut pen = 0;
     for ch in s.chars() {
         if let Some(g) = f.glyph(ch) {
@@ -143,4 +149,37 @@ pub fn measure(s: &str, size: i32, bold: bool) -> i32 {
 /// Recommended line height at `size`.
 pub fn line_height(size: i32, bold: bool) -> i32 {
     face(size, bold).line_height
+}
+
+/// The clock face (Urbanist; digits, ':' and AM/PM only), nearest baked size.
+fn clock_face(size: i32, light: bool) -> &'static FaceData {
+    let set: &[FaceData] = if light { CLOCK_LIGHT } else { CLOCK_MEDIUM };
+    let mut best = &set[0];
+    for f in set {
+        if (f.px - size).abs() < (best.px - size).abs() {
+            best = f;
+        }
+    }
+    best
+}
+
+/// Draw clock digits in the display face (lock screen, widgets).
+pub fn draw_clock(cv: &mut Canvas, s: &str, x: i32, y: i32, color: Rgb, size: i32, light: bool) -> i32 {
+    draw_face(cv, clock_face(size, light), s, x, y, color)
+}
+
+pub fn measure_clock(s: &str, size: i32, light: bool) -> i32 {
+    measure_face(clock_face(size, light), s)
+}
+
+/// Height of a digit (cap height) in the clock face, for vertical centring.
+pub fn clock_digit_height(size: i32, light: bool) -> i32 {
+    let f = clock_face(size, light);
+    f.glyph('0').map_or(size, |g| g.h as i32)
+}
+
+/// Offset from the draw y to the top of a digit in the clock face.
+pub fn clock_digit_top(size: i32, light: bool) -> i32 {
+    let f = clock_face(size, light);
+    f.glyph('0').map_or(0, |g| g.top)
 }
