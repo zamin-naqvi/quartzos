@@ -87,6 +87,9 @@ interrupts, and all cores come online.
 - ✅ Real-PC boot fixes: on-screen boot log (and panics) before the splash,
   PIT calibration with a timeout and a CPUID TSC fallback, x2APIC mode,
   RAM above 4 GiB mapped, heap sized to the screen.
+- ✅ HiDPI: the UI is laid out for ~800 logical rows and scaled up (1.25x,
+  1.5x or 2x, bilinear) on bigger screens, e.g. 1920x1200 shows the 1280x800
+  layout at 1.5x.
 - ✅ I2C touch input (polled): Intel LPSS DesignWare I2C + HID over I2C;
   Precision Touchpads in multi-touch mode with tap, two-finger tap, two-finger
   scroll, click and drag; touch screens and pens. Probes the usual addresses

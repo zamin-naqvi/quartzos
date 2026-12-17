@@ -428,6 +428,7 @@ struct Shell {
     ilog_saved: u64,
     ilog_at: u64,
     ps2_reported: bool,
+    ps2_packets: u64,
     bg: Vec<u32>,
     blur: Vec<u32>,
     dirty: bool,
@@ -625,6 +626,7 @@ impl Shell {
             ilog_saved: 0,
             ilog_at: 0,
             ps2_reported: false,
+            ps2_packets: 0,
             bg: Vec::new(),
             blur: Vec::new(),
             dirty: true,
@@ -1636,6 +1638,10 @@ impl Shell {
         for (t, b) in crate::inputlog::take_notices() {
             self.notify(&t, &b);
             self.dirty = true;
+        }
+        if self.ps2_packets == 0 && mouse::packets() > 0 {
+            self.ps2_packets = mouse::packets();
+            crate::ilog!("ps/2: the TrackPoint / PS/2 mouse is sending movement");
         }
         if !self.ps2_reported && now > 12_000 {
             self.ps2_reported = true;

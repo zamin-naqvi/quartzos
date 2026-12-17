@@ -211,6 +211,12 @@ impl Bus {
 
 /// Wake an LPSS function and return its DesignWare I2C master, if it is one.
 fn open_controller(d: &pci::Device) -> Option<Bus> {
+    let name = alloc::format!("{:02x}:{:02x}.{}", d.bus, d.dev, d.func);
+    // Leaving D3 resets a function without No_Soft_Reset: its BARs and
+    // command register go back to zero. Save them first, restore after.
+    let saved_cmd = d.read32(0x04) & 0xffff;
+    let (bar_lo, bar_hi) = (d.read32(0x10), d.read32(0x14));
+    let mut pm_before = 0xff;
     // PCI power management: go to D0.
     if (d.read32(0x04) >> 16) & 0x10 != 0 {
         let mut cap = (d.read32(0x34) & 0xfc) as u8;
@@ -219,9 +225,10 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
             let hdr = d.read32(cap);
             if hdr & 0xff == 0x01 {
                 let pmcsr = d.read32(cap + 4);
+                pm_before = pmcsr & 3;
                 if pmcsr & 3 != 0 {
                     d.write32(cap + 4, pmcsr & !3);
-                    apic::delay_ms(10);
+                    apic::delay_ms(20);
                 }
                 break;
             }
@@ -229,16 +236,27 @@ fn open_controller(d: &pci::Device) -> Option<Bus> {
             guard += 1;
         }
     }
-    let bar = d.bar_mem(0)?;
+    if d.read32(0x10) != bar_lo || d.read32(0x14) != bar_hi {
+        d.write32(0x10, bar_lo);
+        d.write32(0x14, bar_hi);
+    }
+    d.write32(0x04, saved_cmd);
+    let Some(bar) = d.bar_mem(0) else {
+        ilog!("i2c : {name}: no memory BAR (lo {:#x} hi {:#x}, power D{})", bar_lo, bar_hi, pm_before);
+        return None;
+    };
     d.enable_mmio_dma();
     let base = vmm::map_mmio(bar, 0x1000);
-    if r32(base + IC_COMP_TYPE) != DW_I2C_TYPE {
+    let mut ty = r32(base + IC_COMP_TYPE);
+    if ty != DW_I2C_TYPE {
         // maybe held in LPSS reset: release it and look again
         w32(base + LPSS_RESETS, 0x7);
-        apic::delay_ms(2);
-        if r32(base + IC_COMP_TYPE) != DW_I2C_TYPE {
-            return None;
-        }
+        apic::delay_ms(5);
+        ty = r32(base + IC_COMP_TYPE);
+    }
+    ilog!("i2c : {name}: BAR {:#x}, was D{}, resets {:#x}, component {:#010x}", bar, pm_before, r32(base + LPSS_RESETS), ty);
+    if ty != DW_I2C_TYPE {
+        return None;
     }
     w32(base + LPSS_RESETS, 0x7);
     w32(base + LPSS_REMAP_LO, bar as u32);

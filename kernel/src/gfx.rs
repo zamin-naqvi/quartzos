@@ -25,6 +25,13 @@ pub struct Canvas {
     bs: u32,
     fb_addr: u64,
     fb_stride: usize, // u32 per scanline
+    /// Screen size; `w`/`h` are the (smaller) logical size when scaled.
+    pw: usize,
+    ph: usize,
+    /// Per screen column/row: (first logical pixel, weight of the next).
+    /// Empty when not scaled.
+    xs: Vec<(u32, u32)>,
+    ys: Vec<(u32, u32)>,
 }
 
 #[inline]
@@ -166,10 +173,44 @@ fn isqrt(n: i32) -> i32 {
     x
 }
 
+/// Blend two packed pixels: `w` = 0..=256 parts of `b` (per byte lane, so
+/// the channel order doesn't matter).
+#[inline]
+fn lerp_px(a: u32, b: u32, w: u32) -> u32 {
+    let iw = 256 - w;
+    let rb = (((a & 0x00ff_00ff) * iw + (b & 0x00ff_00ff) * w) >> 8) & 0x00ff_00ff;
+    let g = (((a >> 8) & 0x00ff_00ff) * iw + ((b >> 8) & 0x00ff_00ff) * w) & 0xff00_ff00;
+    rb | g
+}
+
+/// UI scale (in 1/1000) for a screen: about 800 logical rows, so a
+/// 1920x1200 laptop shows the same layout as a 1280x800 one, just sharper.
+fn ui_scale(pw: usize, ph: usize) -> u32 {
+    let want = (ph as u32 * 1000 / 800).min(pw as u32 * 1000 / 1280);
+    let mut s = 1000;
+    for c in [1250u32, 1500, 2000] {
+        if c <= want + 60 {
+            s = c;
+        }
+    }
+    s
+}
+
 impl Canvas {
     pub fn new(fb: &Framebuffer) -> Self {
-        let w = fb.width as usize;
-        let h = fb.height as usize;
+        let (pw, ph) = (fb.width as usize, fb.height as usize);
+        let s = ui_scale(pw, ph) as usize;
+        let (w, h) = (pw * 1000 / s, ph * 1000 / s);
+        // where each screen pixel samples the logical image (bilinear)
+        let map = |n: usize, l: usize| -> Vec<(u32, u32)> {
+            (0..n)
+                .map(|p| {
+                    let pos = ((2 * p + 1) * l * 256 / (2 * n)) as i64 - 128;
+                    let pos = pos.max(0) as u32;
+                    ((pos >> 8).min(l as u32 - 1), pos & 255)
+                })
+                .collect()
+        };
         Self {
             buf: vec![0u32; w * h],
             shadow: vec![0xFFFF_FFFFu32; w * h], // force a full first paint
@@ -180,6 +221,40 @@ impl Canvas {
             bs: fb.blue_shift as u32,
             fb_addr: fb.addr,
             fb_stride: (fb.pitch / 4) as usize,
+            pw,
+            ph,
+            xs: if s != 1000 { map(pw, w) } else { Vec::new() },
+            ys: if s != 1000 { map(ph, h) } else { Vec::new() },
+        }
+    }
+
+    /// Is the UI drawn smaller and scaled up to the screen?
+    fn scaled(&self) -> bool {
+        !self.xs.is_empty()
+    }
+
+    /// Write the screen pixels showing logical rect [lx0, lx1) x [ly0, ly1),
+    /// sampling the logical image through `px(x, y)`.
+    #[inline(always)]
+    fn emit<F: Fn(usize, usize) -> u32>(&self, lx0: usize, lx1: usize, ly0: usize, ly1: usize, px: F) {
+        let dst = self.fb_addr as *mut u32;
+        let p0 = |l: usize, n: usize, ln: usize| (l * n / ln).saturating_sub(1);
+        let p1 = |l: usize, n: usize, ln: usize| ((l * n).div_ceil(ln) + 1).min(n);
+        let (px0, px1) = (p0(lx0, self.pw, self.w), p1(lx1, self.pw, self.w));
+        let (py0, py1) = (p0(ly0, self.ph, self.h), p1(ly1, self.ph, self.h));
+        for py in py0..py1 {
+            let (y0, wy) = self.ys[py];
+            let y1 = (y0 as usize + 1).min(self.h - 1);
+            let y0 = y0 as usize;
+            let row = py * self.fb_stride;
+            for p in px0..px1 {
+                let (x0, wx) = self.xs[p];
+                let x1 = (x0 as usize + 1).min(self.w - 1);
+                let x0 = x0 as usize;
+                let top = lerp_px(px(x0, y0), px(x1, y0), wx);
+                let bot = lerp_px(px(x0, y1), px(x1, y1), wx);
+                unsafe { *dst.add(row + p) = lerp_px(top, bot, wy) };
+            }
         }
     }
 
@@ -850,6 +925,12 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        if self.scaled() {
+            let w = self.w;
+            self.emit(x0 as usize, x1 as usize, y0 as usize, y1 as usize, |x, y| self.buf[y * w + x]);
+            unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+            return;
+        }
         let dst = self.fb_addr as *mut u32;
         let cols = (x1 - x0) as usize;
         for yy in y0..y1 {
@@ -866,6 +947,33 @@ impl Canvas {
     /// result straight to the framebuffer (only the sprite's box). The backbuffer
     /// itself is left untouched, so it stays a clean UI layer for the next repaint.
     pub fn present_overlay(&self, x: i32, y: i32, sprite: &[u8], sw: usize, sh: usize) {
+        if self.scaled() {
+            let x0 = x.max(0) as usize;
+            let y0 = y.max(0) as usize;
+            let x1 = ((x + sw as i32).max(0) as usize).min(self.w);
+            let y1 = ((y + sh as i32).max(0) as usize).min(self.h);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let w = self.w;
+            let px = |lx: usize, ly: usize| -> u32 {
+                let base = self.buf[ly * w + lx];
+                let (sx, sy) = (lx as i32 - x, ly as i32 - y);
+                if sx < 0 || sy < 0 || sx >= sw as i32 || sy >= sh as i32 {
+                    return base;
+                }
+                let si = (sy as usize * sw + sx as usize) * 4;
+                let a = sprite[si + 3] as u32;
+                if a == 0 {
+                    return base;
+                }
+                let s = self.pack((sprite[si], sprite[si + 1], sprite[si + 2]));
+                lerp_px(base, s, a + (a >> 7))
+            };
+            self.emit(x0, x1, y0, y1, px);
+            unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+            return;
+        }
         let dst = self.fb_addr as *mut u32;
         for row in 0..sh as i32 {
             let py = y + row;
@@ -897,6 +1005,10 @@ impl Canvas {
 
     /// Copy the backbuffer to the framebuffer.
     pub fn present(&self) {
+        if self.scaled() {
+            self.present_region(0, 0, self.w as i32, self.h as i32);
+            return;
+        }
         let src = self.buf.as_ptr();
         let dst = self.fb_addr as *mut u32;
         for y in 0..self.h {
@@ -912,6 +1024,10 @@ impl Canvas {
     /// changed span of each row. This keeps framebuffer traffic (the slow path
     /// in a VM) proportional to what actually moved, not the whole screen.
     pub fn present_diff(&mut self) {
+        if self.scaled() {
+            self.present_diff_scaled();
+            return;
+        }
         let dst = self.fb_addr as *mut u32;
         for y in 0..self.h {
             let row = y * self.w;
@@ -933,6 +1049,48 @@ impl Canvas {
                 }
                 self.shadow[row + lo..=row + hi].copy_from_slice(&self.buf[row + lo..=row + hi]);
             }
+        }
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
+    /// `present_diff` for a scaled UI: find each logical row's changed span,
+    /// then redraw the screen pixels those spans touch.
+    fn present_diff_scaled(&mut self) {
+        let w = self.w;
+        let mut spans: Vec<(usize, usize)> = vec![(usize::MAX, 0); self.h];
+        let mut any = false;
+        for (y, span) in spans.iter_mut().enumerate() {
+            let row = y * w;
+            let (b, s) = (&self.buf[row..row + w], &mut self.shadow[row..row + w]);
+            if b == &s[..] {
+                continue;
+            }
+            let lo = (0..w).find(|&x| b[x] != s[x]).unwrap_or(0);
+            let hi = (lo..w).rev().find(|&x| b[x] != s[x]).unwrap_or(lo);
+            s[lo..=hi].copy_from_slice(&b[lo..=hi]);
+            *span = (lo, hi);
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        // merge runs of changed rows that share a column range
+        let mut y = 0;
+        while y < self.h {
+            if spans[y].0 == usize::MAX {
+                y += 1;
+                continue;
+            }
+            let (mut lo, mut hi) = spans[y];
+            let start = y;
+            while y + 1 < self.h && spans[y + 1].0 != usize::MAX {
+                y += 1;
+                lo = lo.min(spans[y].0);
+                hi = hi.max(spans[y].1);
+            }
+            let buf = &self.buf;
+            self.emit(lo, hi + 1, start, y + 1, |x, yy| buf[yy * w + x]);
+            y += 1;
         }
         unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
     }
