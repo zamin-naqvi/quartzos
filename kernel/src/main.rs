@@ -26,6 +26,7 @@ mod framebuffer;
 mod futex;
 mod gdt;
 mod gfx;
+mod hda;
 mod heap;
 mod homestore;
 mod icon;
@@ -208,6 +209,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     let ndisks = ahci::init();
     serial_println!("pci : {npci} functions; {ndisks} SATA disk(s)");
     homestore::init();
+    hda::init();
 
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
@@ -218,6 +220,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         sched::init();
         if homestore::active() {
             sched::spawn_kernel("homesync", homestore::sync_main);
+        }
+        if hda::present() {
+            sched::spawn_kernel("audio", hda::audio_main);
         }
         if xhci::present() {
             sched::spawn_kernel("usb", xhci::usb_main);

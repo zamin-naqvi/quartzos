@@ -360,6 +360,39 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             quartz_abi::POWER_RESTART => crate::power::restart(),
             _ => Err(Error::InvalidArgument),
         },
+        nr::AUDIO_WRITE => {
+            let n = (a[1] as usize).min(48_000);
+            let data = copy_in(a[0], n as u64 * 2, 96_000)?;
+            let samples: Vec<i16> = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            if !crate::hda::present() {
+                return Err(Error::NotFound);
+            }
+            Ok(crate::hda::write(sched::current_pid(), &samples) as u64)
+        }
+        nr::AUDIO_READ => {
+            if !crate::hda::has_input() {
+                return Err(Error::NotFound);
+            }
+            let cap = (a[1] as usize).min(48_000);
+            let mut buf = vec![0i16; cap];
+            let n = crate::hda::read(&mut buf);
+            let bytes: Vec<u8> = buf[..n].iter().flat_map(|s| s.to_le_bytes()).collect();
+            copy_out(a[0], &bytes)?;
+            Ok(n as u64)
+        }
+        nr::AUDIO_INFO => {
+            let flags = crate::hda::present() as u32 | (crate::hda::has_input() as u32) << 1 | (crate::hda::capturing() as u32) << 2;
+            let info = quartz_abi::AudioInfo {
+                flags,
+                rate: crate::hda::RATE,
+                channels: crate::hda::CHANNELS,
+                volume: crate::hda::volume(),
+                queued: crate::hda::queued(sched::current_pid()) as u32,
+                level: crate::hda::input_level(),
+            };
+            copy_out_struct(a[0], &info)?;
+            Ok(0)
+        }
         nr::FUTEX_WAIT => {
             if a[0] & 3 != 0 {
                 return Err(Error::InvalidArgument);

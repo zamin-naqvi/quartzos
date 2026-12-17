@@ -921,6 +921,9 @@ impl Shell {
                 self.dirty = true;
             }
             win::NOTIFY => {
+                if !self.dnd {
+                    crate::hda::chime();
+                }
                 let text = String::from_utf8_lossy(d.get(4..).unwrap_or(&[])).into_owned();
                 let (title, body) = text.split_once('\0').unwrap_or((text.as_str(), ""));
                 let title: String = title.chars().take(40).collect();
@@ -1288,6 +1291,7 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
+        crate::hda::set_volume((self.volume * 100.0 + 0.5) as u32);
         // Keep preferences in home/ (and so on the data disk) as they change.
         let cur = (self.settings_now(), self.dnd);
         if self.prefs_saved != Some(cur) {

@@ -45,6 +45,7 @@ qemu-system-x86_64 -machine $MACHINE $ACCEL -cpu max -m 1024M -smp 4 \
   -drive if=none,id=disk,format=raw,file=build/disk.img \
   -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
   "${HOME_ARGS[@]}" "${USB_ARGS[@]}" \
+  -audiodev none,id=snd -device intel-hda -device hda-duplex,audiodev=snd \
   -serial file:build/serial.log -display none -vga std \
   -qmp "unix:${SOCK},server,nowait" &
 QPID=$!

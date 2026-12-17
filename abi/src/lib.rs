@@ -82,6 +82,16 @@ pub mod nr {
     /// restart (`POWER_RESTART`). Returns `Error` only if powering off
     /// failed. (v3)
     pub const POWER: u64 = 19;
+    /// `(ptr, count) -> taken` — queue `count` interleaved stereo `i16`
+    /// samples (48 kHz) for playback; takes fewer when 0.5 s is already
+    /// queued for this process. (v3)
+    pub const AUDIO_WRITE: u64 = 50;
+    /// `(ptr, cap) -> count` — take recorded samples (48 kHz stereo `i16`);
+    /// the microphone starts with the first call and stops when nobody has
+    /// read for 1.5 s. (v3)
+    pub const AUDIO_READ: u64 = 51;
+    /// `(out_ptr: *mut AudioInfo) -> 0` — audio device state. (v3)
+    pub const AUDIO_INFO: u64 = 52;
     /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
     pub const CHANNEL_CREATE: u64 = 20;
     /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
@@ -430,6 +440,23 @@ pub struct SysInfo {
     pub _reserved: u32,
     /// bit 0 APIC, 1 x2APIC, 2 TSC, 3 SSE2
     pub cpu_features: u64,
+}
+
+/// `AUDIO_INFO` result. 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioInfo {
+    /// bit 0: playback available, bit 1: recording available, bit 2:
+    /// recording active
+    pub flags: u32,
+    pub rate: u32,
+    pub channels: u32,
+    /// System volume 0..=100.
+    pub volume: u32,
+    /// Samples this process still has queued.
+    pub queued: u32,
+    /// Input peak level of the last block, 0..=1000.
+    pub level: u32,
 }
 
 /// `POWER` actions.

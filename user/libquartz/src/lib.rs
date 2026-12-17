@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+pub mod audio;
 pub mod fs;
 pub mod gui;
 pub mod io;
