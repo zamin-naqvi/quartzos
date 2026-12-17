@@ -127,6 +127,7 @@ fn translate(code: u8, shift: bool) -> u8 {
         }
         0x0C => return if shift { b'_' } else { b'-' },
         0x0D => return if shift { b'+' } else { b'=' },
+        0x01 => return 0x1B, // escape
         0x0E => return 0x08, // backspace
         0x0F => return b'\t',
         0x1C => return b'\n',

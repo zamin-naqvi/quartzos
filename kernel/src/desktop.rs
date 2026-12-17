@@ -1346,6 +1346,15 @@ impl Shell {
         let term_focused = top == Some(0);
         let ext_focus = top.and_then(|t| self.ext[t].as_ref().map(|e| (e.client, e.id)));
         while let Some(c) = kbd::pop_char() {
+            if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open) {
+                // Esc closes the desktop's own overlays first
+                self.menu = None;
+                self.lib_open = false;
+                self.cc_open = false;
+                self.notif_open = false;
+                self.dirty = true;
+                continue;
+            }
             if term_focused {
                 self.term.feed(c);
                 self.dirty = true;

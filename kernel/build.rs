@@ -34,7 +34,8 @@ fn main() {
     assemble_trampoline(&dir);
 }
 
-/// Papirus SVG app icons rasterized to RGBA at build time (real OS icons).
+/// App icons rasterized to RGBA at build time: the QuartzOS PNG set where it
+/// has the app, otherwise the Papirus SVG.
 /// Order maps to `APP_ICONS` indices used in desktop.rs.
 const APP_ICON_FILES: &[&str] = &["terminal", "files", "monitor", "settings", "calculator", "clock", "notes", "calendar", "paint"];
 const APP_ICON_PX: u32 = 128;
@@ -45,6 +46,33 @@ fn embed_app_icons(manifest_dir: &str) {
     let out = out_dir();
     let mut arr = String::from("pub static APP_ICONS: &[(usize, usize, &[u8])] = &[\n");
     for (i, name) in APP_ICON_FILES.iter().enumerate() {
+        // The QuartzOS icon set (assets/icons/png, 1024 px tiles) wins over
+        // the Papirus SVG of the same name.
+        let png = format!("{manifest_dir}/../assets/icons/png/{name}.png");
+        println!("cargo:rerun-if-changed={png}");
+        if let Ok(img) = image::open(&png) {
+            let mut im = img.to_rgba8();
+            // premultiply, scale, un-premultiply: no dark fringe at the edges
+            for p in im.pixels_mut() {
+                let a = p[3] as u32;
+                for c in 0..3 {
+                    p[c] = (p[c] as u32 * a / 255) as u8;
+                }
+            }
+            let mut sm = image::imageops::resize(&im, APP_ICON_PX, APP_ICON_PX, image::imageops::FilterType::Lanczos3);
+            for p in sm.pixels_mut() {
+                let a = p[3] as u32;
+                if a > 0 && a < 255 {
+                    for c in 0..3 {
+                        p[c] = ((p[c] as u32 * 255 / a).min(255)) as u8;
+                    }
+                }
+            }
+            let fname = format!("appicon_{i}.rgba");
+            std::fs::write(out.join(&fname), sm.as_raw()).unwrap();
+            writeln!(arr, "    ({APP_ICON_PX}, {APP_ICON_PX}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"))), // {name} (png)").unwrap();
+            continue;
+        }
         let path = format!("{manifest_dir}/../assets/icons/{name}.svg");
         println!("cargo:rerun-if-changed={path}");
         let data = std::fs::read(&path).unwrap_or_else(|_| panic!("read {name}.svg"));

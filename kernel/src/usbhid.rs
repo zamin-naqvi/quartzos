@@ -49,6 +49,7 @@ fn key_bytes(usage: u8, shift: bool, caps: bool, ctrl: bool, out: &mut Vec<u8>) 
             if shift { NUM_SH[i] } else { NUM[i] }
         }
         0x28 | 0x58 => b'\n',
+        0x29 => 0x1b,
         0x2a => 0x08,
         0x2b => b'\t',
         0x2c => b' ',

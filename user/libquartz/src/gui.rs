@@ -670,6 +670,14 @@ impl Window {
                         self.esc = 0;
                         self.queued.push(Event::Arrow(d));
                     }
+                    (1, b) => {
+                        // a lone Esc followed by another key
+                        self.esc = if b == 0x1b { 1 } else { 0 };
+                        self.queued.push(Event::Key(0x1b));
+                        if b != 0x1b {
+                            self.queued.push(Event::Key(b));
+                        }
+                    }
                     (_, b) => {
                         self.esc = 0;
                         self.queued.push(Event::Key(b));
@@ -724,6 +732,12 @@ impl Window {
                 Err(Error::WouldBlock) => break,
                 Err(e) => return Err(e),
             }
+        }
+        // An arrow key arrives as ESC [ X in one burst; an ESC with nothing
+        // after it is the Esc key itself.
+        if self.esc == 1 {
+            self.esc = 0;
+            self.queued.push(Event::Key(0x1b));
         }
         if self.queued.is_empty() {
             return Ok(Event::Tick);
