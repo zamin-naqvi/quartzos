@@ -242,15 +242,25 @@ including graphical apps.
   VM passes the host webcam through (Extension Pack, `scripts/vbox-webcam.ps1`).
 - ✅ Intel HD Audio: codec path discovery, speakers/headphones and microphone,
   a kernel mixer for all programs, system volume.
-- ⬜ USB mass storage; NVMe; interrupts for disks, USB and audio (all polled
-  today); network.
+- ✅ USB mass storage: bulk-only transport with SCSI commands (INQUIRY,
+  TEST UNIT READY, READ CAPACITY, READ/WRITE(10), SYNCHRONIZE CACHE), stall
+  and reset recovery; other threads use the disks through a request queue
+  (`usbstore`). Tested in QEMU with `usb-storage`.
+- 🚧 Intel Smart Sound laptops (e.g. ThinkPad X1 Yoga Gen 6): the controller
+  is driven in HD Audio legacy mode with every speaker and headphone pin
+  enabled, but playback is not confirmed on that machine yet; its built-in
+  digital microphones need the DSP firmware and do not work.
+- ⬜ NVMe; Wi-Fi and Bluetooth; interrupts for disks, USB and audio (all
+  polled today); network.
 
 **Deliverable:** initial hardware support.
 
 ## 🚧 Phase 9 — Storage and filesystem
 
 - ✅ `home/` persists on a data disk (crash-safe snapshots, two slots,
-  CRC32-checked, flushed before power-off).
+  CRC32-checked, flushed before power-off): a SATA disk, or the QuartzOS
+  home partition (GPT type 51A27205-3D0A-4F2E-9C62-0E5B7A1D4C33) that
+  `scripts/make-usb.ps1` puts on the boot stick. Log files stay in memory.
 - ⬜ Block-device interface and filesystem abstraction (VFS).
 - ⬜ A real on-disk filesystem with per-file writes; file permissions.
 
