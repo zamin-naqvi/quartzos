@@ -7,9 +7,10 @@
 //! Address Device, descriptors, Configure Endpoint) and then polls the event
 //! ring every scheduler tick for HID reports and plug/unplug events.
 //!
-//! Limits, by design for now: no USB hubs (devices must be on a root port),
-//! only HID keyboards and pointing devices are configured, completion is
-//! polled (no MSI), one event-ring segment and 255 TRBs per ring.
+//! Devices: hubs, HID keyboards and pointing devices, UVC cameras, and USB
+//! mass storage (bulk-only transport with SCSI commands; see `usbstore` for
+//! how other threads read and write those disks). Completion is polled (no
+//! MSI), one event-ring segment and 255 TRBs per ring.
 
 use alloc::format;
 use alloc::string::String;
@@ -18,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use crate::usbhid::{Keyboard, Pointer};
-use crate::uvc;
+use crate::{usbstore, uvc};
 use crate::{apic, pci, pmm, sched, serial_println, vmm};
 
 const TRBS: usize = 256;
@@ -212,6 +213,64 @@ struct CamDev {
     stream: Option<CamStream>,
 }
 
+/// A USB mass-storage device (bulk-only transport, SCSI commands).
+struct Msc {
+    iface: u8,
+    in_dci: u8,
+    out_dci: u8,
+    /// endpoint addresses (IN has bit 7 set)
+    in_ep: u8,
+    out_ep: u8,
+    in_ring: Ring,
+    out_ring: Ring,
+    /// physically contiguous data buffer (MSC_FRAMES pages)
+    buf: (u64, u64),
+    /// command block and status (CBW at 0, CSW at 512)
+    cbw: (u64, u64),
+    tag: u32,
+    /// `usbstore` disk id (0 until the disk answered READ CAPACITY)
+    id: u32,
+    block: u32,
+}
+
+/// Pages in a mass-storage data buffer (128 KiB; commands use up to 120 KiB).
+const MSC_FRAMES: usize = 32;
+
+/// The bulk-only mass-storage interface in a configuration descriptor:
+/// (interface, (IN address, max packet), (OUT address, max packet)).
+fn parse_msc(cfg: &[u8]) -> Option<(u8, (u8, u16), (u8, u16))> {
+    let (mut cur, mut inp, mut out) = (None, None, None);
+    let mut i = 0;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
+            break;
+        }
+        let d = &cfg[i..i + len];
+        match d[1] {
+            4 if len >= 9 => {
+                if cur.is_some() && inp.is_some() && out.is_some() {
+                    break;
+                }
+                cur = (d[5] == 8 && d[6] == 6 && d[7] == 0x50).then_some(d[2]);
+                inp = None;
+                out = None;
+            }
+            5 if len >= 7 && cur.is_some() && d[3] & 3 == 2 => {
+                let mp = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                if d[2] & 0x80 != 0 {
+                    inp.get_or_insert((d[2], mp));
+                } else {
+                    out.get_or_insert((d[2], mp));
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    Some((cur?, inp?, out?))
+}
+
 struct Hub {
     ports: u8,
     superspeed: bool,
@@ -238,6 +297,7 @@ struct Device {
     out_ctx: u64,
     data: (u64, u64),
     hid: Vec<HidEp>,
+    msc: Option<Msc>,
     name: String,
 }
 
@@ -596,6 +656,7 @@ impl Xhci {
             out_ctx: out_p,
             data,
             hid: Vec::new(),
+            msc: None,
             name: String::new(),
         });
         let di = self.devices.len() - 1;
@@ -751,6 +812,10 @@ impl Xhci {
             hid.push((f.num, epn * 2 + 1, maxp.max(1), interval as u8, kind));
         }
         if hid.is_empty() {
+            if let Some(m) = parse_msc(&cfg) {
+                let what = product.clone().unwrap_or_else(|| format!("storage {vid:04x}:{pid:04x}"));
+                return self.setup_msc(di, config_value, m, what);
+            }
             if let Some(cam) = uvc::parse(&cfg) {
                 self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
                 let what = product.clone().unwrap_or_else(|| format!("camera {vid:04x}:{pid:04x}"));
@@ -957,6 +1022,264 @@ impl Xhci {
         }
         let root = self.devices[di].port;
         self.enumerate(root, route, depth, speed, tt)
+    }
+
+    // ----------------------------------------------------- mass storage
+
+    fn setup_msc(&mut self, di: usize, config_value: u8, m: (u8, (u8, u16), (u8, u16)), what: String) -> Result<(), String> {
+        let (iface, (ie, imp), (oe, omp)) = m;
+        let slot = self.devices[di].slot;
+        let in_dci = (ie & 0x0f) * 2 + 1;
+        let out_dci = (oe & 0x0f) * 2;
+        let in_ring = Ring::new().ok_or("out of memory")?;
+        let out_ring = Ring::new().ok_or("out of memory")?;
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic + 4, 1 | 1 << in_dci | 1 << out_dci);
+        self.write_slot(di, in_dci.max(out_dci) as u32);
+        for (dci, phys, maxp, ty) in [(in_dci, in_ring.phys, imp, 6u32), (out_dci, out_ring.phys, omp, 2u32)] {
+            let ep = self.in_ep(di, dci);
+            wr32(ep, 0);
+            wr32(ep + 4, 3 << 1 | ty << 3 | (maxp.max(8) as u32) << 16); // bulk, CErr 3
+            wr64(ep + 8, phys | 1);
+            wr32(ep + 16, 3072);
+        }
+        if let Err(e) = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24) {
+            in_ring.free();
+            out_ring.free();
+            return Err(e);
+        }
+        self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        let bp = pmm::alloc_contiguous(MSC_FRAMES).ok_or("out of memory")?;
+        let buf = (bp, vmm::phys_to_virt(bp));
+        let cbw = frame().ok_or("out of memory")?;
+        self.devices[di].msc = Some(Msc { iface, in_dci, out_dci, in_ep: ie, out_ep: oe, in_ring, out_ring, buf, cbw, tag: 0, id: 0, block: 512 });
+        self.devices[di].name = match self.msc_start(di, &what) {
+            Ok(desc) => format!("{what} [storage, {desc}]"),
+            Err(e) => format!("{what} [storage: {e}]"),
+        };
+        Ok(())
+    }
+
+    /// A bulk transfer of `len` bytes at `phys` (contiguous). Returns the
+    /// bytes moved, or the completion code it failed with.
+    fn bulk(&mut self, di: usize, out: bool, phys: u64, len: usize) -> Result<usize, u32> {
+        let slot = self.devices[di].slot;
+        let m = self.devices[di].msc.as_mut().ok_or(0u32)?;
+        let dci = if out { m.out_dci } else { m.in_dci };
+        let ring = if out { &mut m.out_ring } else { &mut m.in_ring };
+        let n = len.div_ceil(4096).max(1);
+        ring.pad_for(n);
+        let mut trbs = Vec::with_capacity(n);
+        for k in 0..n {
+            let off = k * 4096;
+            let l = len.saturating_sub(off).min(4096);
+            // interrupt on short packet, chain all but the last
+            let ctl = TRB_NORMAL << 10 | 1 << 2 | if k + 1 == n { 1 << 5 } else { 1 << 4 };
+            trbs.push(ring.push(phys + off as u64, l as u32, ctl));
+        }
+        self.doorbell(slot, dci as u32);
+        let e = self.wait_event(8000, |e| e.kind() == EV_TRANSFER && e.slot() == slot && e.ep() == dci && trbs.contains(&e.param)).ok_or(0u32)?;
+        let idx = trbs.iter().position(|&t| t == e.param).unwrap_or(n - 1);
+        match e.code() {
+            CC_SUCCESS | CC_SHORT_PACKET => {
+                let this = len.saturating_sub(idx * 4096).min(4096);
+                let residual = (e.status & 0xff_ffff) as usize;
+                if idx + 1 < n {
+                    // short in the middle: some controllers still report the last TRB
+                    let last = *trbs.last().unwrap();
+                    let _ = self.wait_event(15, |e| e.kind() == EV_TRANSFER && e.slot() == slot && e.ep() == dci && e.param == last);
+                }
+                Ok(idx * 4096 + this.saturating_sub(residual))
+            }
+            c => Err(c),
+        }
+    }
+
+    /// Clear a halted bulk endpoint on both ends.
+    fn msc_clear(&mut self, di: usize, ep_addr: u8) {
+        let slot = self.devices[di].slot as u32;
+        let Some(m) = self.devices[di].msc.as_ref() else { return };
+        let (dci, deq) = if ep_addr & 0x80 != 0 { (m.in_dci, m.in_ring.dequeue()) } else { (m.out_dci, m.out_ring.dequeue()) };
+        let _ = self.command(0, TRB_RESET_EP << 10 | (dci as u32) << 16 | slot << 24);
+        let _ = self.command(deq, TRB_SET_TR_DEQUEUE << 10 | (dci as u32) << 16 | slot << 24);
+        let _ = self.control(di, 0x02, 1, 0, ep_addr as u16, 0); // CLEAR_FEATURE(ENDPOINT_HALT)
+    }
+
+    /// Bulk-only reset recovery: class reset, then clear both endpoints.
+    fn msc_reset(&mut self, di: usize) {
+        let Some((iface, ie, oe)) = self.devices[di].msc.as_ref().map(|m| (m.iface, m.in_ep, m.out_ep)) else { return };
+        let _ = self.control(di, 0x21, 0xff, 0, iface as u16, 0);
+        self.msc_clear(di, ie);
+        self.msc_clear(di, oe);
+    }
+
+    /// One SCSI command: CBW, optional data phase in the buffer, CSW.
+    /// Returns the bytes of data moved.
+    fn scsi(&mut self, di: usize, cdb: &[u8], dir_in: bool, len: usize) -> Result<usize, &'static str> {
+        let (tag, cbw, buf, in_ep, out_ep) = {
+            let m = self.devices[di].msc.as_mut().ok_or("not a storage device")?;
+            m.tag = m.tag.wrapping_add(1);
+            (m.tag, m.cbw, m.buf, m.in_ep, m.out_ep)
+        };
+        let mut c = [0u8; 31];
+        c[0..4].copy_from_slice(b"USBC");
+        c[4..8].copy_from_slice(&tag.to_le_bytes());
+        c[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        c[12] = if dir_in { 0x80 } else { 0 };
+        c[14] = cdb.len() as u8;
+        c[15..15 + cdb.len()].copy_from_slice(cdb);
+        unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), cbw.1 as *mut u8, 31) };
+        if let Err(code) = self.bulk(di, true, cbw.0, 31) {
+            if code == CC_STALL {
+                self.msc_reset(di);
+            }
+            return Err("the disk did not take the command");
+        }
+        let mut got = 0;
+        if len > 0 {
+            match self.bulk(di, !dir_in, buf.0, len) {
+                Ok(n) => got = n,
+                Err(CC_STALL) => self.msc_clear(di, if dir_in { in_ep } else { out_ep }),
+                Err(_) => {
+                    self.msc_reset(di);
+                    return Err("data transfer failed");
+                }
+            }
+        }
+        let csw = (cbw.0 + 512, cbw.1 + 512);
+        let mut r = self.bulk(di, false, csw.0, 13);
+        if r == Err(CC_STALL) {
+            self.msc_clear(di, in_ep);
+            r = self.bulk(di, false, csw.0, 13);
+        }
+        if r.is_err() {
+            self.msc_reset(di);
+            return Err("no status from the disk");
+        }
+        let mut st = [0u8; 13];
+        unsafe { core::ptr::copy_nonoverlapping(csw.1 as *const u8, st.as_mut_ptr(), 13) };
+        if &st[0..4] != b"USBS" || u32::from_le_bytes([st[4], st[5], st[6], st[7]]) != tag {
+            self.msc_reset(di);
+            return Err("bad status from the disk");
+        }
+        match st[12] {
+            0 => Ok(got),
+            1 => Err("the disk refused the command"),
+            _ => {
+                self.msc_reset(di);
+                Err("phase error")
+            }
+        }
+    }
+
+    fn msc_bytes(&self, di: usize, n: usize) -> Vec<u8> {
+        let v = self.devices[di].msc.as_ref().map_or(0, |m| m.buf.1);
+        let mut out = vec![0u8; n];
+        if v != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(v as *const u8, out.as_mut_ptr(), n) };
+        }
+        out
+    }
+
+    /// Identify the disk, wait until it is ready, read its size and hand
+    /// it to `usbstore`.
+    fn msc_start(&mut self, di: usize, what: &str) -> Result<String, &'static str> {
+        let _ = self.control(di, 0xa1, 0xfe, 0, self.devices[di].msc.as_ref().map_or(0, |m| m.iface) as u16, 1); // GET MAX LUN (LUN 0 used)
+        self.scsi(di, &[0x12, 0, 0, 0, 36, 0], true, 36)?;
+        let inq = self.msc_bytes(di, 36);
+        let text = |a: usize, b: usize| String::from_utf8_lossy(&inq[a..b]).trim().into();
+        let (vendor, model): (String, String) = (text(8, 16), text(16, 32));
+        let mut ready = false;
+        for _ in 0..40 {
+            if self.scsi(di, &[0; 6], false, 0).is_ok() {
+                ready = true;
+                break;
+            }
+            let _ = self.scsi(di, &[0x03, 0, 0, 0, 18, 0], true, 18); // REQUEST SENSE
+            sched::sleep_ms(50);
+        }
+        if !ready {
+            return Err("not ready");
+        }
+        self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, 8)?;
+        let cap = self.msc_bytes(di, 8);
+        let last = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
+        let block = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
+        if block == 0 || block > 4096 || last == 0 || last == u32::MAX as u64 {
+            return Err("size unknown (or larger than 2 TB)");
+        }
+        let blocks = last + 1;
+        let label = String::from(format!("{} {}", vendor, model).trim());
+        let label = if label.is_empty() { String::from(what) } else { label };
+        let mib = blocks * block as u64 / (1024 * 1024);
+        let id = usbstore::add(label.clone(), blocks, block);
+        if let Some(m) = self.devices[di].msc.as_mut() {
+            m.id = id;
+            m.block = block;
+        }
+        serial_println!("usb : {}: storage \"{label}\", {blocks} blocks of {block} bytes ({mib} MiB), disk {id}", self.name);
+        Ok(format!("{mib} MiB"))
+    }
+
+    /// One queued read, write or flush.
+    fn msc_rw(&mut self, di: usize, r: &usbstore::Slot) -> Result<(), &'static str> {
+        let (lba, count, op) = {
+            let q = r.lock();
+            (q.lba, q.count, q.op)
+        };
+        let block = self.devices[di].msc.as_ref().map_or(512, |m| m.block) as usize;
+        let len = count as usize * block;
+        if len > MSC_FRAMES * 4096 || lba > u32::MAX as u64 {
+            return Err("request too large");
+        }
+        let l = (lba as u32).to_be_bytes();
+        let n = (count as u16).to_be_bytes();
+        match op {
+            usbstore::OP_READ => {
+                self.scsi(di, &[0x28, 0, l[0], l[1], l[2], l[3], 0, n[0], n[1], 0], true, len)?;
+                let data = self.msc_bytes(di, len);
+                r.lock().data = data;
+                Ok(())
+            }
+            usbstore::OP_WRITE => {
+                {
+                    let q = r.lock();
+                    let v = self.devices[di].msc.as_ref().map_or(0, |m| m.buf.1);
+                    let k = q.data.len().min(len);
+                    unsafe { core::ptr::copy_nonoverlapping(q.data.as_ptr(), v as *mut u8, k) };
+                }
+                self.scsi(di, &[0x2a, 0, l[0], l[1], l[2], l[3], 0, n[0], n[1], 0], false, len).map(|_| ())
+            }
+            _ => {
+                // SYNCHRONIZE CACHE; sticks without a cache may refuse it
+                let _ = self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0);
+                Ok(())
+            }
+        }
+    }
+
+    /// Run what other threads queued for this controller's disks.
+    fn msc_service(&mut self) {
+        for di in 0..self.devices.len() {
+            let Some(id) = self.devices[di].msc.as_ref().map(|m| m.id).filter(|&id| id != 0) else { continue };
+            let mut idle = 0;
+            let t0 = apic::now_ms();
+            // keep going while requests keep coming (a big save is many of them)
+            while idle < 3 && apic::now_ms().saturating_sub(t0) < 400 {
+                match usbstore::take(id) {
+                    Some(r) => {
+                        let res = self.msc_rw(di, &r);
+                        usbstore::finish(&r, res);
+                        idle = 0;
+                    }
+                    None => {
+                        idle += 1;
+                        sched::yield_now();
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ camera
@@ -1251,8 +1574,21 @@ impl Xhci {
             self.cam_stop(di);
             uvc::PRESENT.store(false, Ordering::Release);
         }
+        if let Some(m) = &self.devices[di].msc {
+            if m.id != 0 {
+                usbstore::remove(m.id);
+            }
+        }
         let d = self.devices.remove(di);
         let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24);
+        if let Some(m) = &d.msc {
+            m.in_ring.free();
+            m.out_ring.free();
+            for k in 0..MSC_FRAMES as u64 {
+                pmm::free_frame(m.buf.0 + k * 4096);
+            }
+            pmm::free_frame(m.cbw.0);
+        }
         unsafe { core::ptr::write_volatile((self.dcbaa + 8 * d.slot as u64) as *mut u64, 0) };
         d.ep0.free();
         for h in &d.hid {
@@ -1295,6 +1631,7 @@ impl Xhci {
         let now = apic::now_ms();
         self.poll_hubs(now);
         self.cam_poll(now);
+        self.msc_service();
         for d in &mut self.devices {
             for h in &mut d.hid {
                 if let HidKind::Keyboard(kb) = &mut h.kind {

@@ -21,6 +21,10 @@ pub fn report() -> String {
     s.push_str(&format!("kernel_heap={}|{}\n", hu, hu + hf));
     let (bytes, files) = crate::memfs::usage();
     s.push_str(&format!("home={}|{}|{}\n", bytes, files, crate::memfs::MAX_TOTAL));
+    s.push_str(&format!("home_store={}\n", crate::homestore::location()));
+    for d in crate::usbstore::disks() {
+        s.push_str(&format!("disk=usb{}|{}|{}|USB\n", d.id, d.name, d.blocks * d.block as u64));
+    }
     // display / GPU
     let (w, h) = crate::mouse::bounds();
     s.push_str(&format!("display={w}x{h}\n"));

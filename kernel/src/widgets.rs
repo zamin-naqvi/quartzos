@@ -285,6 +285,7 @@ impl Widgets {
     }
 
     pub fn load(&mut self) {
+        self.list.clear();
         match memfs::read(CONF) {
             Some(raw) => {
                 let text = String::from_utf8_lossy(&raw).into_owned();

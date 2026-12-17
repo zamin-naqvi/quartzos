@@ -38,6 +38,24 @@ fn changed() {
     LAST_CHANGE_MS.store(crate::apic::now_ms(), Ordering::Release);
 }
 
+/// Bumped when home/ was replaced by a snapshot from a disk found late (a
+/// USB stick): the desktop reloads its preferences then.
+static RESTORES: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_restored() {
+    RESTORES.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn restores() -> u64 {
+    RESTORES.load(Ordering::Acquire)
+}
+
+/// Log files the system rewrites every few seconds: kept in memory only,
+/// so they don't make the disk rewrite home/ again and again.
+fn volatile(p: &str) -> bool {
+    p.ends_with(".log")
+}
+
 /// (change counter, uptime ms of the last change)
 pub fn changes() -> (u64, u64) {
     (CHANGES.load(Ordering::Acquire), LAST_CHANGE_MS.load(Ordering::Acquire))
@@ -105,8 +123,9 @@ pub fn snapshot() -> (Vec<u8>, u64) {
         out.extend_from_slice(&(d.len() as u16).to_le_bytes());
         out.extend_from_slice(d.as_bytes());
     }
-    out.extend_from_slice(&(fs.files.len() as u32).to_le_bytes());
-    for (p, data) in &fs.files {
+    let kept: Vec<(&String, &Vec<u8>)> = fs.files.iter().filter(|(p, _)| !volatile(p)).collect();
+    out.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+    for (p, data) in kept {
         out.extend_from_slice(&(p.len() as u16).to_le_bytes());
         out.extend_from_slice(p.as_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -215,7 +234,9 @@ pub fn write(path: &str, data: &[u8], append: bool) -> Result<(), Error> {
     }
     f.extend_from_slice(data);
     drop(fs);
-    changed();
+    if !volatile(path) {
+        changed();
+    }
     Ok(())
 }
 

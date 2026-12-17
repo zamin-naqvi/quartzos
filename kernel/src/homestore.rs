@@ -1,6 +1,10 @@
 //! Keeps `home/` on a data disk: crash-safe snapshots in two slots.
 //!
-//! Disk layout (512-byte sectors):
+//! The data disk is either a whole SATA disk, or a partition of a USB disk
+//! with the QuartzOS home partition type ([`HOME_TYPE`], made by
+//! `scripts/make-usb.ps1` next to the boot partition on the stick).
+//!
+//! Layout (512-byte sectors, from the start of that disk or partition):
 //!
 //! | sectors | contents |
 //! |---------|----------|
@@ -16,19 +20,22 @@
 //! point leaves at least one complete, checksummed snapshot, and boot picks
 //! the newest valid one.
 //!
-//! Only a disk that already carries this superblock, or whose first 8
-//! sectors are all zero (a new, empty disk), is ever written: a disk with a
-//! partition table or anything else on it is left alone.
+//! What is written to: a SATA disk that already carries this superblock or
+//! whose first 8 sectors are all zero (a new, empty disk); or a USB
+//! partition of the QuartzOS home type (that type is the permission: it is
+//! formatted if it has no superblock yet). Anything else (other disks,
+//! other partitions, the boot partition) is never written.
 //!
 //! Saving rewrites the whole tree (at most 64 MiB), which is simple and safe
 //! for the small amounts of data `home/` holds today; a real on-disk
 //! filesystem replaces this with Phase 9.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{ahci, memfs, sched, serial_println};
+use crate::{ahci, memfs, sched, serial_println, usbstore};
 
 const SB_MAGIC: &[u8; 8] = b"QUARTZHS";
 const SNAP_MAGIC: &[u8; 8] = b"QHSNAP01";
@@ -40,8 +47,51 @@ const MAX_SLOT_SECTORS: u64 = ((memfs::MAX_TOTAL + 8 * 1024 * 1024) / SECTOR) as
 /// Smallest usable disk.
 const MIN_SECTORS: u64 = 4096; // 2 MiB
 
+/// GPT partition type of a QuartzOS home partition,
+/// 51A27205-3D0A-4F2E-9C62-0E5B7A1D4C33, in its on-disk byte order.
+pub const HOME_TYPE: [u8; 16] = [0x05, 0x72, 0xa2, 0x51, 0x0a, 0x3d, 0x2e, 0x4f, 0x9c, 0x62, 0x0e, 0x5b, 0x7a, 0x1d, 0x4c, 0x33];
+
+/// Where the snapshots live.
+#[derive(Clone, Copy)]
+enum Dev {
+    Ahci(usize),
+    /// USB disk `id`, partition starting at `base`, `sectors` long.
+    Usb { id: u32, base: u64, sectors: u64 },
+}
+
+fn dev_read(d: Dev, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    match d {
+        Dev::Ahci(i) => ahci::read(i, lba, buf),
+        Dev::Usb { id, base, sectors } => {
+            if lba + (buf.len() / SECTOR) as u64 > sectors {
+                return Err("outside the home partition");
+            }
+            usbstore::read(id, base + lba, buf)
+        }
+    }
+}
+
+fn dev_write(d: Dev, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+    match d {
+        Dev::Ahci(i) => ahci::write(i, lba, buf),
+        Dev::Usb { id, base, sectors } => {
+            if lba + (buf.len() / SECTOR) as u64 > sectors {
+                return Err("outside the home partition");
+            }
+            usbstore::write(id, base + lba, buf)
+        }
+    }
+}
+
+fn dev_flush(d: Dev) -> Result<(), &'static str> {
+    match d {
+        Dev::Ahci(i) => ahci::flush(i),
+        Dev::Usb { id, .. } => usbstore::flush(id),
+    }
+}
+
 struct Store {
-    disk: usize,
+    dev: Dev,
     slot_sectors: u64,
     /// Generation of the newest snapshot on disk, and its slot.
     gen: u64,
@@ -51,6 +101,8 @@ struct Store {
 static STORE: spin::Mutex<Option<Store>> = spin::Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES: AtomicU64 = AtomicU64::new(0);
+/// Where home/ is kept, for Settings and About.
+static WHERE: spin::Mutex<String> = spin::Mutex::new(String::new());
 
 const CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
@@ -98,9 +150,9 @@ fn slot_lba(st: &Store, slot: usize) -> u64 {
 }
 
 /// Read and verify one slot: Some((generation, payload)).
-fn read_slot(disk: usize, lba: u64, slot_sectors: u64) -> Option<(u64, Vec<u8>)> {
+fn read_slot(dev: Dev, lba: u64, slot_sectors: u64) -> Option<(u64, Vec<u8>)> {
     let mut h = vec![0u8; SECTOR];
-    ahci::read(disk, lba, &mut h).ok()?;
+    dev_read(dev, lba, &mut h).ok()?;
     if &h[..8] != SNAP_MAGIC || !sealed(&h) {
         return None;
     }
@@ -112,13 +164,79 @@ fn read_slot(disk: usize, lba: u64, slot_sectors: u64) -> Option<(u64, Vec<u8>)>
     }
     let mut payload = vec![0u8; len.div_ceil(SECTOR) * SECTOR];
     if !payload.is_empty() {
-        ahci::read(disk, lba + 1, &mut payload).ok()?;
+        dev_read(dev, lba + 1, &mut payload).ok()?;
     }
     payload.truncate(len);
     (crc32(&payload) == crc).then_some((gen, payload))
 }
 
-/// Find or prepare the data disk and load the newest snapshot into memfs.
+/// A valid superblock's slot size, if `sb` is one that fits `sectors`.
+fn superblock(sb: &[u8], sectors: u64) -> Option<u64> {
+    if &sb[..8] != SB_MAGIC || !sealed(&sb[..SECTOR]) || le32(sb, 8) != VERSION {
+        return None;
+    }
+    let slot = le64(sb, 16);
+    (slot >= 2 && SLOT0 + 2 * slot <= sectors).then_some(slot)
+}
+
+/// Write a fresh superblock (an empty store).
+fn format(dev: Dev, sectors: u64) -> Result<u64, &'static str> {
+    let slot = ((sectors - SLOT0) / 2).min(MAX_SLOT_SECTORS);
+    let mut sb = vec![0u8; SECTOR * 8];
+    sb[..8].copy_from_slice(SB_MAGIC);
+    sb[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    sb[16..24].copy_from_slice(&slot.to_le_bytes());
+    seal(&mut sb[..SECTOR]);
+    // the two slot headers too, so stale bytes never look like a snapshot
+    dev_write(dev, 0, &sb)?;
+    let zero = vec![0u8; SECTOR];
+    dev_write(dev, SLOT0, &zero)?;
+    dev_write(dev, SLOT0 + slot, &zero)?;
+    dev_flush(dev)?;
+    Ok(slot)
+}
+
+/// Load the newest snapshot from a store and make it the live one.
+fn open(dev: Dev, slot_sectors: u64, fresh: bool, name: &str) {
+    let (gen, slot) = if fresh {
+        memfs::set_welcome(memfs::WELCOME_DISK);
+        (0, 1)
+    } else {
+        let a = read_slot(dev, SLOT0, slot_sectors);
+        let b = read_slot(dev, SLOT0 + slot_sectors, slot_sectors);
+        let pick = match (&a, &b) {
+            (Some(x), Some(y)) => Some(if x.0 >= y.0 { (0, x) } else { (1, y) }),
+            (Some(x), None) => Some((0, x)),
+            (None, Some(y)) => Some((1, y)),
+            (None, None) => None,
+        };
+        match pick {
+            Some((slot, (gen, payload))) => match memfs::restore(payload) {
+                Ok((nd, nf)) => {
+                    serial_println!("home: {name}: loaded snapshot {gen} (slot {}): {nd} folders, {nf} files, {} bytes", if slot == 0 { 'A' } else { 'B' }, payload.len());
+                    (*gen, slot)
+                }
+                Err(e) => {
+                    serial_println!("home: {name}: snapshot {gen} unreadable ({e}); starting fresh");
+                    (*gen, slot)
+                }
+            },
+            None => {
+                serial_println!("home: {name}: no valid snapshot yet");
+                memfs::set_welcome(memfs::WELCOME_DISK);
+                (0, 1)
+            }
+        }
+    };
+    *WHERE.lock() = String::from(name);
+    *STORE.lock() = Some(Store { dev, slot_sectors, gen, slot });
+    ACTIVE.store(true, Ordering::Release);
+    if fresh {
+        save_now();
+    }
+}
+
+/// Find or prepare a SATA data disk and load the newest snapshot (boot).
 pub fn init() {
     let disks = ahci::disks();
     let mut chosen: Option<(usize, u64, bool)> = None; // disk, slot sectors, fresh
@@ -127,78 +245,131 @@ pub fn init() {
         if ahci::read(d.index, 0, &mut sb).is_err() {
             continue;
         }
-        if &sb[..8] == SB_MAGIC && sealed(&sb[..SECTOR]) && le32(&sb, 8) == VERSION {
-            let slot = le64(&sb, 16);
-            if slot >= 2 && SLOT0 + 2 * slot <= d.sectors {
-                chosen = Some((d.index, slot, false));
-                break;
+        if &sb[..8] == SB_MAGIC {
+            match superblock(&sb, d.sectors) {
+                Some(slot) => {
+                    chosen = Some((d.index, slot, false));
+                    break;
+                }
+                None => {
+                    serial_println!("home: {}: superblock with an impossible layout, ignored", d.name);
+                    continue;
+                }
             }
-            serial_println!("home: {}: superblock with an impossible layout, ignored", d.name);
-            continue;
         }
         if sb.iter().all(|&b| b == 0) && d.sectors >= MIN_SECTORS && chosen.is_none() {
-            let slot = ((d.sectors - SLOT0) / 2).min(MAX_SLOT_SECTORS);
-            chosen = Some((d.index, slot, true));
+            chosen = Some((d.index, 0, true));
         } else if !sb.iter().all(|&b| b == 0) {
             serial_println!("home: {}: has other data (not ours), left alone", d.name);
         }
     }
-    let Some((disk, slot_sectors, fresh)) = chosen else {
-        serial_println!("home: no data disk; home/ lives in memory until reboot");
+    let Some((disk, mut slot_sectors, fresh)) = chosen else {
+        serial_println!("home: no SATA data disk; looking at USB disks once they are up");
         return;
     };
-    let name = disks.iter().find(|d| d.index == disk).map(|d| d.name.clone()).unwrap_or_default();
-
+    let d = disks.iter().find(|d| d.index == disk).unwrap();
+    let name = d.name.clone();
     if fresh {
-        let mut sb = vec![0u8; SECTOR];
-        sb[..8].copy_from_slice(SB_MAGIC);
-        sb[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        sb[16..24].copy_from_slice(&slot_sectors.to_le_bytes());
-        seal(&mut sb);
-        if let Err(e) = ahci::write(disk, 0, &sb).and_then(|_| ahci::flush(disk)) {
-            serial_println!("home: {name}: could not write the superblock: {e}");
-            return;
-        }
-        serial_println!("home: {name}: formatted ({} MiB per snapshot slot)", slot_sectors * SECTOR as u64 / (1024 * 1024));
-        memfs::set_welcome(memfs::WELCOME_DISK);
-        *STORE.lock() = Some(Store { disk, slot_sectors, gen: 0, slot: 1 });
-        ACTIVE.store(true, Ordering::Release);
-        save_now();
-        return;
-    }
-
-    let a = read_slot(disk, SLOT0, slot_sectors);
-    let b = read_slot(disk, SLOT0 + slot_sectors, slot_sectors);
-    let pick = match (&a, &b) {
-        (Some(x), Some(y)) => Some(if x.0 >= y.0 { (0, x) } else { (1, y) }),
-        (Some(x), None) => Some((0, x)),
-        (None, Some(y)) => Some((1, y)),
-        (None, None) => None,
-    };
-    let (gen, slot) = match pick {
-        Some((slot, (gen, payload))) => match memfs::restore(payload) {
-            Ok((nd, nf)) => {
-                serial_println!("home: {name}: loaded snapshot {gen} (slot {}): {nd} folders, {nf} files, {} bytes", if slot == 0 { 'A' } else { 'B' }, payload.len());
-                (*gen, slot)
+        match format(Dev::Ahci(disk), d.sectors) {
+            Ok(s) => {
+                slot_sectors = s;
+                serial_println!("home: {name}: formatted ({} MiB per snapshot slot)", s * SECTOR as u64 / (1024 * 1024));
             }
             Err(e) => {
-                serial_println!("home: {name}: snapshot {gen} unreadable ({e}); starting fresh");
-                (*gen, slot)
+                serial_println!("home: {name}: could not write the superblock: {e}");
+                return;
             }
-        },
-        None => {
-            serial_println!("home: {name}: no valid snapshot yet");
-            memfs::set_welcome(memfs::WELCOME_DISK);
-            (0, 1)
         }
-    };
-    *STORE.lock() = Some(Store { disk, slot_sectors, gen, slot });
-    ACTIVE.store(true, Ordering::Release);
+    }
+    open(Dev::Ahci(disk), slot_sectors, fresh, &name);
+}
+
+/// The QuartzOS home partition of USB disk `id`: (first LBA, sectors).
+fn find_home_partition(id: u32) -> Option<(u64, u64)> {
+    let info = usbstore::info(id)?;
+    if info.block != SECTOR as u32 {
+        serial_println!("home: USB disk {id}: {}-byte blocks are not supported", info.block);
+        return None;
+    }
+    let mut hdr = vec![0u8; SECTOR];
+    usbstore::read(id, 1, &mut hdr).ok()?;
+    if &hdr[..8] != b"EFI PART" {
+        return None; // not GPT
+    }
+    let entries_lba = le64(&hdr, 72);
+    let count = le32(&hdr, 80).min(256) as usize;
+    let size = le32(&hdr, 84) as usize;
+    if !(128..=512).contains(&size) || count == 0 {
+        return None;
+    }
+    let bytes = (count * size).div_ceil(SECTOR) * SECTOR;
+    let mut ents = vec![0u8; bytes];
+    usbstore::read(id, entries_lba, &mut ents).ok()?;
+    for k in 0..count {
+        let e = &ents[k * size..k * size + size];
+        if e[..16] == HOME_TYPE {
+            let (first, last) = (le64(e, 32), le64(e, 40));
+            if last >= first && last < info.blocks {
+                return Some((first, last - first + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Thread started when the first USB disk appears: if no SATA disk holds
+/// home/, use a QuartzOS home partition on a USB disk, then keep saving.
+pub fn usb_main() {
+    if active() {
+        return;
+    }
+    // give other sticks a moment to show up too
+    sched::sleep_ms(300);
+    for d in usbstore::disks() {
+        let Some((base, sectors)) = find_home_partition(d.id) else {
+            serial_println!("home: USB disk {} ({}): no QuartzOS home partition", d.id, d.name);
+            continue;
+        };
+        if sectors < MIN_SECTORS {
+            continue;
+        }
+        let dev = Dev::Usb { id: d.id, base, sectors };
+        let name = alloc::format!("{} (USB, {} MiB partition)", d.name, sectors * SECTOR as u64 / (1024 * 1024));
+        let mut sb = vec![0u8; SECTOR * 8];
+        if dev_read(dev, 0, &mut sb).is_err() {
+            continue;
+        }
+        let (slot, fresh) = match superblock(&sb, sectors) {
+            Some(slot) => (slot, false),
+            None => match format(dev, sectors) {
+                Ok(s) => {
+                    serial_println!("home: {name}: formatted ({} MiB per snapshot slot)", s * SECTOR as u64 / (1024 * 1024));
+                    (s, true)
+                }
+                Err(e) => {
+                    serial_println!("home: {name}: could not format: {e}");
+                    continue;
+                }
+            },
+        };
+        // anything written to home/ before the stick was ready is kept if
+        // the stick has no snapshot yet; otherwise the stick's copy wins
+        open(dev, slot, fresh, &name);
+        memfs::note_restored();
+        crate::inputlog::notice("Your files are saved", "home/ is kept on the USB stick now");
+        sync_main();
+        return;
+    }
 }
 
 /// Is `home/` backed by a disk?
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+/// Where home/ is kept ("" when only in memory).
+pub fn location() -> String {
+    WHERE.lock().clone()
 }
 
 /// Number of snapshots written this boot.
@@ -226,13 +397,14 @@ pub fn save_now() -> Option<u64> {
     h[24..28].copy_from_slice(&crc32(&payload).to_le_bytes());
     seal(&mut h);
     let t0 = crate::apic::now_ms();
+    let dev = st.dev;
     let r = (|| {
         if !body.is_empty() {
-            ahci::write(st.disk, lba + 1, &body)?;
+            dev_write(dev, lba + 1, &body)?;
         }
-        ahci::flush(st.disk)?;
-        ahci::write(st.disk, lba, &h)?;
-        ahci::flush(st.disk)
+        dev_flush(dev)?;
+        dev_write(dev, lba, &h)?;
+        dev_flush(dev)
     })();
     match r {
         Ok(()) => {

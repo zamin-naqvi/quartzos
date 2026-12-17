@@ -1,0 +1,6 @@
+{wait:6}
+{enter}
+{wait:3}
+write home/Documents/usbtest.txt saved-on-usb
+{enter}
+{wait:10}

@@ -1,0 +1,6 @@
+{wait:6}
+{enter}
+{wait:3}
+cat home/Documents/usbtest.txt
+{enter}
+{wait:3}

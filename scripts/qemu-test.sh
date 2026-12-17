@@ -36,6 +36,10 @@ if [ "${USB:-0}" = 1 ]; then
   USB_ARGS=(-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1 -device usb-kbd,bus=xhci.0,port=1.1,id=ukbd
             -device usb-tablet,bus=xhci.0,id=utab -device usb-mouse,bus=xhci.0,id=umouse)
 fi
+# STICK=file adds a USB stick (mass storage) on its own xHCI controller.
+if [ -n "${STICK:-}" ]; then
+  USB_ARGS+=(-device qemu-xhci,id=xhcis -drive "if=none,id=stick,format=raw,file=$STICK" -device usb-storage,bus=xhcis.0,drive=stick)
+fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 

@@ -551,6 +551,8 @@ struct Shell {
     bar_time: String,
     /// A hover effect (dock, top bar) is still easing.
     fx_moving: bool,
+    /// memfs restore count last seen (home/ came from a USB stick).
+    restores_seen: u64,
     /// Last idle-animation frame of the lock screen.
     lock_frame: u64,
     /// Dock icon whose windows are being previewed.
@@ -797,6 +799,7 @@ impl Shell {
             bar_glow: [0.0; 8],
             bar_time: String::new(),
             fx_moving: false,
+            restores_seen: 0,
             lock_frame: 0,
             preview_app: None,
             wallpaper: 0,
@@ -1920,6 +1923,14 @@ impl Shell {
         };
         let clock_app_visible = self.wins[6].open && !self.wins[6].min;
         if self.clock != c0 || self.date != d0 || self.bar_time != b0 || (tick && clock_app_visible) {
+            self.dirty = true;
+        }
+        // home/ was just loaded from a USB stick: take its preferences
+        let rs = crate::memfs::restores();
+        if rs != self.restores_seen {
+            self.restores_seen = rs;
+            self.load_prefs();
+            self.widgets.load();
             self.dirty = true;
         }
         if self.blur_due.is_some_and(|t| now >= t) {
@@ -4227,7 +4238,7 @@ impl Shell {
         let gpu = crate::pci::devices().into_iter().find(|d| d.class == 0x03).map(|d| crate::pci::vendor_name(d.vendor)).unwrap_or("Unknown");
         let disks = crate::ahci::disks();
         let storage = if crate::homestore::active() {
-            String::from("home/ is saved to a data disk")
+            format!("home/ saved on {}", crate::homestore::location())
         } else if disks.is_empty() {
             String::from("No supported disk (home/ in memory)")
         } else {

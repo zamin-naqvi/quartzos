@@ -1,10 +1,13 @@
 # Make a USB stick boot QuartzOS on a UEFI PC.
-# ERASES the stick: GPT, one FAT32 partition, \EFI\BOOT\BOOTX64.EFI + kernel.elf.
+# ERASES the stick: GPT, a 1 GB FAT32 boot partition (\EFI\BOOT\BOOTX64.EFI + kernel.elf)
+# and a QuartzOS home partition (type 51A27205-...; QuartzOS formats it on first boot
+# and keeps home/ there).
 # Usage (elevated): powershell -File scripts\make-usb.ps1 -Disk 1 [-Source build\usb-esp] [-Log file]
 param(
     [Parameter(Mandatory = $true)][int]$Disk,
     [string]$Source = "$PSScriptRoot\..\build\usb-esp",
-    [string]$Log = "$PSScriptRoot\..\build\make-usb.log"
+    [string]$Log = "$PSScriptRoot\..\build\make-usb.log",
+    [int]$HomeMB = 512
 )
 $ErrorActionPreference = 'Stop'
 function Say($m) { $m | Tee-Object -FilePath $Log -Append }
@@ -33,13 +36,16 @@ try {
     }
     # anything Windows re-created after the wipe goes too
     Get-Partition -DiskNumber $Disk -ErrorAction SilentlyContinue | Remove-Partition -Confirm:$false -ErrorAction SilentlyContinue
-    $p = New-Partition -DiskNumber $Disk -UseMaximumSize -AssignDriveLetter
+    $p = New-Partition -DiskNumber $Disk -Size 1GB -AssignDriveLetter
     Start-Sleep 2
     $v = Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel 'QUARTZOS' -Confirm:$false -Force
     $p = Get-Partition -DiskNumber $Disk -PartitionNumber $p.PartitionNumber
     $letter = $p.DriveLetter
     if (-not $letter) { throw "no drive letter was assigned" }
     Say "formatted FAT32 as ${letter}:"
+    # home/ partition: QuartzOS's own type, no drive letter, no file system
+    $hp = New-Partition -DiskNumber $Disk -Size ($HomeMB * 1MB) -GptType '{51a27205-3d0a-4f2e-9c62-0e5b7a1d4c33}'
+    Say "QuartzOS home partition: $([math]::Round($hp.Size / 1MB)) MB"
     New-Item -ItemType Directory -Force "${letter}:\EFI\BOOT" | Out-Null
     Copy-Item "$src\EFI\BOOT\BOOTX64.EFI" "${letter}:\EFI\BOOT\BOOTX64.EFI" -Force
     Copy-Item "$src\kernel.elf" "${letter}:\kernel.elf" -Force

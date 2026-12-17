@@ -58,6 +58,7 @@ mod terminal;
 mod text;
 mod touch;
 mod usbhid;
+mod usbstore;
 mod uvc;
 mod vmm;
 mod widgets;
