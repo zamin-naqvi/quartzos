@@ -8,6 +8,9 @@ autobins = false
 
 [dependencies]
 libquartz = { path = "../libquartz" }
+# Baseline/progressive JPEG decoder (camera MJPEG frames, photos). no_std.
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }
 
 [[bin]]
 name = "shell"
@@ -96,5 +99,17 @@ bench = false
 [[bin]]
 name = "paint"
 path = "src/bin/paint.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "camera"
+path = "src/bin/camera.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "photos"
+path = "src/bin/photos.rs"
 test = false
 bench = false

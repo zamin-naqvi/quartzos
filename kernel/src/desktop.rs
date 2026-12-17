@@ -53,7 +53,7 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 10;
+const NAPPS: usize = 12;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 348;
 const CC_W: i32 = 320;
@@ -61,13 +61,13 @@ const CC_H: i32 = 356;
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 8] = [
+const PROGRAMS: [(usize, &str); 10] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
@@ -76,6 +76,8 @@ const PROGRAMS: [(usize, &str); 8] = [
     (7, "bin/notes"),
     (8, "bin/calendar"),
     (9, "bin/paint"),
+    (10, "bin/camera"),
+    (11, "bin/photos"),
 ];
 
 fn program_of(app: usize) -> Option<&'static str> {
@@ -94,12 +96,14 @@ fn app_icon(app: usize) -> Option<usize> {
         7 => Some(6),
         8 => Some(7),
         9 => Some(8),
+        10 => Some(9),
+        11 => Some(10),
         _ => None,
     }
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 9] = [0, 1, 7, 8, 9, 5, 6, 2, 3];
+const DOCK: [usize; 11] = [0, 1, 11, 10, 7, 8, 9, 5, 6, 2, 3];
 
 /// A window owned by a user-space program (window protocol client).
 struct ExtWin {
@@ -140,6 +144,10 @@ enum MenuAct {
     Close(usize),
     QuitApp(usize),
     Lock,
+    EditWidgets,
+    WidgetSize(usize),
+    WidgetNext(usize),
+    WidgetRemove(usize),
 }
 
 /// A right-click menu.
@@ -252,6 +260,9 @@ struct Shell {
     menu: Option<Menu>,
     /// Last title-bar click (window, time) for double-click.
     title_click: (usize, u64),
+    widgets: crate::widgets::Widgets,
+    /// memfs change counter the widgets last drew
+    widget_data: u64,
     term: Terminal,
     notifs: Vec<Notif>,
     notif_open: bool,
@@ -313,6 +324,7 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     shell.bg = bg;
     shell.blur = blur;
     shell.load_prefs();
+    shell.widgets.load();
     shell.build_cursor();
     shell.notify("Welcome to QuartzOS", "your desktop is ready");
     shell.notify("System", &format!("{cores} cores - {total_mib} MiB"));
@@ -384,6 +396,8 @@ impl Shell {
             Win::new(cx - 210, 120, 420, 420), // Notes: program only
             Win::new(cx - 210, 120, 420, 420), // Calendar: program only
             Win::new(cx - 210, 120, 420, 420), // Paint: program only
+            Win::new(cx - 210, 120, 420, 420), // Camera: program only
+            Win::new(cx - 210, 120, 420, 420), // Photos: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),
@@ -425,6 +439,8 @@ impl Shell {
             resize: None,
             menu: None,
             title_click: (usize::MAX, 0),
+            widgets: crate::widgets::Widgets::new(),
+            widget_data: 0,
             term: Terminal::new(),
             notifs: Vec::new(),
             notif_open: false,
@@ -1157,6 +1173,28 @@ impl Shell {
             }
             MenuAct::QuitApp(app) => self.quit_app(app),
             MenuAct::Lock => self.locked = true,
+            MenuAct::EditWidgets => self.widgets.editing = true,
+            MenuAct::WidgetSize(i) => {
+                if let Some(w) = self.widgets.list.get_mut(i) {
+                    w.wide = !w.wide;
+                    let (x, y) = (w.x, w.y);
+                    let area = self.work_area();
+                    self.widgets.place(i, x, y, area);
+                    self.widgets.save();
+                }
+            }
+            MenuAct::WidgetNext(i) => {
+                if let Some(w) = self.widgets.list.get_mut(i) {
+                    w.pick = w.pick.wrapping_add(1);
+                    self.widgets.save();
+                }
+            }
+            MenuAct::WidgetRemove(i) => {
+                if i < self.widgets.list.len() {
+                    self.widgets.list.remove(i);
+                    self.widgets.save();
+                }
+            }
         }
         self.dirty = true;
     }
@@ -1211,7 +1249,21 @@ impl Shell {
         if my < 50 {
             return; // menu-bar pills
         }
+        if let Some(i) = self.widgets.hit(mx, my) {
+            let w = self.widgets.list[i];
+            let mut items = vec![(String::from(if w.wide { "Make small" } else { "Make wide" }), Some(MenuAct::WidgetSize(i)))];
+            if w.kind == crate::widgets::Kind::Notes {
+                items.push((String::from("Show next note"), Some(MenuAct::WidgetNext(i))));
+            }
+            items.push((String::from("Edit widgets"), Some(MenuAct::EditWidgets)));
+            items.push((String::new(), None));
+            items.push((format!("Remove {}", w.kind.name()), Some(MenuAct::WidgetRemove(i))));
+            self.open_menu(mx, my, items);
+            return;
+        }
         let items = vec![
+            (String::from("Edit Widgets"), Some(MenuAct::EditWidgets)),
+            (String::new(), None),
             (String::from("Open Files"), Some(MenuAct::Launch(1))),
             (String::from("Open Terminal"), Some(MenuAct::Launch(0))),
             (String::from("New Note"), Some(MenuAct::Launch(7))),
@@ -1350,8 +1402,12 @@ impl Shell {
         let term_focused = top == Some(0);
         let ext_focus = top.and_then(|t| self.ext[t].as_ref().map(|e| (e.client, e.id)));
         while let Some(c) = kbd::pop_char() {
-            if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open) {
+            if c == 0x1b && (self.menu.is_some() || self.lib_open || self.cc_open || self.notif_open || self.widgets.editing) {
                 // Esc closes the desktop's own overlays first
+                if self.widgets.editing && self.menu.is_none() {
+                    self.widgets.editing = false;
+                    self.widgets.save();
+                }
                 self.menu = None;
                 self.lib_open = false;
                 self.cc_open = false;
@@ -1440,6 +1496,28 @@ impl Shell {
         }
         if mouse::take_right_click() {
             self.right_click();
+        }
+        if let Some((i, ox, oy)) = self.widgets.drag {
+            if down {
+                let area = self.work_area();
+                let before = (self.widgets.list[i].x, self.widgets.list[i].y);
+                self.widgets.place(i, mx - ox, my - oy, area);
+                if before != (self.widgets.list[i].x, self.widgets.list[i].y) {
+                    self.dirty = true;
+                }
+            } else {
+                self.widgets.drag = None;
+                self.widgets.save();
+                self.dirty = true;
+            }
+        }
+        if self.widgets.tick(now) {
+            self.dirty = true;
+        }
+        let data = crate::memfs::changes().0;
+        if data != self.widget_data {
+            self.widget_data = data;
+            self.dirty = true;
         }
 
         // drag
@@ -1544,6 +1622,13 @@ impl Shell {
         }
         if self.menu.is_some() {
             s = s.wrapping_mul(131) ^ (0xB000 + self.menu_hit(self.mx, self.my).map_or(99, |k| k as u64));
+        }
+        if self.widgets.editing {
+            let (tiles, done, _) = self.widgets.gallery_layout(self.w, self.dock_top());
+            let k = tiles.iter().position(|t| inside(self.mx, self.my, t.0 .0, t.0 .1, t.0 .2, t.0 .3)).map_or(99, |k| k as u64);
+            let dn = inside(self.mx, self.my, done.0, done.1, done.2, done.3) as u64;
+            let bd = self.widgets.badge_hit(self.mx, self.my).map_or(99, |k| k as u64);
+            s = s.wrapping_mul(131) ^ (0xC000 + k * 4 + dn) ^ (bd << 20);
         }
         if self.lib_open {
             if let Some(a) = self.lib_hit(self.mx, self.my) {
@@ -1684,6 +1769,35 @@ impl Shell {
             return;
         }
 
+        if self.widgets.editing {
+            let (tiles, done, panel) = self.widgets.gallery_layout(self.w, self.dock_top());
+            let inr = |r: (i32, i32, i32, i32)| inside(mx, my, r.0, r.1, r.2, r.3);
+            if inr(done) {
+                self.widgets.editing = false;
+                self.widgets.save();
+                return;
+            }
+            if let Some(&(_, kind, wide)) = tiles.iter().find(|t| inr(t.0)) {
+                let area = self.work_area();
+                self.widgets.add(kind, wide, area);
+                self.widgets.save();
+                return;
+            }
+            if inr(panel) {
+                return;
+            }
+            if let Some(i) = self.widgets.badge_hit(mx, my) {
+                self.widgets.list.remove(i);
+                self.widgets.save();
+                return;
+            }
+            if let Some(i) = self.widgets.hit(mx, my) {
+                let w = self.widgets.list[i];
+                self.widgets.drag = Some((i, mx - w.x, my - w.y));
+                return;
+            }
+        }
+
         // windows (top of z-order first)
         let order: Vec<usize> = self.z.iter().rev().copied().collect();
         for app in order {
@@ -1754,6 +1868,24 @@ impl Shell {
             } else {
                 let (ix, iy, s) = self.dock_icon_rect(app);
                 self.open_app(app, Some((ix, iy, s, s)));
+            }
+            return;
+        }
+        // a widget: open its app (in edit mode: pick it up)
+        if let Some(i) = self.widgets.hit(mx, my) {
+            let w = self.widgets.list[i];
+            if self.widgets.editing {
+                self.widgets.drag = Some((i, mx - w.x, my - w.y));
+            } else if w.kind == crate::widgets::Kind::Notes {
+                match crate::widgets::note_path(&w) {
+                    Some(p) => {
+                        let _ = crate::process::spawn("bin/notes", &[p.as_bytes()], None, 0);
+                    }
+                    None => self.launch(7, None),
+                }
+            } else {
+                let (x, y, ww, hh) = w.rect();
+                self.launch(w.kind.app(), Some((x, y, ww, hh)));
             }
         }
         let _ = now;
@@ -2042,8 +2174,12 @@ impl Shell {
             return;
         }
 
+        self.widgets.draw(cv, &self.blur, self.accent, now, self.mx, self.my);
         for &app in &self.z {
             self.draw_window(cv, app, self.z.last() == Some(&app), now);
+        }
+        if self.widgets.editing {
+            self.widgets.draw_gallery(cv, &self.blur, self.accent, self.w, self.dock_top(), self.mx, self.my);
         }
         self.draw_dock(cv);
         self.draw_pills(cv);

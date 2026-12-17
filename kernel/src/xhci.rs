@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use crate::usbhid::{Keyboard, Pointer};
+use crate::uvc;
 use crate::{apic, pci, pmm, sched, serial_println, vmm};
 
 const TRBS: usize = 256;
@@ -35,6 +36,9 @@ const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
+const TRB_STOP_EP: u32 = 15;
+const TRB_NOOP: u32 = 8;
+const TRB_ISOCH: u32 = 17;
 const EV_TRANSFER: u32 = 32;
 const EV_CMD_COMPLETE: u32 = 33;
 const EV_PORT_CHANGE: u32 = 34;
@@ -121,6 +125,20 @@ impl Ring {
         phys
     }
 
+    /// Free slots before the link TRB.
+    fn room(&self) -> usize {
+        TRBS - 1 - self.idx
+    }
+
+    /// Fill up to the link TRB with No-Ops so a multi-TRB TD never spans it.
+    fn pad_for(&mut self, n: usize) {
+        if self.room() < n {
+            while self.idx != 0 {
+                self.push(0, 0, TRB_NOOP << 10);
+            }
+        }
+    }
+
     /// Dequeue pointer for Set TR Dequeue (next TRB to be used).
     fn dequeue(&self) -> u64 {
         self.phys + (self.idx * 16) as u64 | self.cycle as u64
@@ -166,9 +184,38 @@ struct HidEp {
     kind: HidKind,
 }
 
+/// A transfer descriptor queued on the camera's streaming endpoint.
+struct CamTd {
+    /// physical TRB addresses (one per 4 KiB buffer frame)
+    trbs: Vec<u64>,
+    frames: Vec<(u64, u64)>,
+}
+
+struct CamStream {
+    dci: u8,
+    alt: u8,
+    isoch: bool,
+    ring: Ring,
+    tds: alloc::collections::VecDeque<CamTd>,
+    /// bulk: bytes of one UVC payload collected over several TDs
+    partial: Vec<u8>,
+    max_payload: usize,
+    /// bytes per isochronous service interval
+    esit: usize,
+    asm: uvc::Assembler,
+    started_ms: u64,
+}
+
+struct CamDev {
+    cam: uvc::Camera,
+    speed: u32,
+    stream: Option<CamStream>,
+}
+
 struct Device {
     slot: u8,
     port: u8,
+    cam: Option<CamDev>,
     ep0: Ring,
     in_ctx: (u64, u64),
     out_ctx: u64,
@@ -513,7 +560,7 @@ impl Xhci {
             4 => "SuperSpeed",
             _ => "unknown speed",
         };
-        self.devices.push(Device { slot, port, ep0, in_ctx: (in_p, in_v), out_ctx: out_p, data, hid: Vec::new(), name: String::new() });
+        self.devices.push(Device { slot, port, cam: None, ep0, in_ctx: (in_p, in_v), out_ctx: out_p, data, hid: Vec::new(), name: String::new() });
         let di = self.devices.len() - 1;
         let r = self.setup_device(di, port, speed);
         match r {
@@ -650,6 +697,16 @@ impl Xhci {
             hid.push((f.num, epn * 2 + 1, maxp.max(1), interval as u8, kind));
         }
         if hid.is_empty() {
+            if let Some(cam) = uvc::parse(&cfg) {
+                self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+                let what = product.clone().unwrap_or_else(|| format!("camera {vid:04x}:{pid:04x}"));
+                serial_println!("usb : {}: camera: {}", self.name, cam.summary());
+                *uvc::NAME.lock() = what.clone();
+                uvc::PRESENT.store(true, Ordering::Release);
+                self.devices[di].name = format!("{what} [camera]");
+                self.devices[di].cam = Some(CamDev { cam, speed, stream: None });
+                return Ok(());
+            }
             let what = product.clone().unwrap_or_else(|| format!("device {vid:04x}:{pid:04x}"));
             self.devices[di].name = format!("{what} (no keyboard or pointer interface; not used)");
             return Ok(());
@@ -720,6 +777,247 @@ impl Xhci {
         (!t.is_empty()).then_some(t)
     }
 
+    // ------------------------------------------------------------ camera
+
+    fn control_out(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, bytes: &[u8]) -> Result<usize, String> {
+        let v = self.devices[di].data.1;
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), v as *mut u8, bytes.len().min(4096)) };
+        self.control(di, req_type, req, value, index, bytes.len() as u16)
+    }
+
+    /// Negotiate a format with the camera and start its stream.
+    fn cam_start(&mut self, di: usize) -> Result<(), String> {
+        let size = uvc::WANT_SIZE.load(Ordering::Relaxed);
+        let (want_w, want_h) = (size >> 16, size & 0xffff);
+        let (cam, speed) = {
+            let c = self.devices[di].cam.as_ref().ok_or("not a camera")?;
+            (c.cam.clone(), c.speed)
+        };
+        let (fmt, fr) = cam.choose(want_w, want_h).ok_or("no usable video format")?;
+        let (fmt_i, fr_i, interval, kind, w, h) = (fmt.index, fr.index, fr.interval, fmt.kind, fr.w as u32, fr.h as u32);
+        let vs = cam.vs_iface as u16;
+
+        // probe, read back what the camera chose, commit
+        let mut block = uvc::probe_block(fmt_i, fr_i, interval).to_vec();
+        let mut ok = false;
+        for len in [34usize, 26] {
+            block.resize(len, 0);
+            if self.control_out(di, 0x21, 0x01, 0x0100, vs, &block).is_ok() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err("the camera refused the stream settings".into());
+        }
+        let got = self.control(di, 0xa1, 0x81, 0x0100, vs, block.len() as u16).ok().map(|_| self.data(di, block.len()));
+        if let Some(g) = &got {
+            let n = block.len();
+            block.copy_from_slice(&g[..n]);
+        }
+        let max_payload = u32::from_le_bytes([block[22], block[23], block[24], block[25]]) as usize;
+        self.control_out(di, 0x21, 0x01, 0x0200, vs, &block).map_err(|e| format!("commit: {e}"))?;
+
+        // pick the streaming endpoint: bulk if there is one, otherwise the
+        // smallest isochronous alternate setting that carries a payload
+        let alt = match cam.alts.iter().find(|a| !a.isoch) {
+            Some(a) => *a,
+            None => {
+                let need = max_payload.max(1);
+                let mut alts: Vec<uvc::Alt> = cam.alts.iter().copied().filter(|a| a.isoch).collect();
+                alts.sort_by_key(|a| a.maxp as usize * (a.mult as usize + 1));
+                alts.iter().copied().find(|a| a.maxp as usize * (a.mult as usize + 1) >= need).or(alts.last().copied()).ok_or("no streaming endpoint")?
+            }
+        };
+        if alt.alt != 0 {
+            self.control(di, 0x01, 11, alt.alt as u16, vs, 0).map_err(|e| format!("set interface: {e}"))?;
+        }
+
+        // endpoint context
+        let slot = self.devices[di].slot;
+        let port = self.devices[di].port;
+        let dci = (alt.ep & 0x0f) * 2 + 1;
+        let ring = Ring::new().ok_or("out of memory")?;
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic + 4, 1 | 1 << dci);
+        let sc = self.in_slot(di);
+        wr32(sc, speed << 20 | (dci as u32) << 27);
+        wr32(sc + 4, (port as u32) << 16);
+        let ep = self.in_ep(di, dci);
+        let esit = alt.maxp as u32 * (alt.mult as u32 + 1);
+        if alt.isoch {
+            let interval = if speed >= 3 { (alt.interval.clamp(1, 16) - 1) as u32 } else { alt.interval.clamp(1, 16) as u32 + 2 };
+            wr32(ep, interval << 16 | (esit >> 16) << 24);
+            wr32(ep + 4, 5 << 3 | (alt.maxp as u32) << 16 | (alt.mult as u32) << 8); // isoch IN, CErr 0
+            wr32(ep + 16, esit.min(0xffff) | (esit & 0xffff) << 16);
+        } else {
+            wr32(ep, 0);
+            wr32(ep + 4, 3 << 1 | 6 << 3 | (alt.maxp.max(64) as u32) << 16); // bulk IN
+            wr32(ep + 16, 4096);
+        }
+        wr64(ep + 8, ring.phys | 1);
+        if let Err(e) = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24) {
+            ring.free();
+            return Err(e);
+        }
+
+        let mut st = CamStream {
+            dci,
+            alt: alt.alt,
+            isoch: alt.isoch,
+            ring,
+            tds: alloc::collections::VecDeque::new(),
+            partial: Vec::new(),
+            max_payload: max_payload.max(1024),
+            esit: esit as usize,
+            asm: uvc::Assembler::new(kind, w, h),
+            started_ms: apic::now_ms(),
+        };
+        // queue the transfers
+        let (tds, per_td) = if alt.isoch { (128usize, 1usize) } else { (6, (max_payload.div_ceil(4096)).clamp(4, 32)) };
+        for _ in 0..tds {
+            let mut frames = Vec::new();
+            for _ in 0..per_td {
+                frames.push(frame().ok_or("out of memory")?);
+            }
+            st.tds.push_back(CamTd { trbs: Vec::new(), frames });
+        }
+        for t in 0..st.tds.len() {
+            Self::cam_queue_td(&mut st, t);
+        }
+        self.doorbell(slot, dci as u32);
+        let fmt_name = if kind == uvc::FMT_MJPEG { "MJPEG" } else { "YUY2" };
+        serial_println!(
+            "usb : camera streaming {w}x{h} {fmt_name}, {} alt {} (packet {} x {}), payload {max_payload}",
+            if alt.isoch { "isochronous" } else { "bulk" },
+            alt.alt,
+            alt.maxp,
+            alt.mult as u32 + 1
+        );
+        uvc::STREAMING.store(true, Ordering::Release);
+        self.devices[di].cam.as_mut().unwrap().stream = Some(st);
+        Ok(())
+    }
+
+    /// (Re)queue TD `t` on the stream's ring.
+    fn cam_queue_td(st: &mut CamStream, t: usize) {
+        let esit = st.esit;
+        let isoch = st.isoch;
+        let n = st.tds[t].frames.len();
+        st.ring.pad_for(n);
+        let mut trbs = Vec::with_capacity(n);
+        for k in 0..n {
+            let (phys, _) = st.tds[t].frames[k];
+            let last = k + 1 == n;
+            let trb = if isoch {
+                st.ring.push(phys, esit.min(4096) as u32, TRB_ISOCH << 10 | 1 << 31 | 1 << 5 | 1 << 2)
+            } else {
+                let ctl = TRB_NORMAL << 10 | 1 << 2 | if last { 1 << 5 } else { 1 << 4 };
+                st.ring.push(phys, 4096, ctl)
+            };
+            trbs.push(trb);
+        }
+        st.tds[t].trbs = trbs;
+    }
+
+    fn cam_stop(&mut self, di: usize) {
+        let slot = self.devices[di].slot as u32;
+        let Some(st) = self.devices[di].cam.as_mut().and_then(|c| c.stream.take()) else { return };
+        let _ = self.command(0, TRB_STOP_EP << 10 | (st.dci as u32) << 16 | slot << 24);
+        // drop the endpoint context
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic, 1 << st.dci);
+        wr32(ic + 4, 1);
+        let sc = self.in_slot(di);
+        let speed = self.devices[di].cam.as_ref().map_or(0, |c| c.speed);
+        wr32(sc, speed << 20 | 1 << 27);
+        wr32(sc + 4, (self.devices[di].port as u32) << 16);
+        let _ = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | slot << 24);
+        if st.alt != 0 {
+            let vs = self.devices[di].cam.as_ref().map_or(0, |c| c.cam.vs_iface) as u16;
+            let _ = self.control(di, 0x01, 11, 0, vs, 0);
+        }
+        st.ring.free();
+        for td in &st.tds {
+            for f in &td.frames {
+                pmm::free_frame(f.0);
+            }
+        }
+        uvc::STREAMING.store(false, Ordering::Release);
+        serial_println!("usb : camera stopped");
+    }
+
+    fn cam_event(&mut self, di: usize, e: Event) {
+        let slot = self.devices[di].slot;
+        let Some(st) = self.devices[di].cam.as_mut().and_then(|c| c.stream.as_mut()) else { return };
+        if e.ep() != st.dci {
+            return;
+        }
+        // which TD finished (events arrive in order; skipped TRBs of a short
+        // bulk TD produce no event of their own)
+        let Some(t) = st.tds.iter().position(|td| td.trbs.contains(&e.param)) else { return };
+        let code = e.code();
+        let residual = (e.status & 0xff_ffff) as usize;
+        let idx = st.tds[t].trbs.iter().position(|&x| x == e.param).unwrap_or(0);
+        if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+            if st.isoch {
+                let (_, v) = st.tds[t].frames[0];
+                let len = st.esit.min(4096).saturating_sub(residual);
+                if len > 0 {
+                    let data = unsafe { core::slice::from_raw_parts(v as *const u8, len) };
+                    st.asm.payload(data);
+                }
+            } else {
+                // bytes received: full frames before `idx`, then this one
+                let mut got = Vec::new();
+                for k in 0..=idx {
+                    let (_, v) = st.tds[t].frames[k];
+                    let n = if k == idx { 4096 - residual.min(4096) } else { 4096 };
+                    got.extend_from_slice(unsafe { core::slice::from_raw_parts(v as *const u8, n) });
+                }
+                let short = code == CC_SHORT_PACKET || idx + 1 < st.tds[t].frames.len();
+                st.partial.extend_from_slice(&got);
+                if short || st.partial.len() >= st.max_payload {
+                    let payload = core::mem::take(&mut st.partial);
+                    st.asm.payload(&payload);
+                }
+            }
+        }
+        // requeue it at the end of the ring
+        let td = st.tds.remove(t).unwrap();
+        st.tds.push_back(td);
+        let last = st.tds.len() - 1;
+        Self::cam_queue_td(st, last);
+        let dci = st.dci;
+        self.doorbell(slot, dci as u32);
+    }
+
+    /// Start or stop streaming as programs ask.
+    fn cam_poll(&mut self, now: u64) {
+        let Some(di) = self.devices.iter().position(|d| d.cam.is_some()) else { return };
+        let streaming = self.devices[di].cam.as_ref().is_some_and(|c| c.stream.is_some());
+        let idle = now.saturating_sub(uvc::LAST_POLL_MS.load(Ordering::Relaxed)) > 3000;
+        let want = uvc::WANT.load(Ordering::Acquire) && !idle;
+        if want && !streaming {
+            if let Err(e) = self.cam_start(di) {
+                serial_println!("usb : camera: {e}");
+                uvc::set_error(&e);
+                uvc::WANT.store(false, Ordering::Release);
+            }
+        } else if !want && streaming {
+            self.cam_stop(di);
+            uvc::WANT.store(false, Ordering::Release);
+        } else if streaming {
+            // no frame for 3 s after starting: report it
+            let started = self.devices[di].cam.as_ref().and_then(|c| c.stream.as_ref()).map_or(now, |s| s.started_ms);
+            if uvc::latest_info().0 == 0 && now.saturating_sub(started) > 3000 && uvc::error().is_empty() {
+                uvc::set_error("the camera is not sending frames");
+            }
+        }
+    }
+
     fn queue_in(&mut self, di: usize, k: usize) {
         let slot = self.devices[di].slot;
         let h = &mut self.devices[di].hid[k];
@@ -730,6 +1028,10 @@ impl Xhci {
 
     fn hid_event(&mut self, e: Event) {
         let Some(di) = self.devices.iter().position(|d| d.slot == e.slot()) else { return };
+        if self.devices[di].cam.is_some() {
+            self.cam_event(di, e);
+            return;
+        }
         let Some(k) = self.devices[di].hid.iter().position(|h| h.dci == e.ep()) else { return };
         let now = apic::now_ms();
         let code = e.code();
@@ -758,6 +1060,10 @@ impl Xhci {
     }
 
     fn detach_index(&mut self, di: usize) {
+        if self.devices[di].cam.is_some() {
+            self.cam_stop(di);
+            uvc::PRESENT.store(false, Ordering::Release);
+        }
         let d = self.devices.remove(di);
         let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24);
         unsafe { core::ptr::write_volatile((self.dcbaa + 8 * d.slot as u64) as *mut u64, 0) };
@@ -800,6 +1106,7 @@ impl Xhci {
             self.port_changed(p);
         }
         let now = apic::now_ms();
+        self.cam_poll(now);
         for d in &mut self.devices {
             for h in &mut d.hid {
                 if let HidKind::Keyboard(kb) = &mut h.kind {

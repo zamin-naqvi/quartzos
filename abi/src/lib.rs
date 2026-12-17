@@ -92,6 +92,18 @@ pub mod nr {
     pub const AUDIO_READ: u64 = 51;
     /// `(out_ptr: *mut AudioInfo) -> 0` — audio device state. (v3)
     pub const AUDIO_INFO: u64 = 52;
+    /// `(out_ptr: *mut CameraInfo) -> 0` — camera state. (v3)
+    pub const CAMERA_INFO: u64 = 53;
+    /// `(width, height) -> 0` — start streaming at the closest supported
+    /// size (MJPEG preferred). Streaming stops 3 s after the last
+    /// `CAMERA_FRAME` call, or with `CAMERA_STOP`. (v3)
+    pub const CAMERA_START: u64 = 54;
+    pub const CAMERA_STOP: u64 = 55;
+    /// `(buf, cap, info_ptr: *mut FrameInfo, after_seq) -> len` — copy the
+    /// newest frame if its sequence number is not `after_seq`; otherwise
+    /// `WouldBlock`. `BufferTooSmall` (with `info` filled) if `cap` is too
+    /// small. Frames are JPEG (MJPEG) or packed YUY2. (v3)
+    pub const CAMERA_FRAME: u64 = 56;
     /// `(out_ptr: *mut [u64; 2]) -> 0` — create a channel; both ends returned.
     pub const CHANNEL_CREATE: u64 = 20;
     /// `(h, ptr, len, handle) -> 0` — send a message, optionally moving a
@@ -457,6 +469,44 @@ pub struct AudioInfo {
     pub queued: u32,
     /// Input peak level of the last block, 0..=1000.
     pub level: u32,
+}
+
+pub const CAM_FMT_MJPEG: u32 = 1;
+pub const CAM_FMT_YUY2: u32 = 2;
+
+/// `CAMERA_INFO` result. 136 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CameraInfo {
+    /// bit 0: a camera is attached, bit 1: streaming
+    pub flags: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Sequence number of the newest frame (0 = none yet).
+    pub seq: u64,
+    /// Incomplete frames thrown away.
+    pub dropped: u64,
+    pub name: [u8; 48],
+    /// Last error, NUL-padded (empty when fine).
+    pub error: [u8; 64],
+}
+
+impl Default for CameraInfo {
+    fn default() -> Self {
+        CameraInfo { flags: 0, format: 0, width: 0, height: 0, seq: 0, dropped: 0, name: [0; 48], error: [0; 64] }
+    }
+}
+
+/// `CAMERA_FRAME` result. 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameInfo {
+    pub seq: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub len: u32,
 }
 
 /// `POWER` actions.

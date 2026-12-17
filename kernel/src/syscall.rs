@@ -393,6 +393,54 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             copy_out_struct(a[0], &info)?;
             Ok(0)
         }
+        nr::CAMERA_INFO => {
+            let mut info = quartz_abi::CameraInfo::default();
+            let (seq, kind, w, h, _) = crate::uvc::latest_info();
+            let present = crate::uvc::PRESENT.load(core::sync::atomic::Ordering::Acquire);
+            let streaming = crate::uvc::STREAMING.load(core::sync::atomic::Ordering::Acquire);
+            info.flags = present as u32 | (streaming as u32) << 1;
+            info.format = kind;
+            info.width = w;
+            info.height = h;
+            info.seq = seq;
+            info.dropped = crate::uvc::dropped();
+            let name = crate::uvc::NAME.lock().clone();
+            let n = name.len().min(47);
+            info.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let err = crate::uvc::error();
+            let n = err.len().min(63);
+            info.error[..n].copy_from_slice(&err.as_bytes()[..n]);
+            copy_out_struct(a[0], &info)?;
+            Ok(0)
+        }
+        nr::CAMERA_START => {
+            if !crate::uvc::PRESENT.load(core::sync::atomic::Ordering::Acquire) {
+                return Err(Error::NotFound);
+            }
+            crate::uvc::request(true, a[0] as u32, a[1] as u32);
+            Ok(0)
+        }
+        nr::CAMERA_STOP => {
+            crate::uvc::request(false, 0, 0);
+            Ok(0)
+        }
+        nr::CAMERA_FRAME => {
+            crate::uvc::LAST_POLL_MS.store(crate::apic::now_ms(), core::sync::atomic::Ordering::Relaxed);
+            let (seq, kind, w, h, len) = crate::uvc::latest_info();
+            if seq == 0 || seq == a[3] {
+                return Err(Error::WouldBlock);
+            }
+            let info = quartz_abi::FrameInfo { seq, format: kind, width: w, height: h, len: len as u32 };
+            if a[2] != 0 {
+                copy_out_struct(a[2], &info)?;
+            }
+            if (a[1] as usize) < len {
+                return Err(Error::BufferTooSmall);
+            }
+            let Some((data, _, _, _, _)) = crate::uvc::copy_latest(a[3], a[1] as usize) else { return Err(Error::WouldBlock) };
+            copy_out(a[0], &data)?;
+            Ok(data.len() as u64)
+        }
         nr::FUTEX_WAIT => {
             if a[0] & 3 != 0 {
                 return Err(Error::InvalidArgument);

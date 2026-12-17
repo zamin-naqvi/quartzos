@@ -50,7 +50,9 @@ mod syscall;
 mod terminal;
 mod text;
 mod usbhid;
+mod uvc;
 mod vmm;
+mod widgets;
 mod xhci;
 
 use boot_protocol::{BootInfo, MemoryKind, BOOT_MAGIC, BOOT_PROTOCOL_REVISION};

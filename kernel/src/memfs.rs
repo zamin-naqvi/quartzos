@@ -276,6 +276,12 @@ pub fn list() -> Vec<String> {
     out
 }
 
+/// (bytes in all files, number of files)
+pub fn usage() -> (usize, usize) {
+    let fs = FS.lock();
+    (fs.bytes, fs.files.len())
+}
+
 pub fn size(path: &str) -> Option<usize> {
     let p = path.trim_start_matches("./").trim_start_matches('/');
     FS.lock().files.get(p).map(Vec::len)

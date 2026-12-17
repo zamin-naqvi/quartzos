@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod audio;
+pub mod camera;
 pub mod fs;
 pub mod gui;
 pub mod io;
