@@ -1,0 +1,13 @@
+{enter}
+{wait:2}
+{click:568,747}
+{wait:3}
+Lunch with Sam
+{enter}
+{wait:1}
+{shot:shot-calendar}
+{click:640,747}
+{wait:3}
+{click:500,420}
+{wait:1}
+{shot:shot-paint}

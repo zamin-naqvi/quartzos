@@ -77,6 +77,16 @@ const ICONS: &[(&str, &str, bool, u32)] = &[
     ("Percent", "percent", false, 0xe3b6),
     ("CaretDown", "caret-down", false, 0xe136),
     ("CaretUp", "caret-up", false, 0xe13c),
+    ("CaretLeft", "caret-left", false, 0xe138),
+    ("Calendar", "calendar-blank", false, 0xe10a),
+    ("Brush", "paint-brush", false, 0xe6f0),
+    ("Eraser", "eraser", false, 0xe21e),
+    ("Undo", "arrow-u-up-left", false, 0xe08a),
+    ("Bucket", "paint-bucket", false, 0xe392),
+    ("FolderOpen", "folder-open", false, 0xe256),
+    ("LineSeg", "line-segment", false, 0xe6d2),
+    ("Rectangle", "rectangle", false, 0xe3f0),
+    ("Circle", "circle", false, 0xe18a),
 ];
 
 fn main() {

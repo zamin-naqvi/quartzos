@@ -243,7 +243,8 @@ objects it holds a handle to.
 ## Graphical apps (window protocol)
 
 The compositor still runs inside the kernel (in the desktop thread), but apps
-no longer do: Files, Notes, Settings, Calculator, Clock and Monitor are
+no longer do: Files, Notes, Settings, Calculator, Calendar, Paint, Clock and
+Monitor are
 ordinary user processes.
 
 1. The app connects to `quartz.window`, creates a shared-memory buffer and

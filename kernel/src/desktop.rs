@@ -53,7 +53,7 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 8;
+const NAPPS: usize = 10;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 348;
 const CC_W: i32 = 320;
@@ -61,19 +61,21 @@ const CC_H: i32 = 356;
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Monitor", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 6] = [
+const PROGRAMS: [(usize, &str); 8] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
     (5, "bin/calculator"),
     (6, "bin/clock"),
     (7, "bin/notes"),
+    (8, "bin/calendar"),
+    (9, "bin/paint"),
 ];
 
 fn program_of(app: usize) -> Option<&'static str> {
@@ -90,12 +92,14 @@ fn app_icon(app: usize) -> Option<usize> {
         5 => Some(4),
         6 => Some(5),
         7 => Some(6),
+        8 => Some(7),
+        9 => Some(8),
         _ => None,
     }
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 7] = [0, 1, 7, 5, 6, 2, 3];
+const DOCK: [usize; 9] = [0, 1, 7, 8, 9, 5, 6, 2, 3];
 
 /// A window owned by a user-space program (window protocol client).
 struct ExtWin {
@@ -333,6 +337,8 @@ impl Shell {
             Win::new(cx - 170, 130, 340, 470),
             Win::new(cx - 210, 120, 420, 420),
             Win::new(cx - 210, 120, 420, 420), // Notes: program only
+            Win::new(cx - 210, 120, 420, 420), // Calendar: program only
+            Win::new(cx - 210, 120, 420, 420), // Paint: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),
@@ -636,7 +642,7 @@ impl Shell {
             }
             Err(e) => {
                 self.notify(APP_NAMES[app], &format!("could not start {prog}: {}", e.name()));
-                if app != 7 {
+                if app < 7 {
                     self.open_app(app, src); // built-in fallback
                 }
             }

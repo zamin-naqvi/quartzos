@@ -36,7 +36,7 @@ fn main() {
 
 /// Papirus SVG app icons rasterized to RGBA at build time (real OS icons).
 /// Order maps to `APP_ICONS` indices used in desktop.rs.
-const APP_ICON_FILES: &[&str] = &["terminal", "files", "monitor", "settings", "calculator", "clock", "notes"];
+const APP_ICON_FILES: &[&str] = &["terminal", "files", "monitor", "settings", "calculator", "clock", "notes", "calendar", "paint"];
 const APP_ICON_PX: u32 = 128;
 
 fn embed_app_icons(manifest_dir: &str) {

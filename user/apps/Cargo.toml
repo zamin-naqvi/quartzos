@@ -86,3 +86,15 @@ name = "monitor"
 path = "src/bin/monitor.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "calendar"
+path = "src/bin/calendar.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "paint"
+path = "src/bin/paint.rs"
+test = false
+bench = false

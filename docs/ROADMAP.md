@@ -116,8 +116,11 @@ Added in ABI v2:
 - ✅ Window protocol: GUI programs are separate processes that draw into
   shared memory; the desktop composites them and routes input to them.
 - ✅ Rust GUI SDK (`libquartz::gui`) and real apps as processes:
-  **Files**, **Notes**, **Settings**, and (v3) **Calculator** (keyboard and
-  mouse, chained operations, repeat-equals, percent), **Clock** (analog and
+  **Files**, **Notes**, **Settings**, and (v3) **Calculator** (six modes:
+  basic with memory and history, scientific expressions, unit converter,
+  programmer HEX/DEC/OCT/BIN, money, dates), **Calendar** (month view, events
+  saved in `home/.config/calendar.txt`), **Paint** (brush, eraser, shapes,
+  fill, undo; saves 24-bit BMP files to `home/Pictures`), **Clock** (analog and
   digital clock, stopwatch with laps, countdown timer with a notification)
   and **Monitor** (CPU graph, memory, sortable process table).
 - ✅ C/C++ SDK (`sdk/c`): header, crt0, libc subset, C++ runtime; C and C++
