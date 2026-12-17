@@ -215,11 +215,14 @@ connecting, the desktop sends `SETTINGS`, and again on every change.
 | 5 `CLOSE` | app → desktop | `id` | Close (animated). |
 | 6 `GET_SETTINGS` | app → desktop | — | Reply: `SETTINGS`. |
 | 8 `NOTIFY` | app → desktop | `title` NUL `body` (UTF-8, after the opcode) | Show a notification banner (also kept in the notification centre). Title ≤ 40, body ≤ 120 characters; longer text is cut. |
+| 9 `BUFFER` | app → desktop | `id, w, h` + attached shared memory | Replace the window's pixel buffer (the answer to `RESIZED`). Same size rules as `CREATE`. |
+| 10 `LIMITS` | app → desktop | `id, min_w, min_h` | The window may be resized (edges and corners) and maximized, down to this content size. Without it a window keeps its size and its maximize button is disabled. |
 | 7 `SET_SETTING` | app → desktop | `key, value` | Change a desktop setting (the Settings app): 1 accent (`0xRRGGBB`), 2 animations, 3 shared-element transitions, 4 cursor theme (0–2), 5 brightness (30–100), 6 volume (0–100). |
 | 100 `CREATED` | desktop → app | `id` | |
-| 101 `MOUSE` | desktop → app | `id, kind, x, y, extra` | Content coordinates. `kind`: 0 move (`extra` = button held), 1 down, 2 up, 3 leave, 4 wheel (`extra` = notches, positive towards the user). After a press, moves and the release go to the same window even outside it. |
+| 101 `MOUSE` | desktop → app | `id, kind, x, y, extra` | Content coordinates. `kind`: 0 move (`extra` = button held), 1 down, 2 up, 3 leave, 4 wheel (`extra` = notches, positive towards the user), 5 right button pressed (open a context menu). After a press, moves and the release go to the same window even outside it. |
 | 102 `KEY` | desktop → app | `id, byte` | Console-protocol bytes (see below) for the focused window. |
 | 104 `CLOSE_REQUESTED` | desktop → app | `id` | The user clicked the close button; the app decides (e.g. ask to save). |
+| 106 `RESIZED` | desktop → app | `id, w, h` | The content area is now `w`x`h`: draw at that size and send `BUFFER`. Until the new buffer arrives the desktop shows the last frame unscaled. |
 | 105 `SETTINGS` | desktop → app | `accent, animations, transitions, cursor_theme, brightness, volume, wallpaper` | |
 
 Windows of a disconnected client close automatically. Window ids are only

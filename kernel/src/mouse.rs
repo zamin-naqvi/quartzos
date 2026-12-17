@@ -17,6 +17,8 @@ static MOUSE_X: AtomicI32 = AtomicI32::new(100);
 static MOUSE_Y: AtomicI32 = AtomicI32::new(100);
 static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static CLICK_LATCH: AtomicBool = AtomicBool::new(false);
+static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+static RCLICK_LATCH: AtomicBool = AtomicBool::new(false);
 static MAX_X: AtomicI32 = AtomicI32::new(1279);
 static MAX_Y: AtomicI32 = AtomicI32::new(799);
 
@@ -161,21 +163,33 @@ pub fn on_byte(byte: u8) {
             let dx = st.bytes[1] as i8 as i32;
             let dy = st.bytes[2] as i8 as i32;
             // Screen Y grows downward; PS/2 mouse Y grows upward.
-            move_by(dx, -dy, flags & 0x01 != 0, 0);
+            move_by(dx, -dy, flags & 0x03, 0);
         }
     }
 }
 
-fn set_left(left: bool) {
+/// Button bits: 1 left, 2 right.
+fn set_buttons(b: u8) {
+    let left = b & 1 != 0;
     if left && !LEFT_DOWN.load(Ordering::Relaxed) {
         CLICK_LATCH.store(true, Ordering::Relaxed); // press edge
     }
     LEFT_DOWN.store(left, Ordering::Relaxed);
+    let right = b & 2 != 0;
+    if right && !RIGHT_DOWN.load(Ordering::Relaxed) {
+        RCLICK_LATCH.store(true, Ordering::Relaxed);
+    }
+    RIGHT_DOWN.store(right, Ordering::Relaxed);
+}
+
+/// Consume a pending right-click (press edge).
+pub fn take_right_click() -> bool {
+    RCLICK_LATCH.swap(false, Ordering::Relaxed)
 }
 
 /// Relative motion in screen directions (y grows downwards), from any
 /// pointing device (PS/2, USB mouse). `wheel` > 0 scrolls towards the user.
-pub fn move_by(dx: i32, dy: i32, left: bool, wheel: i32) {
+pub fn move_by(dx: i32, dy: i32, buttons: u8, wheel: i32) {
     let nx = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, MAX_X.load(Ordering::Relaxed));
     let ny = (MOUSE_Y.load(Ordering::Relaxed) + dy).clamp(0, MAX_Y.load(Ordering::Relaxed));
     MOUSE_X.store(nx, Ordering::Relaxed);
@@ -183,11 +197,11 @@ pub fn move_by(dx: i32, dy: i32, left: bool, wheel: i32) {
     if wheel != 0 {
         WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
-    set_left(left);
+    set_buttons(buttons);
 }
 
 /// Absolute position from a tablet-style device: `x`, `y` in `0..=max`.
-pub fn move_to_abs(x: u32, y: u32, max_x: u32, max_y: u32, left: bool, wheel: i32) {
+pub fn move_to_abs(x: u32, y: u32, max_x: u32, max_y: u32, buttons: u8, wheel: i32) {
     let w = MAX_X.load(Ordering::Relaxed) as i64;
     let h = MAX_Y.load(Ordering::Relaxed) as i64;
     let nx = (x.min(max_x) as i64 * w / max_x.max(1) as i64) as i32;
@@ -197,7 +211,7 @@ pub fn move_to_abs(x: u32, y: u32, max_x: u32, max_y: u32, left: bool, wheel: i3
     if wheel != 0 {
         WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
-    set_left(left);
+    set_buttons(buttons);
 }
 
 /// Current cursor position.

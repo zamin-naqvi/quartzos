@@ -14,13 +14,27 @@
 
 use libquartz::abi::win;
 use libquartz::fs::{self, DirEntry};
-use libquartz::gui::{self, theme, Canvas, Event, Icon, Rect, Tween, Ui, Window};
+use libquartz::gui::{self, theme, ContextMenu, Canvas, Event, Icon, Rect, Tween, Ui, Window};
 use libquartz::prelude::*;
 
 libquartz::entry!(main);
 
-const W: i32 = 780;
-const H: i32 = 500;
+const INIT_W: i32 = 780;
+const INIT_H: i32 = 500;
+
+// Live window size (the window can be resized and maximized).
+static WIN_W: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_W);
+static WIN_H: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_H);
+fn win_w() -> i32 {
+    WIN_W.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn win_h() -> i32 {
+    WIN_H.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn set_size(win: &Window) {
+    WIN_W.store(win.w, core::sync::atomic::Ordering::Relaxed);
+    WIN_H.store(win.h, core::sync::atomic::Ordering::Relaxed);
+}
 const SIDE: i32 = 190;
 const TOOL: i32 = 52;
 const TILE_W: i32 = 112;
@@ -45,6 +59,7 @@ enum Mode {
 struct App {
     win: Window,
     ui: Ui,
+    menu: ContextMenu,
     dir: String,
     back: Vec<String>,
     entries: Vec<DirEntry>,
@@ -65,17 +80,19 @@ struct App {
 }
 
 fn main(args: Args) -> i32 {
-    let win = match Window::open("Files", W as u32, H as u32) {
+    let win = match Window::open("Files", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
             process::debug_log(&format!("files: no window service: {}\n", e.name()));
             return 1;
         }
     };
+    win.set_resizable(560, 360);
     let start = args.get(1).unwrap_or("home").to_string();
     let mut app = App {
         win,
         ui: Ui::default(),
+        menu: ContextMenu::default(),
         dir: String::new(),
         back: Vec::new(),
         entries: Vec::new(),
@@ -165,7 +182,7 @@ impl App {
     }
 
     fn content_rect() -> Rect {
-        Rect::new(SIDE + 1, TOOL + 1, W - SIDE - 1, H - TOOL - 29)
+        Rect::new(SIDE + 1, TOOL + 1, win_w() - SIDE - 1, win_h() - TOOL - 29)
     }
 
     fn tile_rect(&self, i: usize) -> Rect {
@@ -246,6 +263,8 @@ impl App {
                     return 0;
                 }
                 Event::Key(k) => self.key = Some(k),
+                Event::RightClick { x, y } => self.right_click(x, y),
+                Event::Key(0x1b) if self.menu.is_open() => self.menu.close(),
                 Event::Wheel(d) => self.scroll_by(d * 48),
                 Event::Arrow(b'B') => self.scroll_by(48),
                 Event::Arrow(b'A') => self.scroll_by(-48),
@@ -259,6 +278,49 @@ impl App {
             self.fade.step();
             self.frame();
             needs_frame = self.ui.down;
+        }
+    }
+
+    fn right_click(&mut self, x: i32, y: i32) {
+        if !matches!(self.mode, Mode::Browse) {
+            return;
+        }
+        let writable = fs::writable(&format!("{}/x", self.dir));
+        let hit = if Self::content_rect().contains(x, y) {
+            (0..self.entries.len()).find(|&i| self.tile_rect(i).contains(x, y))
+        } else {
+            None
+        };
+        match hit {
+            Some(i) => {
+                self.sel = Some(i);
+                let e = &self.entries[i];
+                let text = !e.is_dir && fs::writable(&e.path);
+                let own = fs::writable(&e.path);
+                self.menu.show(
+                    x,
+                    y,
+                    &[
+                        ("Open", M_OPEN, true),
+                        ("Open in Notes", M_NOTES, text),
+                        (" ", 0, false),
+                        ("Rename", M_RENAME, own && !e.is_dir),
+                        ("Duplicate", M_DUP, own && !e.is_dir),
+                        ("Delete", M_DELETE, own),
+                    ],
+                );
+            }
+            None => self.menu.show(
+                x,
+                y,
+                &[
+                    ("New Folder", M_NEWDIR, writable),
+                    ("New Text File", M_NEWFILE, writable),
+                    (" ", 0, false),
+                    ("Refresh", M_REFRESH, true),
+                    ("Go Up", M_UP, !self.dir.is_empty()),
+                ],
+            ),
         }
     }
 
@@ -293,18 +355,20 @@ impl App {
     }
 
     fn frame(&mut self) {
+        set_size(&self.win);
         let accent = self.win.accent();
         let now = process::clock_ms();
         let key = self.key;
         let mut actions: Vec<Action> = Vec::new();
         {
             let ui = &mut self.ui;
+            self.menu.begin(ui);
             let mut c = self.win.canvas();
             c.clear(theme::BG);
 
             // ---- sidebar
-            c.fill(Rect::new(0, 0, SIDE, H), theme::SIDEBAR);
-            c.fill(Rect::new(SIDE, 0, 1, H), theme::BORDER);
+            c.fill(Rect::new(0, 0, SIDE, win_h()), theme::SIDEBAR);
+            c.fill(Rect::new(SIDE, 0, 1, win_h()), theme::BORDER);
             c.text("Places", 18, 16, 12, true, theme::DIM);
             for (i, (name, path, ic)) in PLACES.iter().enumerate() {
                 let r = Rect::new(8, 38 + i as i32 * 36, SIDE - 16, 32);
@@ -336,7 +400,7 @@ impl App {
             }
             c.text(&gui::ellipsize(title, 18, true, 220), SIDE + 118, 16, 18, true, theme::INK);
             let writable_here = self.dir == "home" || fs::writable(&format!("{}/x", self.dir));
-            let mut tx = W - 12;
+            let mut tx = win_w() - 12;
             let mut tool = |c: &mut Canvas, ui: &mut Ui, ic: Icon, en: bool| -> bool {
                 tx -= 36;
                 ui.icon_button(c, Rect::new(tx, 10, 32, 32), ic, en)
@@ -358,7 +422,7 @@ impl App {
             if tool(&mut c, ui, Icon::FolderPlus, writable_here) {
                 actions.push(Action::NewFolder);
             }
-            c.fill(Rect::new(SIDE + 1, TOOL, W - SIDE - 1, 1), theme::BORDER);
+            c.fill(Rect::new(SIDE + 1, TOOL, win_w() - SIDE - 1, 1), theme::BORDER);
 
             // ---- grid
             let area = Self::content_rect();
@@ -400,7 +464,7 @@ impl App {
                     c.text(&s, r.x + (r.w - sw) / 2, r.y + 80, 12, false, theme::DIM);
                 }
             }
-            c.clip = Rect::new(0, 0, W, H);
+            c.clip = Rect::new(0, 0, win_w(), win_h());
 
             // folder morph overlay (shared element)
             if t < 1000 && matches!(self.mode, Mode::Browse) {
@@ -413,23 +477,23 @@ impl App {
             }
 
             // ---- status bar
-            c.fill(Rect::new(SIDE + 1, H - 28, W - SIDE - 1, 1), theme::BORDER);
+            c.fill(Rect::new(SIDE + 1, win_h() - 28, win_w() - SIDE - 1, 1), theme::BORDER);
             let info = if now - self.status_at < 4000 && !self.status.is_empty() {
                 self.status.clone()
             } else {
                 let loc = if writable_here { "your files (kept until reboot)" } else { "read-only boot image" };
                 format!("{} items  -  {loc}", self.entries.len())
             };
-            c.text(&info, SIDE + 16, H - 22, 12, false, theme::DIM);
+            c.text(&info, SIDE + 16, win_h() - 22, 12, false, theme::DIM);
             if now < self.confirm_delete {
-                c.text("Click delete again to confirm", W - 220, H - 22, 12, true, theme::RED);
+                c.text("Click delete again to confirm", win_w() - 220, win_h() - 22, 12, true, theme::RED);
             }
 
             // ---- preview overlay (tile grows into the panel)
             if let Mode::Preview { path, text, from } = &self.mode {
-                let full = Rect::new(SIDE + 24, TOOL + 16, W - SIDE - 48, H - TOOL - 60);
+                let full = Rect::new(SIDE + 24, TOOL + 16, win_w() - SIDE - 48, win_h() - TOOL - 60);
                 let r = Rect::lerp(*from, full, self.morph.cur);
-                c.fill_a(Rect::new(SIDE + 1, TOOL + 1, W - SIDE - 1, H - TOOL - 1), theme::BG, (self.morph.cur * 180 / 1000) as u32);
+                c.fill_a(Rect::new(SIDE + 1, TOOL + 1, win_w() - SIDE - 1, win_h() - TOOL - 1), theme::BG, (self.morph.cur * 180 / 1000) as u32);
                 c.shadow(r, 14);
                 c.round(r, 14, theme::CARD);
                 c.stroke(r, 14, theme::BORDER);
@@ -454,13 +518,13 @@ impl App {
                         c.text(line, r.x + 18, y, 14, false, theme::INK);
                         y += lh;
                     }
-                    c.clip = Rect::new(0, 0, W, H);
+                    c.clip = Rect::new(0, 0, win_w(), win_h());
                 }
             }
 
             // ---- rename bar
             if let Mode::Rename { name, .. } = &mut self.mode {
-                let bar = Rect::new(SIDE + 24, H - 78, W - SIDE - 48, 44);
+                let bar = Rect::new(SIDE + 24, win_h() - 78, win_w() - SIDE - 48, 44);
                 c.shadow(bar, 10);
                 c.round(bar, 10, theme::CARD);
                 c.text("Rename to", bar.x + 14, bar.y + 14, 13, true, theme::SUBINK);
@@ -469,6 +533,21 @@ impl App {
                 let ok = ui.button(&mut c, Rect::new(bar.x + bar.w - 100, bar.y + 7, 88, 30), "Rename", true, accent);
                 if enter || ok {
                     actions.push(Action::Rename);
+                }
+            }
+            if let Some(id) = self.menu.draw(&mut c, ui, accent) {
+                let sel = self.sel;
+                match id {
+                    M_OPEN => actions.extend(sel.map(Action::Open)),
+                    M_NOTES => actions.extend(sel.and_then(|i| self.entries.get(i)).map(|e| Action::OpenInNotes(e.path.clone()))),
+                    M_RENAME => actions.push(Action::StartRename),
+                    M_DUP => actions.push(Action::Duplicate),
+                    M_DELETE => actions.push(Action::DeleteNow),
+                    M_NEWDIR => actions.push(Action::NewFolder),
+                    M_NEWFILE => actions.push(Action::NewFile),
+                    M_REFRESH => actions.push(Action::Refresh),
+                    M_UP => actions.push(Action::Up),
+                    _ => {}
                 }
             }
             let hand = ui.hover_hand;
@@ -560,6 +639,36 @@ impl App {
                     self.sel = self.entries.iter().position(|e| e.path == to);
                 }
             }
+            Action::Open(i) => self.open(i),
+            Action::Refresh => {
+                self.reload();
+                self.set_status(String::from("refreshed"));
+            }
+            Action::DeleteNow => {
+                if let Some(e) = self.sel.and_then(|s| self.entries.get(s)).cloned() {
+                    match fs::delete(&e.path) {
+                        Ok(()) => self.set_status(format!("deleted {}", e.name)),
+                        Err(err) => self.set_status(format!("cannot delete: {}", err.name())),
+                    }
+                    self.sel = None;
+                    self.reload();
+                }
+            }
+            Action::Duplicate => {
+                if let Some(e) = self.sel.and_then(|s| self.entries.get(s)).cloned() {
+                    let (base, ext) = match e.name.rfind('.') {
+                        Some(i) if i > 0 => (format!("{} copy", &e.name[..i]), String::from(&e.name[i..])),
+                        _ => (format!("{} copy", e.name), String::new()),
+                    };
+                    let to = self.unique(&base, &ext);
+                    match fs::read(&e.path).and_then(|d| fs::write(&to, &d)) {
+                        Ok(()) => self.set_status(format!("duplicated {}", e.name)),
+                        Err(err) => self.set_status(format!("cannot duplicate: {}", err.name())),
+                    }
+                    self.reload();
+                    self.sel = self.entries.iter().position(|x| x.path == to);
+                }
+            }
             Action::ClosePreview => self.mode = Mode::Browse,
             Action::OpenInNotes(p) => match process::spawn("bin/notes", &[p.as_str()], None) {
                 Ok(_) => self.mode = Mode::Browse,
@@ -574,7 +683,21 @@ impl App {
     }
 }
 
+const M_OPEN: u32 = 1;
+const M_NOTES: u32 = 2;
+const M_RENAME: u32 = 3;
+const M_DUP: u32 = 4;
+const M_DELETE: u32 = 5;
+const M_NEWDIR: u32 = 10;
+const M_NEWFILE: u32 = 11;
+const M_REFRESH: u32 = 12;
+const M_UP: u32 = 13;
+
 enum Action {
+    Open(usize),
+    Refresh,
+    DeleteNow,
+    Duplicate,
     Go(String),
     Back,
     Up,

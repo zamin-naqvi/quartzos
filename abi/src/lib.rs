@@ -174,6 +174,12 @@ pub mod win {
     /// `NOTIFY` app → desktop: `title` NUL `body` (UTF-8) after the opcode.
     /// Shows a notification banner and adds it to the notification centre.
     pub const NOTIFY: u32 = 8;
+    /// `BUFFER` app → desktop: `id, w, h` + attached shared memory: replace
+    /// the window's pixel buffer (the answer to `RESIZED`).
+    pub const BUFFER: u32 = 9;
+    /// `LIMITS` app → desktop: `id, min_w, min_h`: the window may be resized
+    /// and maximized, down to this content size.
+    pub const LIMITS: u32 = 10;
 
     pub const CREATED: u32 = 100;
     pub const MOUSE: u32 = 101;
@@ -181,12 +187,17 @@ pub mod win {
     pub const FOCUS: u32 = 103;
     pub const CLOSE_REQUESTED: u32 = 104;
     pub const SETTINGS: u32 = 105;
+    /// `RESIZED` desktop → app: `id, w, h`: the content area is now `w`x`h`;
+    /// draw at that size and send `BUFFER`.
+    pub const RESIZED: u32 = 106;
 
     pub const MOUSE_MOVE: u32 = 0;
     pub const MOUSE_DOWN: u32 = 1;
     pub const MOUSE_UP: u32 = 2;
     pub const MOUSE_LEAVE: u32 = 3;
     pub const MOUSE_WHEEL: u32 = 4;
+    /// Right button pressed (context menus).
+    pub const MOUSE_RDOWN: u32 = 5;
 
     pub const CURSOR_ARROW: u32 = 0;
     pub const CURSOR_HAND: u32 = 1;

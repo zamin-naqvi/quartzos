@@ -751,6 +751,30 @@ impl Canvas {
         }
     }
 
+    /// Copy the top-left `w` x `h` pixels of a `bw`-wide shared-memory
+    /// buffer at 1:1 (no scaling), e.g. while a window is being resized.
+    pub fn blit_shm_crop(&mut self, x: i32, y: i32, w: i32, h: i32, frames: &[u64], bw: u32, bh: u32) {
+        let native = self.rs == 16 && self.gs == 8 && self.bs == 0;
+        let (w, h) = (w.min(bw as i32), h.min(bh as i32));
+        for j in 0..h.max(0) {
+            let py = y + j;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let row = py as usize * self.w;
+            for i in 0..w.max(0) {
+                let px = x + i;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let idx = j as usize * bw as usize + i as usize;
+                let f = frames[idx / 1024];
+                let v = unsafe { (crate::vmm::phys_to_virt(f) as *const u32).add(idx % 1024).read() } & 0x00ff_ffff;
+                self.buf[row + px as usize] = if native { v } else { self.pack(((v >> 16) as u8, (v >> 8) as u8, v as u8)) };
+            }
+        }
+    }
+
     /// Copy only a sub-rectangle of the backbuffer to the framebuffer.
     /// Used to restore clean UI under the moving cursor (damage repaint).
     pub fn present_region(&self, x: i32, y: i32, w: i32, h: i32) {

@@ -17,6 +17,37 @@ pub enum Shape {
     Arrow,
     Hand,
     Text,
+    /// Window edge resize: left-right, up-down, and the two diagonals.
+    ResizeH,
+    ResizeV,
+    ResizeNwse,
+    ResizeNesw,
+}
+
+pub const SHAPES: [Shape; 7] = [Shape::Arrow, Shape::Hand, Shape::Text, Shape::ResizeH, Shape::ResizeV, Shape::ResizeNwse, Shape::ResizeNesw];
+
+impl Shape {
+    pub fn index(self) -> usize {
+        SHAPES.iter().position(|&s| s == self).unwrap_or(0)
+    }
+}
+
+/// A double-headed arrow through the sprite centre, rotated by (cos, sin).
+fn double_arrow(c: f32, s: f32) -> Vec<(f32, f32)> {
+    let base: [(f32, f32); 10] = [
+        (-9.5, 0.0),
+        (-4.5, -5.0),
+        (-4.5, -1.8),
+        (4.5, -1.8),
+        (4.5, -5.0),
+        (9.5, 0.0),
+        (4.5, 5.0),
+        (4.5, 1.8),
+        (-4.5, 1.8),
+        (-4.5, 5.0),
+    ];
+    let m = SIZE as f32 / 2.0;
+    base.iter().map(|&(x, y)| (m + x * c - y * s, m + x * s + y * c)).collect()
 }
 
 pub const THEME_NAMES: [&str; 3] = ["Midnight", "Snow", "Accent"];
@@ -182,6 +213,17 @@ pub fn build(shape: Shape, theme: u32, accent: Rgb) -> Sprite {
                 }
             }
             Sprite { rgba: compose(&mask, fill, outline), hot }
+        }
+        Shape::ResizeH | Shape::ResizeV | Shape::ResizeNwse | Shape::ResizeNesw => {
+            const D: f32 = 0.70710677;
+            let (c, s) = match shape {
+                Shape::ResizeH => (1.0, 0.0),
+                Shape::ResizeV => (0.0, 1.0),
+                Shape::ResizeNwse => (D, D),
+                _ => (D, -D),
+            };
+            let m = SIZE as i32 / 2;
+            Sprite { rgba: compose(&poly_mask(&double_arrow(c, s)), fill, outline), hot: (m, m) }
         }
         Shape::Text => {
             let mut mask = vec![0u8; SIZE * SIZE];

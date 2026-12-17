@@ -15,8 +15,22 @@ use libquartz::prelude::*;
 
 libquartz::entry!(main);
 
-const W: i32 = 700;
-const H: i32 = 520;
+const INIT_W: i32 = 700;
+const INIT_H: i32 = 520;
+
+// Live window size (the window can be resized and maximized).
+static WIN_W: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_W);
+static WIN_H: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_H);
+fn win_w() -> i32 {
+    WIN_W.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn win_h() -> i32 {
+    WIN_H.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn set_size(win: &Window) {
+    WIN_W.store(win.w, core::sync::atomic::Ordering::Relaxed);
+    WIN_H.store(win.h, core::sync::atomic::Ordering::Relaxed);
+}
 const PAD: i32 = 20;
 const HIST: usize = 60;
 const TABLE_Y: i32 = 176;
@@ -57,13 +71,14 @@ struct App {
 }
 
 fn main(_args: Args) -> i32 {
-    let win = match Window::open("Monitor", W as u32, H as u32) {
+    let win = match Window::open("Monitor", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
             process::debug_log(&format!("monitor: no window service: {}\n", e.name()));
             return 1;
         }
     };
+    win.set_resizable(560, 400);
     let mut app = App {
         win,
         ui: Ui::default(),
@@ -194,7 +209,7 @@ impl App {
     }
 
     fn visible() -> usize {
-        ((H - TABLE_Y - 34 - 12) / ROW_H) as usize
+        ((win_h() - TABLE_Y - 34 - 12) / ROW_H) as usize
     }
 
     fn move_sel(&mut self, d: i32) {
@@ -212,6 +227,7 @@ impl App {
     }
 
     fn frame(&mut self) {
+        set_size(&self.win);
         let accent = self.win.accent();
         let mut sort_click: Option<usize> = None;
         let mut row_click: Option<u64> = None;
@@ -219,7 +235,7 @@ impl App {
             let ui = &mut self.ui;
             let mut c = self.win.canvas();
             c.clear(theme::BG);
-            let cw = (W - 2 * PAD - 2 * 14) / 3;
+            let cw = (win_w() - 2 * PAD - 2 * 14) / 3;
             let card = |i: i32| Rect::new(PAD + i * (cw + 14), PAD, cw, 132);
 
             // CPU card with a 60-second graph
@@ -263,7 +279,7 @@ impl App {
             c.text(&format!("Up {}", fmt_uptime(self.info.uptime_ms)), r.x + 14, r.y + 100, 12, false, theme::DIM);
 
             // process table
-            let t = Rect::new(PAD, TABLE_Y, W - 2 * PAD, H - TABLE_Y - PAD);
+            let t = Rect::new(PAD, TABLE_Y, win_w() - 2 * PAD, win_h() - TABLE_Y - PAD);
             c.shadow(t, 12);
             c.round(t, 12, theme::CARD);
             for (i, &(title, x, right)) in COLS.iter().enumerate() {

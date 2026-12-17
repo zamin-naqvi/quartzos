@@ -313,15 +313,15 @@ impl Pointer {
             },
             None => r,
         };
-        let left = self.buttons.is_some_and(|f| bits(data, &f) & 1 != 0);
+        let buttons = self.buttons.map_or(0, |f| (bits(data, &f) & 3) as u8);
         // HID wheel: positive = away from the user; ours: towards the user.
         let wheel = self.wheel.map_or(0, |f| -bits(data, &f));
         let (Some(fx), Some(fy)) = (self.x, self.y) else { return };
         let (x, y) = (bits(data, &fx), bits(data, &fy));
         if fx.abs {
-            mouse::move_to_abs(x.max(0) as u32, y.max(0) as u32, fx.max.max(1) as u32, fy.max.max(1) as u32, left, wheel);
+            mouse::move_to_abs(x.max(0) as u32, y.max(0) as u32, fx.max.max(1) as u32, fy.max.max(1) as u32, buttons, wheel);
         } else {
-            mouse::move_by(x, y, left, wheel);
+            mouse::move_by(x, y, buttons, wheel);
         }
     }
 }

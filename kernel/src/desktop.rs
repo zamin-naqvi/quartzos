@@ -112,7 +112,48 @@ struct ExtWin {
     cursor: u32,
     /// The launcher app this window belongs to (for the dock and transitions).
     app: Option<usize>,
+    /// Sent `LIMITS`: may be resized/maximized down to this content size.
+    resizable: bool,
+    min_w: u32,
+    min_h: u32,
+    /// Content size last asked for with `RESIZED`, and when.
+    want: (u32, u32),
+    asked_at: u64,
 }
+
+/// An edge drag in progress: window, edges (1 left, 2 right, 4 top,
+/// 8 bottom), pointer and window rect at the start.
+#[derive(Clone, Copy)]
+struct Resize {
+    app: usize,
+    edges: u8,
+    mx: i32,
+    my: i32,
+    rect: (i32, i32, i32, i32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAct {
+    Launch(usize),
+    Minimize(usize),
+    Maximize(usize),
+    Close(usize),
+    QuitApp(usize),
+    Lock,
+}
+
+/// A right-click menu.
+struct Menu {
+    x: i32,
+    y: i32,
+    w: i32,
+    items: Vec<(String, Option<MenuAct>)>, // None = separator
+}
+
+const MENU_ROW: i32 = 30;
+const MENU_SEP: i32 = 9;
+const EDGE: i32 = 6;
+const CORNER: i32 = 16;
 
 struct Client {
     cid: u64,
@@ -207,6 +248,10 @@ struct Shell {
     last_reap: u64,
     z: Vec<usize>,
     drag: Option<(usize, i32, i32)>,
+    resize: Option<Resize>,
+    menu: Option<Menu>,
+    /// Last title-bar click (window, time) for double-click.
+    title_click: (usize, u64),
     term: Terminal,
     notifs: Vec<Notif>,
     notif_open: bool,
@@ -377,6 +422,9 @@ impl Shell {
             last_reap: 0,
             z: vec![0],
             drag: None,
+            resize: None,
+            menu: None,
+            title_click: (usize::MAX, 0),
             term: Terminal::new(),
             notifs: Vec::new(),
             notif_open: false,
@@ -427,7 +475,7 @@ impl Shell {
     /// Moving the mouse then only blits a sprite — no full-screen repaint.
     fn build_cursor(&mut self) {
         let a = self.accent;
-        self.cursors = [cursor::Shape::Arrow, cursor::Shape::Hand, cursor::Shape::Text]
+        self.cursors = cursor::SHAPES
             .iter()
             .map(|&s| cursor::build(s, self.cursor_theme, a))
             .collect();
@@ -435,11 +483,7 @@ impl Shell {
     }
 
     fn sprite(&self) -> &cursor::Sprite {
-        let i = match self.cursor_shape {
-            cursor::Shape::Arrow => 0,
-            cursor::Shape::Hand => 1,
-            cursor::Shape::Text => 2,
-        };
+        let i = self.cursor_shape.index();
         &self.cursors[i]
     }
 
@@ -457,11 +501,7 @@ impl Shell {
             cv.present_region(ox, oy, s, s);
         }
         self.cursor_force = false;
-        let spr = &self.cursors[match self.cursor_shape {
-            cursor::Shape::Arrow => 0,
-            cursor::Shape::Hand => 1,
-            cursor::Shape::Text => 2,
-        }];
+        let spr = &self.cursors[self.cursor_shape.index()];
         cv.present_overlay(nx, ny, &spr.rgba, cursor::SIZE, cursor::SIZE);
         self.cursor_prev = Some((nx, ny));
     }
@@ -478,6 +518,21 @@ impl Shell {
         }
         if dock_hit(mx, my, self.w, self.h).is_some() {
             return Hand;
+        }
+        let edges = match self.resize {
+            Some(r) => r.edges,
+            None => self.top_at(mx, my).map_or(0, |i| self.edge_at(i, mx, my)),
+        };
+        if edges != 0 && self.menu.is_none() {
+            return match edges {
+                1 | 2 => ResizeH,
+                4 | 8 => ResizeV,
+                5 | 10 => ResizeNwse,
+                _ => ResizeNesw,
+            };
+        }
+        if self.menu.is_some() {
+            return if self.menu_hit(mx, my).is_some() { Hand } else { Arrow };
         }
         if let Some(i) = self.top_at(mx, my) {
             let (x, y, ww, _) = self.wins[i].rect();
@@ -767,12 +822,52 @@ impl Shell {
                     }
                 }
                 self.wins[slot] = w;
-                self.ext[slot] = Some(ExtWin { client: cid, id, shm, bw, bh, title, cursor: 0, app });
+                self.ext[slot] = Some(ExtWin {
+                    client: cid,
+                    id,
+                    shm,
+                    bw,
+                    bh,
+                    title,
+                    cursor: 0,
+                    app,
+                    resizable: false,
+                    min_w: bw,
+                    min_h: bh,
+                    want: (bw, bh),
+                    asked_at: 0,
+                });
                 raise(&mut self.z, slot);
                 self.send_to(cid, wmsg(&[win::CREATED, id]));
                 self.dirty = true;
             }
             win::PRESENT => self.dirty = true,
+            win::BUFFER => {
+                let (Some(id), Some(bw), Some(bh)) = (win::word(d, 1), win::word(d, 2), win::word(d, 3)) else { return };
+                let Some(Object::Shm(shm)) = m.handle else { return };
+                if bw == 0 || bh == 0 || bw > win::MAX_DIM || bh > win::MAX_DIM || shm.size() < bw as u64 * bh as u64 * 4 {
+                    return;
+                }
+                if let Some(s) = ext_of(self, id) {
+                    if let Some(e) = self.ext[s].as_mut() {
+                        e.shm = shm;
+                        e.bw = bw;
+                        e.bh = bh;
+                    }
+                    self.dirty = true;
+                }
+            }
+            win::LIMITS => {
+                let (Some(id), Some(mw), Some(mh)) = (win::word(d, 1), win::word(d, 2), win::word(d, 3)) else { return };
+                if let Some(s) = ext_of(self, id) {
+                    if let Some(e) = self.ext[s].as_mut() {
+                        e.resizable = true;
+                        e.min_w = mw.clamp(120, win::MAX_DIM);
+                        e.min_h = mh.clamp(80, win::MAX_DIM);
+                    }
+                    self.dirty = true;
+                }
+            }
             win::TITLE => {
                 if let Some(s) = win::word(d, 1).and_then(|id| ext_of(self, id)) {
                     if let Some(e) = self.ext[s].as_mut() {
@@ -918,6 +1013,235 @@ impl Shell {
         dy
     }
 
+    /// Can this window be resized and maximized?
+    fn resizable(&self, i: usize) -> bool {
+        match &self.ext[i] {
+            Some(e) => e.resizable,
+            None => i < NAPPS,
+        }
+    }
+
+    /// Smallest outer size of a window.
+    fn min_size(&self, i: usize) -> (i32, i32) {
+        match &self.ext[i] {
+            Some(e) => (e.min_w as i32, e.min_h as i32 + TITLE_H),
+            None => (360, 260),
+        }
+    }
+
+    /// Which resize edges of window `i` are under (mx, my)?
+    fn edge_at(&self, i: usize, mx: i32, my: i32) -> u8 {
+        let w = &self.wins[i];
+        if w.maxed || w.min || w.closing || !self.resizable(i) {
+            return 0;
+        }
+        let (x, y, ww, hh) = w.rect();
+        if !inside(mx, my, x, y, ww, hh) {
+            return 0;
+        }
+        let mut e = 0u8;
+        let (l, r, t, b) = (mx - x, x + ww - 1 - mx, my - y, y + hh - 1 - my);
+        let near = |d: i32, other1: i32, other2: i32| d < EDGE || (d < CORNER && (other1 < CORNER || other2 < CORNER));
+        if near(l, t, b) {
+            e |= 1;
+        } else if near(r, t, b) {
+            e |= 2;
+        }
+        if t < 4 || (t < CORNER && (l < CORNER || r < CORNER)) {
+            e |= 4;
+        } else if near(b, l, r) {
+            e |= 8;
+        }
+        // corners need both directions; a lone corner band is just an edge
+        if e & 3 != 0 && e & 12 == 0 && (l.min(r) >= EDGE) {
+            e &= !3;
+        }
+        if e & 12 != 0 && e & 3 == 0 && (t.min(b) >= EDGE) && t >= 4 {
+            e &= !12;
+        }
+        e
+    }
+
+    /// Ask a program window to redraw at the size its window frame now has.
+    fn sync_size(&mut self, i: usize, now: u64, force: bool) {
+        let (tx, ty, tw, th) = self.target_rect(i);
+        let _ = (tx, ty);
+        let (cw, ch) = ((tw as i32).max(1) as u32, ((th as i32) - TITLE_H).max(1) as u32);
+        let Some(e) = self.ext[i].as_mut() else { return };
+        if !e.resizable || e.want == (cw, ch) {
+            return;
+        }
+        if !force && now.wrapping_sub(e.asked_at) < 60 {
+            return;
+        }
+        let (cw, ch) = (cw.min(win::MAX_DIM), ch.min(win::MAX_DIM));
+        e.want = (cw, ch);
+        e.asked_at = now;
+        let (cid, id) = (e.client, e.id);
+        self.send_to(cid, wmsg(&[win::RESIZED, id, cw, ch]));
+    }
+
+    fn toggle_max(&mut self, i: usize) {
+        if !self.resizable(i) {
+            return;
+        }
+        self.wins[i].maxed = !self.wins[i].maxed;
+        self.sync_size(i, apic::now_ms(), true);
+        self.dirty = true;
+    }
+
+    fn quit_app(&mut self, app: usize) {
+        for i in self.app_windows(app) {
+            if let Some(e) = &self.ext[i] {
+                let (cid, id) = (e.client, e.id);
+                self.send_to(cid, wmsg(&[win::CLOSE_REQUESTED, id]));
+            } else {
+                self.close_app(i);
+            }
+        }
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32, items: Vec<(String, Option<MenuAct>)>) {
+        let w = items.iter().map(|(t, _)| font::measure(t, F_BODY, false)).max().unwrap_or(80) + 40;
+        let w = w.max(170);
+        let h: i32 = items.iter().map(|(_, a)| if a.is_some() { MENU_ROW } else { MENU_SEP }).sum::<i32>() + 12;
+        let x = x.min(self.w - w - 6).max(6);
+        let y = if y + h > self.h - 6 { (y - h).max(6) } else { y };
+        self.menu = Some(Menu { x, y, w, items });
+        self.dirty = true;
+    }
+
+    fn menu_height(m: &Menu) -> i32 {
+        m.items.iter().map(|(_, a)| if a.is_some() { MENU_ROW } else { MENU_SEP }).sum::<i32>() + 12
+    }
+
+    /// Index of the menu item under (mx, my).
+    fn menu_hit(&self, mx: i32, my: i32) -> Option<usize> {
+        let m = self.menu.as_ref()?;
+        if !inside(mx, my, m.x, m.y, m.w, Self::menu_height(m)) {
+            return None;
+        }
+        let mut y = m.y + 6;
+        for (k, (_, a)) in m.items.iter().enumerate() {
+            let h = if a.is_some() { MENU_ROW } else { MENU_SEP };
+            if a.is_some() && my >= y && my < y + h {
+                return Some(k);
+            }
+            y += h;
+        }
+        None
+    }
+
+    fn run_menu(&mut self, act: MenuAct) {
+        match act {
+            MenuAct::Launch(app) => {
+                if program_of(app).is_some() {
+                    let (ix, iy, s) = self.dock_icon_rect(app);
+                    self.launch(app, Some((ix, iy, s, s)));
+                } else {
+                    self.open_app(app, None);
+                }
+            }
+            MenuAct::Minimize(i) => self.wins[i].min = true,
+            MenuAct::Maximize(i) => self.toggle_max(i),
+            MenuAct::Close(i) => {
+                if let Some(e) = &self.ext[i] {
+                    let (cid, id) = (e.client, e.id);
+                    self.send_to(cid, wmsg(&[win::CLOSE_REQUESTED, id]));
+                } else {
+                    self.close_app(i);
+                }
+            }
+            MenuAct::QuitApp(app) => self.quit_app(app),
+            MenuAct::Lock => self.locked = true,
+        }
+        self.dirty = true;
+    }
+
+    /// Right button pressed somewhere: open the menu for that spot, or let
+    /// the program under the pointer show its own.
+    fn right_click(&mut self) {
+        let (mx, my) = (self.mx, self.my);
+        if self.menu.take().is_some() {
+            self.dirty = true;
+            return;
+        }
+        if self.locked || self.lib_open {
+            return;
+        }
+        if let Some(i) = self.top_at(mx, my) {
+            let (x, y, _, _) = self.wins[i].rect();
+            raise(&mut self.z, i);
+            self.dirty = true;
+            if my >= y + TITLE_H {
+                if let Some(e) = &self.ext[i] {
+                    let (cid, id) = (e.client, e.id);
+                    let (cx, cy) = (mx - x, my - y - TITLE_H);
+                    self.send_to(cid, wmsg(&[win::MOUSE, id, win::MOUSE_RDOWN, cx as u32, cy as u32, 0]));
+                    return;
+                }
+            }
+            let mut items = vec![(String::from("Minimize"), Some(MenuAct::Minimize(i)))];
+            if self.resizable(i) {
+                let label = if self.wins[i].maxed { "Restore size" } else { "Maximize" };
+                items.push((String::from(label), Some(MenuAct::Maximize(i))));
+            }
+            items.push((String::new(), None));
+            items.push((String::from("Close window"), Some(MenuAct::Close(i))));
+            self.open_menu(mx, my, items);
+            return;
+        }
+        if let Some(app) = dock_hit(mx, my, self.w, self.h) {
+            let running = self.app_running(app) || (self.wins[app].open && app < NAPPS);
+            let mut items = vec![(String::from(if running { "Show" } else { "Open" }), Some(MenuAct::Launch(app)))];
+            if running {
+                if let Some(&w) = self.app_windows(app).last() {
+                    items.push((String::from("Minimize"), Some(MenuAct::Minimize(w))));
+                }
+                items.push((String::new(), None));
+                items.push((format!("Quit {}", APP_NAMES[app]), Some(MenuAct::QuitApp(app))));
+            }
+            let (ix, iy, _) = self.dock_icon_rect(app);
+            self.open_menu(ix, iy - 8 - 40 * items.len() as i32, items);
+            return;
+        }
+        if my < 50 {
+            return; // menu-bar pills
+        }
+        let items = vec![
+            (String::from("Open Files"), Some(MenuAct::Launch(1))),
+            (String::from("Open Terminal"), Some(MenuAct::Launch(0))),
+            (String::from("New Note"), Some(MenuAct::Launch(7))),
+            (String::new(), None),
+            (String::from("Settings"), Some(MenuAct::Launch(3))),
+            (String::from("Lock Screen"), Some(MenuAct::Lock)),
+        ];
+        self.open_menu(mx, my, items);
+    }
+
+    fn draw_menu(&self, cv: &mut Canvas) {
+        let Some(m) = &self.menu else { return };
+        let h = Self::menu_height(m);
+        soft_shadow(cv, m.x, m.y, m.w, h, 10);
+        cv.mica(m.x, m.y, m.w, h, 10, &self.blur, (250, 250, 252), 228);
+        cv.stroke_round(m.x, m.y, m.w, h, 10, BORDER, 200, 1.0);
+        let hover = self.menu_hit(self.mx, self.my);
+        let mut y = m.y + 6;
+        for (k, (label, a)) in m.items.iter().enumerate() {
+            if a.is_none() {
+                cv.fill_rect((m.x + 12) as usize, (y + MENU_SEP / 2) as usize, (m.w - 24) as usize, 1, BORDER);
+                y += MENU_SEP;
+                continue;
+            }
+            let hot = hover == Some(k);
+            if hot {
+                cv.fill_round(m.x + 6, y, m.w - 12, MENU_ROW, 6, self.accent, 255);
+            }
+            font::draw(cv, label, m.x + 18, y + 7, if hot { WHITE } else { INK }, F_BODY, false);
+            y += MENU_ROW;
+        }
+    }
+
     fn work_area(&self) -> (i32, i32, i32, i32) {
         (10, 54, self.w - 20, self.dock_top() - 54 - 8)
     }
@@ -1054,6 +1378,57 @@ impl Shell {
             }
         }
 
+        // edge resize
+        if let Some(r) = self.resize {
+            if down {
+                let (minw, minh) = self.min_size(r.app);
+                let (dx, dy) = (mx - r.mx, my - r.my);
+                let (mut x, mut y, mut w, mut h) = r.rect;
+                if r.edges & 1 != 0 {
+                    let nw = (w - dx).clamp(minw, x + w - 10);
+                    x += w - nw;
+                    w = nw;
+                }
+                if r.edges & 2 != 0 {
+                    w = (w + dx).clamp(minw, self.w - x - 10);
+                }
+                if r.edges & 4 != 0 {
+                    let nh = (h - dy).clamp(minh, y + h - 50);
+                    y += h - nh;
+                    h = nh;
+                }
+                if r.edges & 8 != 0 {
+                    h = (h + dy).clamp(minh, self.h - y - 10);
+                }
+                let wn = &mut self.wins[r.app];
+                if (wn.nx, wn.ny, wn.nw, wn.nh) != (x, y, w, h) {
+                    wn.nx = x;
+                    wn.ny = y;
+                    wn.nw = w;
+                    wn.nh = h;
+                    wn.ax = x as f32;
+                    wn.ay = y as f32;
+                    wn.aw = w as f32;
+                    wn.ah = h as f32;
+                    self.dirty = true;
+                }
+                self.sync_size(r.app, now, false);
+            } else {
+                self.resize = None;
+                self.sync_size(r.app, now, true);
+                self.dirty = true;
+            }
+        }
+        // a window that finished a size animation gets its final size
+        for i in NAPPS..self.wins.len() {
+            if self.ext[i].as_ref().is_some_and(|e| e.resizable) && self.wins[i].open && !self.wins[i].min {
+                self.sync_size(i, now, false);
+            }
+        }
+        if mouse::take_right_click() {
+            self.right_click();
+        }
+
         // drag
         if let Some((app, ox, oy)) = self.drag {
             if down {
@@ -1154,6 +1529,9 @@ impl Shell {
                 }
             }
         }
+        if self.menu.is_some() {
+            s = s.wrapping_mul(131) ^ (0xB000 + self.menu_hit(self.mx, self.my).map_or(99, |k| k as u64));
+        }
         if self.lib_open {
             if let Some(a) = self.lib_hit(self.mx, self.my) {
                 s = s.wrapping_mul(131) ^ (0xA000 + a as u64);
@@ -1218,6 +1596,17 @@ impl Shell {
 
     fn handle_click(&mut self, now: u64) {
         let (mx, my) = (self.mx, self.my);
+
+        // an open menu takes the click
+        if self.menu.is_some() {
+            let hit = self.menu_hit(mx, my);
+            let act = hit.and_then(|k| self.menu.as_ref().and_then(|m| m.items[k].1));
+            self.menu = None;
+            if let Some(a) = act {
+                self.run_menu(a);
+            }
+            return;
+        }
 
         // App Library overlay swallows clicks
         if self.lib_open {
@@ -1291,6 +1680,12 @@ impl Shell {
             let (x, y, ww, hh) = self.wins[app].rect();
             if inside(mx, my, x, y, ww, hh) {
                 raise(&mut self.z, app);
+                let edges = self.edge_at(app, mx, my);
+                if edges != 0 {
+                    let w = self.wins[app];
+                    self.resize = Some(Resize { app, edges, mx, my, rect: (w.nx, w.ny, w.nw, w.nh) });
+                    return;
+                }
                 // window controls top-right: min, max, close
                 if inside(mx, my, x + ww - 30, y + 10, 20, 20) {
                     if let Some(e) = &self.ext[app] {
@@ -1300,15 +1695,28 @@ impl Shell {
                         self.close_app(app);
                     }
                 } else if inside(mx, my, x + ww - 54, y + 10, 20, 20) {
-                    // program windows have a fixed buffer size: no maximize
-                    if self.ext[app].is_none() {
-                        self.wins[app].maxed = !self.wins[app].maxed;
-                    }
+                    self.toggle_max(app);
                 } else if inside(mx, my, x + ww - 78, y + 10, 20, 20) {
                     self.wins[app].min = true;
                 } else if my < y + TITLE_H {
+                    // double-click the title bar: maximize / restore
+                    let dbl = now.wrapping_sub(self.title_click.1) < 400 && self.title_click.0 == app;
+                    self.title_click = (app, now);
+                    if dbl {
+                        self.toggle_max(app);
+                        return;
+                    }
                     if self.wins[app].maxed {
-                        self.wins[app].maxed = false;
+                        // dragging a maximized window restores it under the pointer
+                        let w = &mut self.wins[app];
+                        w.maxed = false;
+                        let fx = (mx - x) * w.nw / ww.max(1);
+                        w.nx = mx - fx;
+                        w.ny = y;
+                        self.sync_size(app, now, true);
+                        let w = self.wins[app];
+                        self.drag = Some((app, mx - w.nx, my - w.ny));
+                        return;
                     }
                     self.drag = Some((app, mx - x, my - y));
                 } else if self.ext[app].is_none() {
@@ -1636,6 +2044,7 @@ impl Shell {
         if self.lib_pos > 0.01 {
             self.draw_app_library(cv);
         }
+        self.draw_menu(cv);
         self.draw_ripples(cv, now);
         self.dim_brightness(cv);
     }
@@ -1835,7 +2244,8 @@ impl Shell {
             }
         };
         ctl(cv, x + ww - 78, if focused { (255, 189, 46) } else { (214, 214, 218) }, Icon::Minus, hovered);
-        ctl(cv, x + ww - 54, if focused { (48, 199, 136) } else { (214, 214, 218) }, Icon::Expand, hovered);
+        let can_max = self.resizable(app);
+        ctl(cv, x + ww - 54, if focused && can_max { (48, 199, 136) } else { (214, 214, 218) }, Icon::Expand, hovered && can_max);
         ctl(cv, x + ww - 30, if focused { (255, 95, 86) } else { (214, 214, 218) }, Icon::Close, hovered);
 
         font::draw_centered(cv, self.title(app), x, y + 10, ww, if focused { INK } else { DIM }, F_BODY, true);
@@ -1854,7 +2264,18 @@ impl Shell {
         }
 
         if let Some(e) = &self.ext[app] {
-            cv.blit_shm(x + 1, y + TITLE_H + 1, ww - 2, hh - TITLE_H - 2, e.shm.frames(), e.bw, e.bh, 10);
+            let (cw, ch) = (ww - 2, hh - TITLE_H - 2);
+            let (_, _, tw, th) = self.target_rect(app);
+            let settled = (w.aw - tw).abs() < 1.0 && (w.ah - th).abs() < 1.0;
+            if e.resizable && settled && (e.bw as i32 != ww || e.bh as i32 != hh - TITLE_H) {
+                // the app hasn't redrawn at the new size yet: show its last
+                // frame at 1:1 (no stretching) on the window background
+                let (bw, bh) = ((e.bw as i32).min(cw), (e.bh as i32).min(ch));
+                cv.fill_round(x + 1, y + TITLE_H + 1, cw, ch, 10, (250, 250, 252), 255);
+                cv.blit_shm_crop(x + 1, y + TITLE_H + 1, bw, bh, e.shm.frames(), e.bw, e.bh);
+            } else {
+                cv.blit_shm(x + 1, y + TITLE_H + 1, cw, ch, e.shm.frames(), e.bw, e.bh, 10);
+            }
         } else if ww >= 160 && hh >= 110 {
             self.render_app(cv, app, x, y + TITLE_H, ww, hh - TITLE_H, now);
         }

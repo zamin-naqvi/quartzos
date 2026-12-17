@@ -1,0 +1,8 @@
+{enter}
+{wait:2}
+{click:424,747}
+{wait:3}
+{shot:shot-files-normal}
+{click:986,131}
+{wait:2}
+{shot:shot-files-max}

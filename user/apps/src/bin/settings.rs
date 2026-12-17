@@ -19,8 +19,22 @@ use libquartz::prelude::*;
 
 libquartz::entry!(main);
 
-const W: i32 = 720;
-const H: i32 = 480;
+const INIT_W: i32 = 720;
+const INIT_H: i32 = 480;
+
+// Live window size (the window can be resized and maximized).
+static WIN_W: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_W);
+static WIN_H: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_H);
+fn win_w() -> i32 {
+    WIN_W.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn win_h() -> i32 {
+    WIN_H.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn set_size(win: &Window) {
+    WIN_W.store(win.w, core::sync::atomic::Ordering::Relaxed);
+    WIN_H.store(win.h, core::sync::atomic::Ordering::Relaxed);
+}
 const SIDE: i32 = 210;
 
 const PAGES: [(&str, Icon); 6] = [
@@ -59,13 +73,14 @@ struct App {
 }
 
 fn main(_args: Args) -> i32 {
-    let win = match Window::open("Settings", W as u32, H as u32) {
+    let win = match Window::open("Settings", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
             process::debug_log(&format!("settings: no window service: {}\n", e.name()));
             return 1;
         }
     };
+    win.set_resizable(600, 400);
     let s = win.settings;
     let mut app = App {
         win,
@@ -140,6 +155,7 @@ impl App {
     }
 
     fn frame(&mut self) {
+        set_size(&self.win);
         let s = self.win.settings;
         let accent = s.accent;
         let now = process::clock_ms();
@@ -153,8 +169,8 @@ impl App {
             let ui = &mut self.ui;
             let mut c = self.win.canvas();
             c.clear(theme::BG);
-            c.fill(Rect::new(0, 0, SIDE, H), theme::SIDEBAR);
-            c.fill(Rect::new(SIDE, 0, 1, H), theme::BORDER);
+            c.fill(Rect::new(0, 0, SIDE, win_h()), theme::SIDEBAR);
+            c.fill(Rect::new(SIDE, 0, 1, win_h()), theme::BORDER);
             c.text("Settings", 20, 16, 18, true, theme::INK);
             // animated selection highlight (shared element between rows)
             c.round(Rect::new(10, self.hl.cur, SIDE - 20, 34), 9, accent);
@@ -184,7 +200,7 @@ impl App {
             }
             let mut y = 84;
             let card = |c: &mut Canvas, y: i32, h: i32| {
-                let r = Rect::new(px - 8, y, W - px - 24, h);
+                let r = Rect::new(px - 8, y, win_w() - px - 24, h);
                 c.round(r, 12, theme::CARD);
                 c.stroke(r, 12, theme::BORDER);
                 r
@@ -280,7 +296,7 @@ impl App {
                     c.text("No audio driver yet - the level is saved for when there is one", r.x + 16, r.y + 38, 13, false, theme::DIM);
                 }
                 4 => {
-                    let r = card(&mut c, y, H - y - 24);
+                    let r = card(&mut c, y, win_h() - y - 24);
                     let hz = process::sys_info().tick_hz.max(1) as u64;
                     let cols = [16, 70, 240, 330, 420];
                     for (i, h) in ["PID", "Name", "State", "CPU", "Memory"].iter().enumerate() {

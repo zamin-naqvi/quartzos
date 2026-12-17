@@ -11,6 +11,7 @@
 //!   "shared-element transitions" settings.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use quartz_abi::win::{self, Settings};
@@ -456,6 +457,11 @@ pub enum Event {
     MouseDown { x: i32, y: i32 },
     MouseUp { x: i32, y: i32 },
     MouseLeave,
+    /// Right button pressed at (x, y): show a context menu.
+    RightClick { x: i32, y: i32 },
+    /// The window's content area changed size (resize or maximize).
+    /// [`Window::w`] and [`Window::h`] already hold the new size; redraw.
+    Resized { w: i32, h: i32 },
     /// Wheel notches over the window (positive = scroll down / towards you).
     Wheel(i32),
     /// A console-protocol byte: ASCII, 0x08 Backspace, `\n` Enter, Ctrl+key
@@ -468,25 +474,45 @@ pub enum Event {
     Tick,
 }
 
+/// A window on the desktop.
+///
+/// Drawing goes to a private back buffer; [`present`](Window::present)
+/// copies the finished frame into the shared buffer the desktop reads, so the
+/// desktop never shows a half-drawn frame (no flicker on hover).
 pub struct Window {
     ch: Channel,
     pub id: u32,
     pub w: i32,
     pub h: i32,
-    buf: &'static mut [u32],
-    _shm: Shm,
+    back: Vec<u32>,
+    /// The shared buffer the desktop composites from.
+    front: &'static mut [u32],
+    shm: Shm,
+    /// A new, larger/smaller shared buffer to hand over on the next present.
+    next: Option<(Shm, &'static mut [u32])>,
     pub settings: Settings,
     esc: u8,
     queued: Vec<Event>,
+}
+
+fn map_buffer(w: i32, h: i32) -> Result<(Shm, &'static mut [u32])> {
+    let shm = Shm::create((w * h * 4) as usize)?;
+    let mem = shm.map()?;
+    let px = unsafe { core::slice::from_raw_parts_mut(mem.as_mut_ptr() as *mut u32, (w * h) as usize) };
+    Ok((shm, px))
+}
+
+unsafe fn unmap_buffer(px: &mut [u32]) {
+    let bytes = (px.len() * 4).div_ceil(4096) * 4096;
+    let _ = crate::mem::unmap(px.as_mut_ptr() as *mut u8, bytes);
 }
 
 impl Window {
     /// Open a `w` x `h` window titled `title`.
     pub fn open(title: &str, w: u32, h: u32) -> Result<Window> {
         let ch = ipc::connect(win::PORT)?;
-        let shm = Shm::create((w * h * 4) as usize)?;
-        let mem = shm.map()?;
-        let buf = unsafe { core::slice::from_raw_parts_mut(mem.as_mut_ptr() as *mut u32, (w * h) as usize) };
+        let (shm, front) = map_buffer(w as i32, h as i32)?;
+        front.iter_mut().for_each(|p| *p = theme::BG);
         let mut msg = Vec::new();
         for v in [win::CREATE, w, h, 0] {
             msg.extend_from_slice(&v.to_le_bytes());
@@ -498,8 +524,10 @@ impl Window {
             id: 0,
             w: w as i32,
             h: h as i32,
-            buf,
-            _shm: shm,
+            back: vec![theme::BG; (w * h) as usize],
+            front,
+            shm,
+            next: None,
             settings: Settings::default(),
             esc: 0,
             queued: Vec::new(),
@@ -534,12 +562,53 @@ impl Window {
     }
 
     pub fn canvas(&mut self) -> Canvas<'_> {
-        Canvas::new(self.buf, self.w, self.h)
+        Canvas::new(&mut self.back, self.w, self.h)
     }
 
     /// Show what was drawn.
-    pub fn present(&self) {
+    pub fn present(&mut self) {
+        if let Some((shm, px)) = self.next.take() {
+            // first frame at a new size: fill the new buffer, hand it over,
+            // then let go of the old one
+            px.copy_from_slice(&self.back);
+            let mut m = Vec::new();
+            for v in [win::BUFFER, self.id, self.w as u32, self.h as u32] {
+                m.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Ok(dup) = shm.0.dup() {
+                let _ = self.ch.send_with(&m, dup);
+            }
+            let old = core::mem::replace(&mut self.front, px);
+            unsafe { unmap_buffer(old) };
+            self.shm = shm;
+            return;
+        }
+        self.front.copy_from_slice(&self.back);
         self.send(&[win::PRESENT, self.id]);
+    }
+
+    /// Let the user resize and maximize the window, down to `min_w` x
+    /// `min_h`. The app must then lay out from [`Window::w`]/[`Window::h`]
+    /// and redraw on [`Event::Resized`].
+    pub fn set_resizable(&self, min_w: u32, min_h: u32) {
+        self.send(&[win::LIMITS, self.id, min_w, min_h]);
+    }
+
+    /// Switch to a new content size (called for `RESIZED`).
+    fn resize_to(&mut self, w: i32, h: i32) -> bool {
+        let (w, h) = (w.clamp(1, win::MAX_DIM as i32), h.clamp(1, win::MAX_DIM as i32));
+        if (w, h) == (self.w, self.h) {
+            return false;
+        }
+        let Ok((shm, px)) = map_buffer(w, h) else { return false };
+        if let Some((_, old)) = self.next.take() {
+            unsafe { unmap_buffer(old) };
+        }
+        self.next = Some((shm, px));
+        self.w = w;
+        self.h = h;
+        self.back = vec![theme::BG; (w * h) as usize];
+        true
     }
 
     pub fn set_title(&self, title: &str) {
@@ -583,6 +652,7 @@ impl Window {
                     win::MOUSE_UP => Event::MouseUp { x, y },
                     win::MOUSE_LEAVE => Event::MouseLeave,
                     win::MOUSE_WHEEL => Event::Wheel(w(5) as i32),
+                    win::MOUSE_RDOWN => Event::RightClick { x, y },
                     _ => Event::MouseMove { x, y, down: w(5) != 0 },
                 };
                 // Collapse runs of motion: only the latest position matters.
@@ -607,6 +677,11 @@ impl Window {
                 }
             }
             win::CLOSE_REQUESTED => self.queued.push(Event::CloseRequested),
+            win::RESIZED => {
+                // only the latest size matters
+                self.queued.retain(|e| !matches!(e, Event::Resized { .. }));
+                self.queued.push(Event::Resized { w: w(2) as i32, h: w(3) as i32 });
+            }
             win::SETTINGS => {
                 if let Some(s) = Settings::decode(m) {
                     self.settings = s;
@@ -621,6 +696,15 @@ impl Window {
     /// returns [`Event::Tick`]. Returns `Err(PeerClosed)` if the desktop went
     /// away.
     pub fn wait(&mut self, timeout_ms: Option<u64>) -> Result<Event> {
+        let e = self.wait_raw(timeout_ms)?;
+        if let Event::Resized { w, h } = e {
+            self.resize_to(w, h);
+            return Ok(Event::Resized { w: self.w, h: self.h });
+        }
+        Ok(e)
+    }
+
+    fn wait_raw(&mut self, timeout_ms: Option<u64>) -> Result<Event> {
         if !self.queued.is_empty() {
             return Ok(self.queued.remove(0));
         }
@@ -895,6 +979,110 @@ impl Ui {
             c.fill(Rect::new(end + 1, ty + 1, 2, line_height(14) - 2), accent);
         }
         enter
+    }
+}
+
+// ----------------------------------------------------------- context menu
+
+/// A right-click menu drawn inside the app's window.
+///
+/// Open it from [`Event::RightClick`] with [`show`](ContextMenu::show). Each
+/// frame, call [`begin`](ContextMenu::begin) before any other widget (while
+/// it is open it takes the clicks, so nothing underneath reacts) and
+/// [`draw`](ContextMenu::draw) last; `draw` returns the chosen item's id.
+#[derive(Default)]
+pub struct ContextMenu {
+    at: Option<(i32, i32)>,
+    /// (label, id, enabled); id 0 is a separator
+    items: Vec<(String, u32, bool)>,
+    mouse: (i32, i32),
+    release: Option<(i32, i32)>,
+    opened_ms: u64,
+}
+
+const CM_ROW: i32 = 30;
+const CM_SEP: i32 = 9;
+
+impl ContextMenu {
+    /// Open at (x, y) with `(label, id, enabled)` items; `id` 0 = separator.
+    pub fn show(&mut self, x: i32, y: i32, items: &[(&str, u32, bool)]) {
+        self.items = items.iter().map(|&(l, i, e)| (String::from(l), i, e)).collect();
+        self.at = Some((x, y));
+        self.release = None;
+        self.opened_ms = crate::process::clock_ms();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.at.is_some()
+    }
+
+    pub fn close(&mut self) {
+        self.at = None;
+    }
+
+    pub fn begin(&mut self, ui: &mut Ui) {
+        if self.at.is_none() {
+            return;
+        }
+        self.mouse = (ui.mx, ui.my);
+        if let Some(r) = ui.release.take() {
+            self.release = Some(r);
+        }
+        ui.press = None;
+        // nothing underneath shows hover while the menu is open
+        ui.mx = -10_000;
+        ui.my = -10_000;
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let w = self.items.iter().map(|(l, _, _)| text_width(l, 14, false)).max().unwrap_or(60) + 44;
+        let h = self.items.iter().map(|(_, id, _)| if *id == 0 { CM_SEP } else { CM_ROW }).sum::<i32>() + 12;
+        (w.max(160), h)
+    }
+
+    /// Draw (on top of everything) and return the id of a clicked item.
+    pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, accent: Rgb) -> Option<u32> {
+        let (ax, ay) = self.at?;
+        ui.mx = self.mouse.0;
+        ui.my = self.mouse.1;
+        let (w, h) = self.size();
+        let x = ax.min(c.w - w - 4).max(4);
+        let y = if ay + h > c.h - 4 { (ay - h).max(4) } else { ay };
+        let r = Rect::new(x, y, w, h);
+        c.shadow(r, 10);
+        c.round(r, 10, theme::CARD);
+        c.stroke(r, 10, theme::BORDER);
+        let mut picked = None;
+        let mut yy = y + 6;
+        for (label, id, enabled) in &self.items {
+            if *id == 0 {
+                c.fill(Rect::new(x + 12, yy + CM_SEP / 2, w - 24, 1), theme::BORDER);
+                yy += CM_SEP;
+                continue;
+            }
+            let row = Rect::new(x + 6, yy, w - 12, CM_ROW);
+            let hot = *enabled && row.contains(self.mouse.0, self.mouse.1);
+            if hot {
+                c.round(row, 6, accent);
+                ui.hover_hand = true;
+            }
+            let col = if hot { theme::WHITE } else if *enabled { theme::INK } else { theme::DIM };
+            c.text(label, x + 18, yy + (CM_ROW - line_height(14)) / 2, 14, false, col);
+            if let Some((rx, ry)) = self.release {
+                if *enabled && row.contains(rx, ry) {
+                    picked = Some(*id);
+                }
+            }
+            yy += CM_ROW;
+        }
+        if let Some((rx, ry)) = self.release.take() {
+            // a release right after opening (the right-click itself) is ignored
+            let fresh = crate::process::clock_ms().saturating_sub(self.opened_ms) < 150;
+            if picked.is_some() || (!r.contains(rx, ry) && !fresh) {
+                self.at = None;
+            }
+        }
+        picked
     }
 }
 

@@ -17,8 +17,22 @@ use libquartz::prelude::*;
 
 libquartz::entry!(main);
 
-const W: i32 = 760;
-const H: i32 = 500;
+const INIT_W: i32 = 760;
+const INIT_H: i32 = 500;
+
+// Live window size (the window can be resized and maximized).
+static WIN_W: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_W);
+static WIN_H: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(INIT_H);
+fn win_w() -> i32 {
+    WIN_W.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn win_h() -> i32 {
+    WIN_H.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn set_size(win: &Window) {
+    WIN_W.store(win.w, core::sync::atomic::Ordering::Relaxed);
+    WIN_H.store(win.h, core::sync::atomic::Ordering::Relaxed);
+}
 const SIDE: i32 = 200;
 const TOOL: i32 = 52;
 const FS: i32 = 14; // editor font size
@@ -43,13 +57,14 @@ struct App {
 }
 
 fn main(args: Args) -> i32 {
-    let win = match Window::open("Notes", W as u32, H as u32) {
+    let win = match Window::open("Notes", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
             process::debug_log(&format!("notes: no window service: {}\n", e.name()));
             return 1;
         }
     };
+    win.set_resizable(520, 320);
     let mut app = App {
         win,
         ui: Ui::default(),
@@ -236,7 +251,7 @@ impl App {
     }
 
     fn visible_rows() -> usize {
-        ((H - TOOL - 48) / LH) as usize
+        ((win_h() - TOOL - 48) / LH) as usize
     }
 
     fn run(&mut self) -> i32 {
@@ -284,6 +299,7 @@ impl App {
     }
 
     fn frame(&mut self) {
+        set_size(&self.win);
         let accent = self.win.accent();
         let now = process::clock_ms();
         let mut act: Option<u8> = None; // 1 save, 2 new, 3 open idx via notes_click
@@ -295,8 +311,8 @@ impl App {
             let mut c = self.win.canvas();
             c.clear(theme::BG);
             // sidebar: notes in home/Documents
-            c.fill(Rect::new(0, 0, SIDE, H), theme::SIDEBAR);
-            c.fill(Rect::new(SIDE, 0, 1, H), theme::BORDER);
+            c.fill(Rect::new(0, 0, SIDE, win_h()), theme::SIDEBAR);
+            c.fill(Rect::new(SIDE, 0, 1, win_h()), theme::BORDER);
             c.text("Documents", 18, 18, 12, true, theme::DIM);
             if ui.icon_button(&mut c, Rect::new(SIDE - 42, 10, 32, 32), Icon::Plus, true) {
                 act = Some(2);
@@ -319,14 +335,14 @@ impl App {
                 let x = SIDE + 54 + gui::text_width(&gui::ellipsize(name, 16, true, 300), 16, true);
                 c.circle(x + 4, 27, 4, accent);
             }
-            if ui.button(&mut c, Rect::new(W - 96, 11, 84, 30), "Save", true, accent) {
+            if ui.button(&mut c, Rect::new(win_w() - 96, 11, 84, 30), "Save", true, accent) {
                 act = Some(1);
             }
-            c.fill(Rect::new(SIDE + 1, TOOL, W - SIDE - 1, 1), theme::BORDER);
+            c.fill(Rect::new(SIDE + 1, TOOL, win_w() - SIDE - 1, 1), theme::BORDER);
 
             // editor (slides in when a note is opened)
             let slide = (1000 - self.slide.cur) * 24 / 1000;
-            let ed = Rect::new(SIDE + 1, TOOL + 1, W - SIDE - 1, H - TOOL - 29);
+            let ed = Rect::new(SIDE + 1, TOOL + 1, win_w() - SIDE - 1, win_h() - TOOL - 29);
             if ui.clicked(ed) {
                 click_text = Some((ui.mx, ui.my));
             }
@@ -345,21 +361,21 @@ impl App {
                     c.fill(Rect::new(cx, y + 1, 2, LH - 3), accent);
                 }
             }
-            c.clip = Rect::new(0, 0, W, H);
+            c.clip = Rect::new(0, 0, win_w(), win_h());
 
             // status bar
-            c.fill(Rect::new(SIDE + 1, H - 28, W - SIDE - 1, 1), theme::BORDER);
+            c.fill(Rect::new(SIDE + 1, win_h() - 28, win_w() - SIDE - 1, 1), theme::BORDER);
             let info = if now - self.status_at < 4000 && !self.status.is_empty() {
                 self.status.clone()
             } else {
                 let chars: usize = self.lines.iter().map(|l| l.len()).sum::<usize>() + self.lines.len() - 1;
                 format!("Line {}, column {}  -  {} lines, {} characters  -  Ctrl-S save", self.row + 1, self.col + 1, self.lines.len(), chars)
             };
-            c.text(&info, SIDE + 16, H - 22, 12, false, if now < self.confirm_close { theme::RED } else { theme::DIM });
+            c.text(&info, SIDE + 16, win_h() - 22, 12, false, if now < self.confirm_close { theme::RED } else { theme::DIM });
 
             // save-as sheet
             if let Some(n) = &mut self.naming {
-                let sheet = Rect::new(SIDE + 60, TOOL + 40, W - SIDE - 120, 110);
+                let sheet = Rect::new(SIDE + 60, TOOL + 40, win_w() - SIDE - 120, 110);
                 c.shadow(sheet, 14);
                 c.round(sheet, 14, theme::CARD);
                 c.text("Save as (in Documents)", sheet.x + 18, sheet.y + 16, 14, true, theme::INK);
