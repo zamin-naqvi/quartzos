@@ -90,6 +90,18 @@ interrupts, and all cores come online.
 - ✅ Big screens: drawn at native resolution (sharp); from 1000 rows the
   desktop defaults to larger text and dock, a 96 px lock clock, and 1.25x
   window sizes. Only 4K-class screens are scaled (exact 2x).
+- ✅ Task Manager (processes with End task, per-core CPU, memory modules via
+  SMBIOS, disks, display, PCI list; `HW_INFO` syscall), all RAM used (was 4 GiB),
+  lock screen redesign (Urbanist clock, swipe up), six launcher styles (dock
+  bottom/top, Edge Rail left/right, Workbench, App Shelf), three window-open
+  animations, frosted app windows with transparency and blur settings,
+  pointer size, Windows-key shortcuts, eight built-in wallpapers, Files rebuilt
+  (tabs, split view, search, previews, viewer, copy/move).
+- ⬜ Not done yet, honestly: Wi-Fi (Intel AX201 needs a firmware-loading
+  driver), Bluetooth, NVMe, networking/TCP-IP, a browser, PDF/Office viewers,
+  .exe support, a real on-disk filesystem, user accounts, laptop digital
+  microphones (need the Smart Sound DSP firmware), GPU acceleration.
+
 - ✅ I2C touch input (polled): Intel LPSS DesignWare I2C + HID over I2C;
   Precision Touchpads in multi-touch mode with tap, two-finger tap, two-finger
   scroll, click and drag; touch screens and pens. Probes the usual addresses
