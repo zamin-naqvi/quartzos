@@ -1,0 +1,14 @@
+{enter}
+{wait:2}
+test
+{enter}
+{wait:22}
+{click:820,747}
+{wait:2}
+{click:316,747}
+{wait:2}
+{click:964,747}
+{wait:2}
+{click:1036,747}
+{wait:3}
+{shot:smp-apps}

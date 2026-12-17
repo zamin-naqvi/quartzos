@@ -23,6 +23,9 @@
 //!   even if the kernel stack overflowed.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::percpu::MAX_CPUS;
 
 use spin::Lazy;
 use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
@@ -89,9 +92,13 @@ pub fn init() {
     }
 }
 
-/// Load the shared GDT and segments on an application processor, without the
-/// TSS: the single shared TSS is already busy on the BSP, so `ltr` here would
-/// #GP. Parked APs do not need a TSS yet (they never run user code).
+/// Each CPU's TSS (index 0 = the BSP's static one; APs get their own).
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_TSS: AtomicPtr<TaskStateSegment> = AtomicPtr::new(core::ptr::null_mut());
+static TSS_OF: [AtomicPtr<TaskStateSegment>; MAX_CPUS] = [NO_TSS; MAX_CPUS];
+
+/// Load the shared GDT and segments on an application processor, without a
+/// TSS (for a parked AP that will never run threads).
 pub fn load_on_ap() {
     GDT.0.load();
     unsafe {
@@ -102,8 +109,39 @@ pub fn load_on_ap() {
     }
 }
 
-/// Set the stack the CPU loads on an interrupt from ring 3.
-/// Must be called with interrupts disabled.
-pub fn set_kernel_stack(top: u64) {
-    unsafe { (*TSS.0.get()).privilege_stack_table[0] = VirtAddr::new(top) };
+/// Give AP `cpu` its own GDT and TSS (with its own double-fault stack) and
+/// load them. Same selectors as the BSP's, so SYSCALL/SYSRET work unchanged.
+/// A TSS can only be loaded by one CPU at a time (`ltr` marks it busy).
+pub fn init_ap(cpu: usize) {
+    use alloc::boxed::Box;
+    let df_stack: &'static mut [u8] = Box::leak(alloc::vec![0u8; IST_STACK_SIZE].into_boxed_slice());
+    let mut tss = TaskStateSegment::new();
+    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(df_stack.as_ptr()) + IST_STACK_SIZE as u64;
+    let tss: &'static mut TaskStateSegment = Box::leak(Box::new(tss));
+    let tss_ptr: *mut TaskStateSegment = tss;
+    let gdt: &'static mut GlobalDescriptorTable = Box::leak(Box::new(GlobalDescriptorTable::new()));
+    let kcode = gdt.append(Descriptor::kernel_code_segment());
+    let kdata = gdt.append(Descriptor::kernel_data_segment());
+    gdt.append(Descriptor::user_data_segment());
+    gdt.append(Descriptor::user_code_segment());
+    // SAFETY: leaked, so it lives (and stays put) forever.
+    let tss_sel = gdt.append(Descriptor::tss_segment(unsafe { &*tss_ptr }));
+    gdt.load();
+    unsafe {
+        CS::set_reg(kcode);
+        DS::set_reg(kdata);
+        ES::set_reg(kdata);
+        SS::set_reg(kdata);
+        load_tss(tss_sel);
+    }
+    TSS_OF[cpu].store(tss_ptr, Ordering::SeqCst);
+}
+
+/// Set the stack CPU `cpu` loads on an interrupt from ring 3.
+/// Must be called on that CPU with interrupts disabled.
+pub fn set_kernel_stack(cpu: usize, top: u64) {
+    let p = if cpu == 0 { TSS.0.get() } else { TSS_OF[cpu].load(Ordering::Relaxed) };
+    if !p.is_null() {
+        unsafe { (*p).privilege_stack_table[0] = VirtAddr::new(top) };
+    }
 }

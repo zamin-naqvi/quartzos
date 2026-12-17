@@ -20,6 +20,7 @@ mod bootfs;
 mod cpu;
 mod cursor;
 mod desktop;
+mod earlycon;
 mod elf;
 mod font;
 mod framebuffer;
@@ -36,6 +37,7 @@ mod kbd;
 mod kstack;
 mod memfs;
 mod mouse;
+mod percpu;
 mod pmm;
 mod pci;
 mod power;
@@ -67,6 +69,9 @@ use crate::framebuffer::Display;
 #[no_mangle]
 pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     serial::init();
+    if boot_info.magic == BOOT_MAGIC {
+        earlycon::init(&boot_info.framebuffer);
+    }
     serial_println!();
     serial_println!("=== QuartzOS booting ===");
 
@@ -100,7 +105,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     test_vmm();
 
     // Phase 5: kernel heap (unlocks alloc: Box, Vec, String, ...).
-    heap::init();
+    let fbi = &boot_info.framebuffer;
+    heap::init(fbi.width as usize * fbi.height as usize * 4);
+    serial_println!("heap: {} MiB", heap::size() >> 20);
     test_heap();
 
     // Phase 7 foundations: per-thread FPU state, a kernel half shared by every
@@ -136,6 +143,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
             madt.keyboard_gsi
         );
         let (tsc_per_ms, lapic_per_ms) = apic::init(&madt);
+        percpu::init_bsp();
         serial_println!(
             "apic: tsc {}/ms, lapic {}/ms; {} Hz timer armed, keyboard routed",
             tsc_per_ms,
@@ -185,6 +193,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     );
     if fb.addr != 0 && fb.width != 0 {
         let mut display = unsafe { Display::new(fb) };
+        earlycon::disable();
         splash::show(&mut display);
         serial_println!("splash: shown");
 
@@ -378,8 +387,19 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    x86_64::instructions::interrupts::disable();
     let mut port = serial::SerialPort::new(0x3F8);
     use core::fmt::Write;
     let _ = writeln!(port, "\n*** KERNEL PANIC ***\n{info}");
+    // Also on screen (real PCs have no serial port to read).
+    earlycon::force();
+    struct Screen;
+    impl core::fmt::Write for Screen {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            earlycon::write(s);
+            Ok(())
+        }
+    }
+    let _ = writeln!(Screen, "\n*** KERNEL PANIC ***\n{info}\nPlease take a photo of this screen.");
     halt();
 }

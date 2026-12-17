@@ -23,8 +23,14 @@ use x86_64::{PhysAddr, VirtAddr};
 use xmas_elf::program::Type as PhType;
 use xmas_elf::ElfFile;
 
-/// Low memory we identity- and HHDM-map (covers QEMU RAM + MMIO).
+/// Always identity- and HHDM-map at least the low 4 GiB (RAM + the usual
+/// MMIO: LAPIC, I/O APIC, ACPI tables). More is mapped when the machine has
+/// RAM above 4 GiB (see [`ram_top`]), so the bootloader's own code survives
+/// the CR3 switch wherever the firmware loaded it.
 const MAP_LIMIT: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+/// Highest address handed to [`boot::allocate_pages`]: everything the kernel
+/// reaches through its HHDM (page tables, stack, boot info) stays below 4 GiB.
+pub const ALLOC_MAX: u64 = MAP_LIMIT - 1;
 const PAGE_4K: u64 = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
 
@@ -52,7 +58,7 @@ struct BootFrameAllocator;
 
 unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        let ptr = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1).ok()?;
+        let ptr = boot::allocate_pages(AllocateType::MaxAddress(ALLOC_MAX), MemoryType::LOADER_DATA, 1).ok()?;
         let addr = ptr.as_ptr() as u64;
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_4K as usize) };
         Some(PhysFrame::containing_address(PhysAddr::new(addr)))
@@ -61,7 +67,7 @@ unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
 
 /// Allocate `count` contiguous, zeroed 4 KiB pages; return the physical base.
 fn alloc_pages(count: usize) -> u64 {
-    let ptr = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, count)
+    let ptr = boot::allocate_pages(AllocateType::MaxAddress(ALLOC_MAX), MemoryType::LOADER_DATA, count)
         .expect("allocate_pages failed");
     let addr = ptr.as_ptr() as u64;
     unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * PAGE_4K as usize) };
@@ -134,13 +140,34 @@ fn map_framebuffer(
     FB_VIRT_BASE + offset
 }
 
-/// Identity-map and HHDM-map the low 4 GiB using 2 MiB pages.
+/// End of the highest RAM region in the firmware memory map (2 MiB aligned).
+/// MMIO ranges are ignored (they can sit at huge addresses).
+fn ram_top() -> u64 {
+    use uefi::mem::memory_map::{MemoryMap, MemoryType as T};
+    let Ok(map) = boot::memory_map(MemoryType::LOADER_DATA) else { return MAP_LIMIT };
+    let mut top = 0u64;
+    for d in map.entries() {
+        let ram = matches!(
+            d.ty,
+            T::CONVENTIONAL | T::LOADER_CODE | T::LOADER_DATA | T::BOOT_SERVICES_CODE | T::BOOT_SERVICES_DATA | T::RUNTIME_SERVICES_CODE | T::RUNTIME_SERVICES_DATA | T::ACPI_RECLAIM | T::ACPI_NON_VOLATILE
+        );
+        if ram {
+            top = top.max(d.phys_start + d.page_count * PAGE_4K);
+        }
+    }
+    // cap at 1 TiB (keeps the page tables small on huge machines)
+    top.min(1 << 40).div_ceil(PAGE_2M) * PAGE_2M
+}
+
+/// Identity-map and HHDM-map physical memory using 2 MiB pages: the low
+/// 4 GiB plus all RAM above it.
 fn map_low_memory(mapper: &mut OffsetPageTable, falloc: &mut BootFrameAllocator) {
     let identity_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::HUGE_PAGE;
     let hhdm_flags = identity_flags | PageTableFlags::NO_EXECUTE;
 
+    let limit = MAP_LIMIT.max(ram_top());
     let mut phys = 0u64;
-    while phys < MAP_LIMIT {
+    while phys < limit {
         let frame = PhysFrame::<Size2MiB>::containing_address(PhysAddr::new(phys));
 
         let id_page = Page::<Size2MiB>::containing_address(VirtAddr::new(phys));

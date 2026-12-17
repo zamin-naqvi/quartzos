@@ -79,8 +79,14 @@ interrupts, and all cores come online.
   context; IPC wait queues.
 - ✅ Futex-based mutex and condition variable for user programs (Rust
   `libquartz::sync`, C `q_mutex`/`q_cond`), ABI v3.
-- ⬜ Multicore scheduling (APs are online but idle; needs per-CPU data,
-  per-core run queues, TLB shootdown IPIs).
+- ✅ Multicore scheduling: every CPU runs the scheduler from its own timer,
+  with its own TSS, SYSCALL entry and run queue. Each process is placed on
+  one CPU (the least busy, APs first) and stays there, so no TLB shootdowns
+  are needed; wakeups for an idle CPU send it a reschedule IPI. Kernel
+  threads (desktop, drivers) stay on the BSP. No load balancing yet.
+- ✅ Real-PC boot fixes: on-screen boot log (and panics) before the splash,
+  PIT calibration with a timeout and a CPUID TSC fallback, x2APIC mode,
+  RAM above 4 GiB mapped, heap sized to the screen.
 
 **Deliverable (core) met:** stable preemptive multitasking on the BSP.
 
@@ -178,8 +184,8 @@ including graphical apps.
 2. **Userspace compositor**: move compositing out of the desktop thread into a
    `compositor` process (the window protocol is already the boundary), then
    the Terminal emulator (the last built-in app).
-3. **Multicore scheduling** (per-CPU data via `swapgs`, run queues, IPIs); then
-   the compositor can render on several cores.
+3. ~~Multicore scheduling~~ (done; next: moving threads between CPUs to
+   balance load, and rendering the compositor on several cores).
 4. **Window resizing** in the protocol (new buffer on resize).
 5. Phase 8 drivers: ~~PCI enumeration~~, ~~AHCI~~, ~~xHCI + USB HID~~, USB hubs, NVMe.
 6. Phase 9: a real on-disk filesystem (today `home/` is persisted as

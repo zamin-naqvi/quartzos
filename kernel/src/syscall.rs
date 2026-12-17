@@ -9,10 +9,9 @@
 //! with interrupts enabled so long calls stay preemptible. On the way out the
 //! stub restores registers and returns with `SYSRETQ`.
 //!
-//! We do not use `swapgs`/GS-based per-CPU data yet: processes only run on the
-//! BSP, so the kernel-stack pointer and user-RSP scratch are plain statics.
-//! They are only touched with interrupts disabled. Going multicore means moving
-//! them into per-CPU storage (docs/ROADMAP.md).
+//! Per-CPU state without `swapgs`: every CPU has its own entry stub (its
+//! `LSTAR`), which uses that CPU's kernel-stack and user-RSP slots. The slots
+//! are only touched with interrupts disabled.
 //!
 //! Every pointer from user space is validated against the current page tables
 //! (present, USER, and WRITABLE for outputs) and copied into or out of a kernel
@@ -31,15 +30,75 @@ use x86_64::VirtAddr;
 use crate::ipc::{Object, Port, RecvError, Shm};
 use crate::{aspace, gdt, process, sched, serial_print};
 
-#[no_mangle]
-static SYSCALL_KSTACK: AtomicU64 = AtomicU64::new(0);
-#[no_mangle]
-static SYSCALL_USER_RSP: AtomicU64 = AtomicU64::new(0);
+use crate::percpu::MAX_CPUS;
 
-/// Called by the scheduler on every switch (interrupts disabled).
-pub fn set_kernel_stack(top: u64) {
-    SYSCALL_KSTACK.store(top, Ordering::Relaxed);
+/// Per-CPU kernel stack top and user-RSP scratch for the entry stubs.
+#[allow(clippy::declare_interior_mutable_const)]
+const Z: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+static SYSCALL_KSTACK: [AtomicU64; MAX_CPUS] = [Z; MAX_CPUS];
+#[no_mangle]
+static SYSCALL_USER_RSP: [AtomicU64; MAX_CPUS] = [Z; MAX_CPUS];
+
+/// Called by the scheduler on every switch, on CPU `cpu` (interrupts
+/// disabled).
+pub fn set_kernel_stack(cpu: usize, top: u64) {
+    SYSCALL_KSTACK[cpu].store(top, Ordering::Relaxed);
 }
+
+/// One entry stub per CPU: each CPU's `LSTAR` points at its own, which uses
+/// that CPU's slots. No `swapgs`/GS base is needed, so nothing user mode can
+/// set (a GS selector) ever steers the kernel stack.
+macro_rules! entry_stub {
+    ($name:ident, $cpu:expr) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "mov [rip + SYSCALL_USER_RSP + {off}], rsp",
+                "mov rsp, [rip + SYSCALL_KSTACK + {off}]",
+                "push qword ptr [rip + SYSCALL_USER_RSP + {off}]",
+                "jmp {common}",
+                off = const $cpu * 8,
+                common = sym syscall_common,
+            );
+        }
+    };
+}
+entry_stub!(syscall_entry0, 0);
+entry_stub!(syscall_entry1, 1);
+entry_stub!(syscall_entry2, 2);
+entry_stub!(syscall_entry3, 3);
+entry_stub!(syscall_entry4, 4);
+entry_stub!(syscall_entry5, 5);
+entry_stub!(syscall_entry6, 6);
+entry_stub!(syscall_entry7, 7);
+entry_stub!(syscall_entry8, 8);
+entry_stub!(syscall_entry9, 9);
+entry_stub!(syscall_entry10, 10);
+entry_stub!(syscall_entry11, 11);
+entry_stub!(syscall_entry12, 12);
+entry_stub!(syscall_entry13, 13);
+entry_stub!(syscall_entry14, 14);
+entry_stub!(syscall_entry15, 15);
+
+const ENTRIES: [unsafe extern "C" fn(); MAX_CPUS] = [
+    syscall_entry0,
+    syscall_entry1,
+    syscall_entry2,
+    syscall_entry3,
+    syscall_entry4,
+    syscall_entry5,
+    syscall_entry6,
+    syscall_entry7,
+    syscall_entry8,
+    syscall_entry9,
+    syscall_entry10,
+    syscall_entry11,
+    syscall_entry12,
+    syscall_entry13,
+    syscall_entry14,
+    syscall_entry15,
+];
 
 /// Registers saved by the entry stub, in push order reversed (lowest address
 /// first). `rax` carries the syscall number in and the result out.
@@ -63,12 +122,11 @@ pub struct Frame {
     pub rsp: u64, // user RSP
 }
 
+/// Shared part of the entry path: the per-CPU stub has switched to the
+/// kernel stack and pushed the user RSP.
 #[unsafe(naked)]
-unsafe extern "C" fn syscall_entry() {
+unsafe extern "C" fn syscall_common() {
     core::arch::naked_asm!(
-        "mov [rip + SYSCALL_USER_RSP], rsp",
-        "mov rsp, [rip + SYSCALL_KSTACK]",
-        "push qword ptr [rip + SYSCALL_USER_RSP]",
         "push rcx",
         "push r11",
         "push rbp",
@@ -111,13 +169,18 @@ unsafe extern "C" fn syscall_entry() {
 
 /// Program the SYSCALL MSRs (BSP).
 pub fn init() {
+    init_cpu(0);
+}
+
+/// Program the SYSCALL MSRs on the calling CPU, index `cpu`.
+pub fn init_cpu(cpu: usize) {
     unsafe {
         Efer::update(|f| f.insert(EferFlags::SYSTEM_CALL_EXTENSIONS));
         // STAR[47:32] = kernel CS (SS = +8); STAR[63:48] = 0x10 so that
         // SYSRET's CS = 0x20|3 and SS = 0x18|3 (see gdt.rs).
         let star = (0x10u64 << 48) | ((gdt::KERNEL_CS as u64) << 32);
         x86_64::registers::model_specific::Msr::new(0xC000_0081).write(star);
-        LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
+        LStar::write(VirtAddr::new(ENTRIES[cpu] as *const () as u64));
         // Mask IF (no interrupts until we are on the kernel stack), DF (the
         // ABI requires it clear), TF and AC.
         SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG | RFlags::ALIGNMENT_CHECK);

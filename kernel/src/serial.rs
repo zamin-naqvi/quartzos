@@ -74,9 +74,21 @@ pub fn init() {
     COM1_PORT.lock().init();
 }
 
+/// Writes to COM1 and, during boot, the on-screen log.
+struct Tee<'a>(&'a mut SerialPort);
+
+impl Write for Tee<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _ = self.0.write_str(s);
+        crate::earlycon::write(s);
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    COM1_PORT.lock().write_fmt(args).ok();
+    let mut port = COM1_PORT.lock();
+    Tee(&mut port).write_fmt(args).ok();
 }
 
 /// Print to COM1 without a trailing newline.

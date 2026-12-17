@@ -3372,7 +3372,7 @@ fn monitor_sample() -> MonSnapshot {
             pid: "0".to_string(),
             state: "running",
             cpu_pct: pct(kernel.saturating_sub(m.kernel)),
-            mem: format!("{} MiB", crate::heap::HEAP_SIZE / (1 << 20)),
+            mem: format!("{} MiB", crate::heap::size() / (1 << 20)),
         });
         for p in &procs {
             let prev = m.per_pid.iter().find(|(pid, _)| *pid == p.pid).map_or(p.cpu_ticks, |&(_, t)| t);

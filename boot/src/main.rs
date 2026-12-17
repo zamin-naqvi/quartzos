@@ -67,8 +67,10 @@ fn main() -> Status {
     serial::init();
     bprintln!("=== UEFI bootloader starting ===");
     uefi::helpers::init().expect("uefi helpers init failed");
+    say("QuartzOS loader: starting");
 
     let fbr = query_framebuffer();
+    say("QuartzOS loader: screen ready, preparing the kernel");
     let fb_size = (fbr.stride as u64 * 4) * fbr.height as u64;
     bprintln!(
         "framebuffer {}x{} stride={} phys={:#x} size={:#x}",
@@ -114,6 +116,7 @@ fn main() -> Status {
 
     let rsdp = find_rsdp();
     bprintln!("rsdp at {rsdp:#018x}; stack_top {stack_top:#x}; exiting boot services");
+    say("QuartzOS loader: starting the kernel");
 
     // --- Point of no return: after this, no firmware calls, only memory ops. ---
     let uefi_map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
@@ -162,6 +165,16 @@ fn main() -> Status {
         Msr::new(IA32_PAT).write(PAT_VALUE);
         jump_to_kernel(prep.pml4_phys, stack_top, boot_info_virt, prep.entry);
     }
+}
+
+/// A progress line on serial and on the firmware's text console (visible on
+/// a real screen; the kernel takes over the display after this).
+fn say(msg: &str) {
+    bprintln!("{}", msg);
+    uefi::system::with_stdout(|out| {
+        use core::fmt::Write;
+        let _ = write!(out, "{}\r\n", msg);
+    });
 }
 
 /// Query the Graphics Output Protocol and capture the linear framebuffer layout.
@@ -222,7 +235,9 @@ fn query_framebuffer() -> FbRaw {
 
 /// Allocate `count` zeroed 4 KiB pages; return the physical base address.
 fn alloc_zeroed_pages(count: usize) -> u64 {
-    let ptr = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, count)
+    // Below 4 GiB: the kernel reads these through its HHDM before it knows
+    // anything about the machine.
+    let ptr = boot::allocate_pages(AllocateType::MaxAddress(paging::ALLOC_MAX), MemoryType::LOADER_DATA, count)
         .expect("allocate_pages failed");
     let addr = ptr.as_ptr() as u64;
     unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * 4096) };

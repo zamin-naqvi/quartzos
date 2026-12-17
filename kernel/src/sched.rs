@@ -16,8 +16,16 @@
 //! lives in an [`IrqMutex`]. The timer interrupt (`tick`) preempts the running
 //! thread every tick, round-robin.
 //!
-//! Scope: everything runs on the bootstrap processor. The APs are online but
-//! park; per-CPU run queues are future work (docs/ROADMAP.md).
+//! Multicore: every CPU runs this scheduler from its own timer. Each thread
+//! belongs to one CPU and only ever runs there: kernel threads (the desktop,
+//! drivers) on the BSP, and all threads of a user process on the CPU it was
+//! given when it started (the least busy one, preferring the APs). Because
+//! an address space is only ever live on one CPU, page-table changes never
+//! need cross-CPU TLB shootdowns, and a thread being switched out can't be
+//! picked up by another CPU before its registers are saved. Waking a thread
+//! that belongs to an idle CPU sends that CPU a reschedule IPI.
+//! The state is one global lock (`SCHED`); each CPU has its own run queue,
+//! current thread and idle thread inside it.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -26,6 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu::{self, FpuState};
 use crate::kstack::KernelStack;
+use crate::percpu::{self, MAX_CPUS};
 use crate::sync::IrqMutex;
 use crate::{gdt, syscall, vmm};
 
@@ -67,6 +76,8 @@ struct Thread {
     ticks: u64,
     kill: bool,
     start: Start,
+    /// The CPU this thread runs on (never changes).
+    cpu: usize,
 }
 
 impl Thread {
@@ -78,13 +89,43 @@ impl Thread {
 struct Scheduler {
     // Boxed so a thread's `rsp` field keeps its address while the map changes.
     threads: BTreeMap<Tid, Box<Thread>>,
-    runq: VecDeque<Tid>,
+    runq: [VecDeque<Tid>; MAX_CPUS],
     sleepers: Vec<Tid>,
-    current: Tid,
-    idle: Tid,
+    /// Per CPU: the running thread and the idle thread (0 = CPU not in use).
+    current: [Tid; MAX_CPUS],
+    idle: [Tid; MAX_CPUS],
+    /// CPUs taking part (indices 0..online).
+    online: usize,
     next_tid: Tid,
     total_ticks: u64,
     idle_ticks: u64,
+}
+
+impl Scheduler {
+    /// The running thread of the calling CPU.
+    fn cur(&self) -> Tid {
+        self.current[percpu::this_cpu()]
+    }
+
+    /// CPU for a new thread of process `pid`: the CPU its other threads use,
+    /// else the least busy CPU (the BSP counts the desktop and drivers, so
+    /// apps go to the APs first).
+    fn pick_cpu(&self, pid: u64) -> usize {
+        if pid == 0 || self.online <= 1 {
+            return 0;
+        }
+        if let Some(t) = self.threads.values().find(|t| t.pid == pid && t.state != State::Dead) {
+            return t.cpu;
+        }
+        let mut load = [0usize; MAX_CPUS];
+        load[0] = 3;
+        for t in self.threads.values() {
+            if t.pid != 0 && t.state != State::Dead {
+                load[t.cpu] += 1;
+            }
+        }
+        (0..self.online).min_by_key(|&c| (load[c], c == 0)).unwrap_or(0)
+    }
 }
 
 static SCHED: IrqMutex<Option<Scheduler>> = IrqMutex::new(None);
@@ -162,7 +203,8 @@ unsafe extern "C" fn enter_user(rip: u64, rsp: u64, a0: u64, a1: u64, a2: u64) -
 /// First code every new thread runs (entered with interrupts disabled).
 extern "C" fn thread_start() -> ! {
     let start = with(|s| {
-        let t = s.threads.get_mut(&s.current).unwrap();
+        let cur = s.cur();
+        let t = s.threads.get_mut(&cur).unwrap();
         core::mem::replace(&mut t.start, Start::None)
     });
     match start {
@@ -204,25 +246,73 @@ pub fn init() {
             ticks: 0,
             kill: false,
             start: Start::None,
+            cpu: 0,
         }),
     );
+    let mut current = [0; MAX_CPUS];
+    current[0] = 1;
     *SCHED.lock() = Some(Scheduler {
         threads,
-        runq: VecDeque::new(),
+        runq: [const { VecDeque::new() }; MAX_CPUS],
         sleepers: Vec::new(),
-        current: 1,
-        idle: 0,
+        current,
+        idle: [0; MAX_CPUS],
+        online: 1,
         next_tid: 2,
         total_ticks: 0,
         idle_ticks: 0,
     });
     let idle = spawn_kernel("idle", idle_main).expect("no memory for the idle thread");
     with(|s| {
-        s.idle = idle;
+        s.idle[0] = idle;
         // The idle thread is never queued; it runs only when the queue is empty.
-        s.runq.retain(|&t| t != idle);
+        s.runq[0].retain(|&t| t != idle);
         s.threads.get_mut(&idle).unwrap().queued = false;
     });
+}
+
+/// Join the scheduler on application processor `cpu`: the calling boot
+/// context becomes that CPU's idle thread. Returns once registered; the
+/// caller then enables interrupts and halts, and its timer does the rest.
+pub fn init_ap(cpu: usize) {
+    let kcr3 = vmm::kernel_pml4();
+    let fpu = cpu::new_fpu_state();
+    with(|s| {
+        let tid = s.next_tid;
+        s.next_tid += 1;
+        s.threads.insert(
+            tid,
+            Box::new(Thread {
+                pid: 0,
+                name: "idle",
+                state: State::Running,
+                rsp: 0,
+                cr3: kcr3,
+                kstack: None,
+                fpu,
+                queued: false,
+                wake_at: 0,
+                timed_wait: false,
+                ticks: 0,
+                kill: false,
+                start: Start::None,
+                cpu,
+            }),
+        );
+        s.current[cpu] = tid;
+        s.idle[cpu] = tid;
+        s.online = s.online.max(cpu + 1);
+    });
+}
+
+/// Has the BSP started scheduling (so APs may join)?
+pub fn started() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// CPUs the scheduler runs on.
+pub fn online_cpus() -> usize {
+    SCHED.lock().as_ref().map_or(1, |s| s.online)
 }
 
 fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Tid> {
@@ -244,6 +334,8 @@ fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Ti
     Some(with(|s| {
         let tid = s.next_tid;
         s.next_tid += 1;
+        // before inserting, so the new thread doesn't find itself
+        let cpu = s.pick_cpu(pid);
         s.threads.insert(
             tid,
             Box::new(Thread {
@@ -260,11 +352,22 @@ fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Ti
                 ticks: 0,
                 kill: false,
                 start,
+                cpu,
             }),
         );
-        s.runq.push_back(tid);
+        s.runq[cpu].push_back(tid);
+        kick(s, cpu);
         tid
     }))
+}
+
+/// A thread of `cpu` became ready: if that is another CPU sitting in its
+/// idle thread, interrupt it so it runs the thread now (not at its next
+/// tick). Called with the scheduler lock held (interrupts off).
+fn kick(s: &Scheduler, cpu: usize) {
+    if cpu != percpu::this_cpu() && cpu < s.online && s.current[cpu] == s.idle[cpu] && ENABLED.load(Ordering::Relaxed) {
+        crate::apic::send_resched(percpu::apic_id(cpu));
+    }
 }
 
 /// Create a kernel thread running `f`.
@@ -288,28 +391,34 @@ fn schedule() {
     let switch = {
         let mut g = SCHED.lock();
         let s = g.as_mut().unwrap();
+        let cpu = percpu::this_cpu();
 
-        // Free dead threads other than the one we are running on.
-        let cur = s.current;
-        let dead: Vec<Tid> =
-            s.threads.iter().filter(|(t, th)| **t != cur && th.state == State::Dead).map(|(t, _)| *t).collect();
+        // Free this CPU's dead threads other than the one we are running on
+        // (their stacks were only ever live in this CPU's TLB).
+        let cur = s.current[cpu];
+        let dead: Vec<Tid> = s
+            .threads
+            .iter()
+            .filter(|(t, th)| **t != cur && th.state == State::Dead && th.cpu == cpu)
+            .map(|(t, _)| *t)
+            .collect();
         for t in dead {
             reaped.push(s.threads.remove(&t).unwrap());
         }
 
-        let idle = s.idle;
+        let idle = s.idle[cpu];
         {
             let t = s.threads.get_mut(&cur).unwrap();
             if t.state == State::Running {
                 t.state = State::Ready;
                 if cur != idle && !t.queued {
                     t.queued = true;
-                    s.runq.push_back(cur);
+                    s.runq[cpu].push_back(cur);
                 }
             }
         }
         let next = loop {
-            match s.runq.pop_front() {
+            match s.runq[cpu].pop_front() {
                 Some(n) => {
                     let Some(t) = s.threads.get_mut(&n) else { continue };
                     t.queued = false;
@@ -324,12 +433,12 @@ fn schedule() {
         if next == cur {
             None
         } else {
-            s.current = next;
+            s.current[cpu] = next;
             let n = s.threads.get(&next).unwrap();
             let top = n.kstack_top();
             if top != 0 {
-                gdt::set_kernel_stack(top);
-                syscall::set_kernel_stack(top);
+                gdt::set_kernel_stack(cpu, top);
+                syscall::set_kernel_stack(cpu, top);
             }
             let load = n.rsp;
             let cr3 = n.cr3;
@@ -357,12 +466,16 @@ pub fn tick() {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    NOW_TICKS.fetch_add(1, Ordering::Relaxed);
+    let cpu = percpu::this_cpu();
+    if cpu == 0 {
+        NOW_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
     let now = crate::apic::now_ms();
     with(|s| {
+        // CPU time is counted on every CPU: busy = 1 - idle/total.
         s.total_ticks += 1;
-        let cur = s.current;
-        if cur == s.idle {
+        let cur = s.current[cpu];
+        if cur == s.idle[cpu] {
             s.idle_ticks += 1;
         }
         s.threads.get_mut(&cur).unwrap().ticks += 1;
@@ -387,14 +500,26 @@ pub fn tick() {
 /// behind every CPU-bound thread's full time slice. CPU-bound threads still
 /// get every tick the interactive ones don't use.
 fn make_ready(s: &mut Scheduler, tid: Tid) {
+    let mut kick_cpu = None;
     if let Some(t) = s.threads.get_mut(&tid) {
         if matches!(t.state, State::Blocked | State::Sleeping) {
             t.state = State::Ready;
             if !t.queued {
                 t.queued = true;
-                s.runq.push_front(tid);
+                s.runq[t.cpu].push_front(tid);
+                kick_cpu = Some(t.cpu);
             }
         }
+    }
+    if let Some(c) = kick_cpu {
+        kick(s, c);
+    }
+}
+
+/// Reschedule IPI from another CPU: a thread of ours became ready.
+pub fn resched_ipi() {
+    if ENABLED.load(Ordering::Relaxed) {
+        schedule();
     }
 }
 
@@ -407,17 +532,17 @@ pub fn yield_now() {
 }
 
 pub fn is_idle(tid: Tid) -> bool {
-    SCHED.lock().as_ref().is_some_and(|s| s.idle == tid)
+    SCHED.lock().as_ref().is_some_and(|s| tid != 0 && s.idle.contains(&tid))
 }
 
 pub fn current_tid() -> Tid {
-    SCHED.lock().as_ref().map_or(0, |s| s.current)
+    SCHED.lock().as_ref().map_or(0, |s| s.cur())
 }
 
 /// Process id of the running thread (0 for kernel threads).
 pub fn current_pid() -> u64 {
     // 0 (kernel) before the scheduler exists, e.g. during boot self-tests.
-    SCHED.lock().as_ref().map_or(0, |s| s.threads.get(&s.current).map_or(0, |t| t.pid))
+    SCHED.lock().as_ref().map_or(0, |s| s.threads.get(&s.cur()).map_or(0, |t| t.pid))
 }
 
 /// Mark the running thread Blocked. Call while holding the lock of the object
@@ -425,7 +550,7 @@ pub fn current_pid() -> u64 {
 /// then release the lock and call [`block`].
 pub fn prepare_block() {
     with(|s| {
-        let cur = s.current;
+        let cur = s.cur();
         let t = s.threads.get_mut(&cur).unwrap();
         if t.state == State::Running {
             t.state = State::Blocked;
@@ -437,7 +562,7 @@ pub fn prepare_block() {
 pub fn prepare_block_timeout(ms: u64) {
     let deadline = crate::apic::now_ms() + ms;
     with(|s| {
-        let cur = s.current;
+        let cur = s.cur();
         let t = s.threads.get_mut(&cur).unwrap();
         if t.state == State::Running {
             t.state = State::Sleeping;
@@ -451,7 +576,7 @@ pub fn prepare_block_timeout(ms: u64) {
 /// Undo `prepare_block*` when the condition turned out to be met already.
 pub fn cancel_block() {
     with(|s| {
-        let cur = s.current;
+        let cur = s.cur();
         let t = s.threads.get_mut(&cur).unwrap();
         if matches!(t.state, State::Blocked | State::Sleeping | State::Ready) {
             t.state = State::Running;
@@ -464,13 +589,13 @@ pub fn cancel_block() {
 pub fn block() {
     crate::sync::without_interrupts(|| {
         let blocked = with(|s| {
-            matches!(s.threads.get(&s.current).map(|t| t.state), Some(State::Blocked) | Some(State::Sleeping))
+            matches!(s.threads.get(&s.cur()).map(|t| t.state), Some(State::Blocked) | Some(State::Sleeping))
         });
         if blocked {
             schedule();
         } else {
             with(|s| {
-                let cur = s.current;
+                let cur = s.cur();
                 let t = s.threads.get_mut(&cur).unwrap();
                 if t.state == State::Ready {
                     t.state = State::Running;
@@ -502,7 +627,7 @@ pub fn sleep_ms(ms: u64) {
     let deadline = crate::apic::now_ms() + ms.max(1);
     crate::sync::without_interrupts(|| {
         let sleep = with(|s| {
-            let cur = s.current;
+            let cur = s.cur();
             let t = s.threads.get_mut(&cur).unwrap();
             if t.kill {
                 return false;
@@ -523,7 +648,7 @@ pub fn sleep_ms(ms: u64) {
 pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::disable();
     with(|s| {
-        let cur = s.current;
+        let cur = s.cur();
         let t = s.threads.get_mut(&cur).unwrap();
         t.state = State::Dead;
         // Its address space may already be gone; never switch back to it.
@@ -546,13 +671,13 @@ pub fn request_kill(tid: Tid) {
 
 /// Should the running thread terminate?
 pub fn kill_pending() -> bool {
-    with(|s| s.threads.get(&s.current).is_some_and(|t| t.kill))
+    with(|s| s.threads.get(&s.cur()).is_some_and(|t| t.kill))
 }
 
 /// The running thread switched address space (process exit).
 pub fn set_current_cr3(cr3: u64) {
     with(|s| {
-        let cur = s.current;
+        let cur = s.cur();
         s.threads.get_mut(&cur).unwrap().cr3 = cr3;
     });
 }
@@ -588,6 +713,6 @@ pub fn tick_totals() -> (u64, u64) {
 pub fn kernel_ticks() -> u64 {
     with(|s| {
         let idle = s.idle;
-        s.threads.iter().filter(|(t, th)| th.pid == 0 && **t != idle).map(|(_, th)| th.ticks).sum()
+        s.threads.iter().filter(|(t, th)| th.pid == 0 && !idle.contains(*t)).map(|(_, th)| th.ticks).sum()
     })
 }

@@ -47,6 +47,7 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt[apic::KEYBOARD_VECTOR].set_handler_fn(keyboard_handler);
     idt[apic::MOUSE_VECTOR].set_handler_fn(mouse_handler);
     idt[apic::SPURIOUS_VECTOR].set_handler_fn(spurious_handler);
+    idt[apic::RESCHED_VECTOR].set_handler_fn(resched_handler);
     idt
 });
 
@@ -174,6 +175,10 @@ static WD_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 
 fn watchdog(frame: &InterruptStackFrame) {
     use core::sync::atomic::Ordering::Relaxed;
+    // Kernel threads all live on the BSP; the counters are not per CPU.
+    if crate::percpu::this_cpu() != 0 {
+        return;
+    }
     if from_user(frame) {
         WD_TICKS.store(0, Relaxed);
         return;
@@ -197,6 +202,14 @@ extern "x86-interrupt" fn timer_handler(frame: InterruptStackFrame) {
     sched::tick(); // may context-switch to another thread
     // Back on this thread, about to return to user mode: a safe point to
     // honour a pending kill.
+    if from_user(&frame) && sched::kill_pending() {
+        process::exit_current(Exit::Killed);
+    }
+}
+
+extern "x86-interrupt" fn resched_handler(frame: InterruptStackFrame) {
+    apic::eoi();
+    sched::resched_ipi(); // may context-switch
     if from_user(&frame) && sched::kill_pending() {
         process::exit_current(Exit::Killed);
     }

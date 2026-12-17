@@ -4,15 +4,18 @@
 //! patches it with the kernel CR3, the AP entry address, and a per-AP stack,
 //! then wakes each AP in turn with an INIT-SIPI-SIPI and waits (with a timeout)
 //! for it to check in. Each AP loads the shared GDT/IDT, enables its Local APIC,
-//! records itself, and parks. Bring-up is serial, so the single trampoline
-//! stack slot is never contended. The BSP never blocks indefinitely.
+//! records itself, and waits for the scheduler to start; then it takes its
+//! own GDT/TSS and SYSCALL entry, becomes an idle thread and runs user
+//! processes from its own timer (see sched.rs). Bring-up is serial, so the
+//! single trampoline stack slot is never contended. The BSP never blocks
+//! indefinitely.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::registers::control::Cr3;
 
 use crate::acpi::Madt;
-use crate::{apic, gdt, interrupts, pmm, serial_println};
+use crate::{apic, cpu, gdt, interrupts, percpu, pmm, sched, serial_println, syscall};
 
 /// Physical page the trampoline is copied to (SIPI vector 0x08). Inside the
 /// low 1 MiB the PMM keeps reserved.
@@ -83,6 +86,26 @@ extern "C" fn ap_main() -> ! {
     interrupts::init();
     apic::enable_this_lapic();
     AP_UP.fetch_add(1, Ordering::SeqCst);
+
+    // Wait (interrupts off, nothing to do yet) until the BSP has started
+    // the scheduler, then join it: own GDT/TSS, FPU, SYSCALL entry, idle
+    // thread, timer.
+    while !sched::started() {
+        core::hint::spin_loop();
+    }
+    let Some(cpu) = percpu::register_ap() else {
+        // more CPUs than the scheduler uses: stay parked
+        loop {
+            x86_64::instructions::interrupts::disable();
+            x86_64::instructions::hlt();
+        }
+    };
+    gdt::init_ap(cpu);
+    cpu::init_fpu();
+    syscall::init_cpu(cpu);
+    sched::init_ap(cpu);
+    apic::start_timer_this_cpu();
+    serial_println!("smp : cpu {} (apic {}) is scheduling", cpu, apic::this_id());
     x86_64::instructions::interrupts::enable();
     loop {
         x86_64::instructions::hlt();

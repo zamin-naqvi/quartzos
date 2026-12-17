@@ -166,8 +166,10 @@ Application processors are started with INIT-SIPI-SIPI pointing at a trampoline
 (`kernel/src/trampoline.asm`, assembled by `build.rs`) copied to a reserved low
 page. The trampoline walks 16 → 32 → 64-bit on the kernel's `CR3`, then calls a
 Rust AP entry that loads the shared GDT (no TSS — the shared TSS is busy on the
-BSP) and IDT, enables its Local APIC, records itself, and parks. Bring-up is
-serial with a per-AP timeout, so the BSP never blocks.
+BSP) and IDT, enables its Local APIC, records itself, and waits for the
+scheduler to start. Then it gets its own GDT/TSS and SYSCALL entry stub,
+becomes that CPU's idle thread and starts its timer (`smp.rs`, `percpu.rs`,
+`sched.rs`). Bring-up is serial with a per-AP timeout, so the BSP never blocks.
 
 ## Processes and system calls (Phase 7)
 
@@ -274,8 +276,8 @@ design (see ROADMAP): the protocol is already the boundary.
 **Current limits** (each is a planned extension, not a hidden shortcut):
 
 - Up to 32 threads per process.
-- Processes run only on the boot CPU; the other cores are online but idle.
-  Going multicore needs per-CPU data (`swapgs`), per-CPU run queues and IPIs.
+- Each process runs on one CPU for its whole life (no load balancing or
+  migration yet); kernel threads, including the compositor, run on the boot CPU.
 - No demand paging: all memory is mapped eagerly.
 - Programs come only from the read-only boot image. `home/` is kept on a data
   disk as whole-tree snapshots (fine for the small amounts of data it holds
