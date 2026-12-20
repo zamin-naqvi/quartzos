@@ -1,0 +1,18 @@
+{wait:8}
+{enter}
+{wait:3}
+get https://example.com/
+{enter}
+{wait:20}
+get https://www.google.com/ g.html
+{enter}
+{wait:25}
+get https://en.wikipedia.org/wiki/Main_Page wiki.html
+{enter}
+{wait:30}
+head -c 120 home/Downloads/index.html
+{enter}
+{wait:3}
+grep -c Wikipedia home/Downloads/wiki.html
+{enter}
+{wait:3}

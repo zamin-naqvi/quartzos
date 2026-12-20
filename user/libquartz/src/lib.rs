@@ -24,6 +24,7 @@ pub mod audio;
 pub mod camera;
 pub mod fs;
 pub mod net;
+pub mod tls;
 pub mod gui;
 pub mod io;
 pub mod ipc;

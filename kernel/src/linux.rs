@@ -366,7 +366,7 @@ fn random_u64() -> u64 {
     z ^ (z >> 31)
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(n + 8);
     while v.len() < n {
         v.extend_from_slice(&random_u64().to_le_bytes());
@@ -1326,7 +1326,11 @@ pub fn spawn(path: &str, file: &[u8], args: &[&[u8]], bootstrap: Option<Object>,
     let pid = process::register(parent, &exe, aspace, vec![bootstrap])?;
     let tty: Desc = Arc::new(Mutex::new(Open::Tty(console.clone())));
     let fds = (0..3).map(|_| Some(Fd { d: tty.clone(), cloexec: false })).collect();
-    let lx = Lx { fds, cwd: "/home".into(), brk_base: brk, brk, console, exe: exe.clone(), pgid: pid, umask: 0o022 };
+    // A shell starts in /home; a tool started from the QuartzOS shell starts
+    // at / so its paths mean the same as QuartzOS paths (home/Downloads/...).
+    let interactive = args.is_empty() || args.first().is_some_and(|a| *a == b"sh" || *a == b"ash");
+    let cwd = if interactive { "/home" } else { "/" };
+    let lx = Lx { fds, cwd: cwd.into(), brk_base: brk, brk, console, exe: exe.clone(), pgid: pid, umask: 0o022 };
     PROCS.lock().insert(pid, Arc::new(Mutex::new(lx)));
     match process::start_linux_thread(pid, start_regs(entry, sp), 0) {
         Ok(_) => {

@@ -286,7 +286,12 @@ including graphical apps.
 - ✅ Syscalls 64-70 (net info, resolve, ping, TCP connect/send/recv/close);
   `libquartz::net` with an HTTP/1.0 client; shell `net`, `ping`, `host`,
   `get`; Settings > Network shows interfaces; top bar globe when online.
-- ⬜ TLS (HTTPS), IPv6, a TCP server side, a socket API for C programs.
+- ✅ HTTPS: an own TLS 1.3 client (`user/libquartz/src/tls/`): X25519 and
+  P-256 key exchange, ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM,
+  certificate chains checked (ECDSA P-256/P-384, RSA PSS and PKCS #1) against
+  the Mozilla root certificates, host name and dates. `get https://...` works.
+- ⬜ TLS 1.2-only servers, IPv6, a TCP server side, sockets for Linux and C
+  programs.
 - ⬜ Wi-Fi: Intel AX201 (iwlwifi firmware loading, 802.11, WPA2).
   iPhone tethering uses Apple's own protocol and is not supported.
 

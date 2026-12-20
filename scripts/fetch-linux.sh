@@ -4,6 +4,8 @@
 #   - busybox-static (GPL-2.0): /bin tools and the shell
 #   - libc6 (LGPL-2.1): the dynamic loader, libc and libm, so dynamically
 #     linked Linux programs run
+#   - ca-certificates (MPL-2.0): the Mozilla root certificates, used by
+#     QuartzOS's own HTTPS and by Linux programs
 #
 # Usage: scripts/fetch-linux.sh <initrd dir>
 # LINUX_TESTS=1 also builds small test programs into linux/bin.
@@ -40,6 +42,11 @@ if fetch libc6; then
     for f in libc.so.6 libm.so.6; do cp "$L/$f" "$OUT/linux/lib/x86_64-linux-gnu/$f"; done
     cp "$CACHE/libc6/usr/share/doc/libc6/copyright" "$OUT/linux/COPYING.glibc"
     echo "[linux] glibc: loader, libc, libm"
+fi
+if fetch ca-certificates; then
+    mkdir -p "$OUT/linux/etc/ssl/certs"
+    cat "$CACHE"/ca-certificates/usr/share/ca-certificates/mozilla/*.crt > "$OUT/linux/etc/ssl/certs/ca-certificates.crt"
+    echo "[linux] root certificates: $(grep -c "BEGIN CERT" "$OUT/linux/etc/ssl/certs/ca-certificates.crt")"
 fi
 if [ "${LINUX_TESTS:-0}" = 1 ]; then
     cat > "$CACHE/hello.c" <<'EOF'

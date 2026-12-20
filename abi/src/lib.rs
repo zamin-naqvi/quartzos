@@ -93,6 +93,8 @@ pub mod nr {
     pub const TCP_RECV: u64 = 69;
     /// `(socket) -> 0`.
     pub const TCP_CLOSE: u64 = 70;
+    /// `(buf, len) -> len` - random bytes from the CPU's generator (RDRAND).
+    pub const RANDOM: u64 = 71;
     /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
     /// for CPU-usage displays. (v3)
     pub const CPU_TIMES: u64 = 18;

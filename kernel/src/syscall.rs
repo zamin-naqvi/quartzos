@@ -471,6 +471,11 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             }
             Ok(n as u64)
         }
+        nr::RANDOM => {
+            let n = (a[1] as usize).min(64 * 1024);
+            copy_out(a[0], &crate::linux::random_bytes(n))?;
+            Ok(n as u64)
+        }
         nr::TCP_CLOSE => {
             crate::net::tcp_close(sched::current_pid(), a[0] as usize);
             Ok(0)

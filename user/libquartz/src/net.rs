@@ -117,26 +117,93 @@ pub fn parse_url(u: &str) -> Option<Url> {
     Some(Url { https, host: String::from(host), port, path: String::from(path) })
 }
 
-/// A plain-HTTP GET: (status, headers, body). Follows up to 4 redirects.
-/// HTTPS needs TLS, which QuartzOS does not have yet.
+/// Random bytes from the kernel.
+pub fn random(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(64 * 1024) {
+        unsafe { sys::syscall2(nr::RANDOM, chunk.as_mut_ptr() as u64, chunk.len() as u64) };
+    }
+}
+
+impl crate::tls::Transport for TcpStream {
+    fn send(&mut self, data: &[u8]) -> core::result::Result<(), String> {
+        self.write_all(data).map_err(|_| String::from("sending failed"))
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> core::result::Result<usize, String> {
+        self.read(buf, 20_000).map_err(|e| if e == crate::sys::Error::WouldBlock { String::from("the server stopped answering") } else { String::from("the connection closed") })
+    }
+}
+
+/// Root certificates for HTTPS (the Mozilla set in the boot image).
+pub fn roots() -> &'static crate::tls::x509::Roots {
+    static ROOTS: crate::sync::Mutex<Option<&'static crate::tls::x509::Roots>> = crate::sync::Mutex::new(None);
+    let mut r = ROOTS.lock();
+    *r.get_or_insert_with(|| {
+        let pem = crate::fs::read("linux/etc/ssl/certs/ca-certificates.crt").unwrap_or_default();
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::tls::x509::Roots::from_pem(&pem)))
+    })
+}
+
+/// Unix time from the real-time clock.
+pub fn unix_time() -> i64 {
+    let t = crate::process::time_now();
+    let days = crate::tls::x509::days_from_civil(t.year as i64, t.month as i64, t.day as i64);
+    days * 86_400 + t.hour as i64 * 3600 + t.min as i64 * 60 + t.sec as i64
+}
+
+/// An open HTTPS (TLS 1.3) connection.
+pub type TlsStream = crate::tls::TlsStream<TcpStream>;
+
+/// Open a TLS connection to `host:port` with certificate checks.
+pub fn tls_connect(host: &str, port: u16) -> core::result::Result<TlsStream, String> {
+    let ip = resolve(host).map_err(|_| alloc::format!("could not find {host}"))?;
+    let s = TcpStream::connect(ip, port).map_err(|_| alloc::format!("could not connect to {host}"))?;
+    let roots = roots();
+    if roots.certs.is_empty() {
+        return Err(String::from("no root certificates installed"));
+    }
+    let cfg = crate::tls::Config { roots, now: unix_time(), insecure: false };
+    crate::tls::connect(s, host, &cfg, &mut |b: &mut [u8]| random(b)).map_err(|e| alloc::format!("secure connection to {host} failed: {e}"))
+}
+
+fn read_all(s: &mut TlsStream, limit: usize, progress: &mut impl FnMut(usize)) -> core::result::Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    loop {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+        progress(out.len());
+        if out.len() >= limit {
+            return Ok(out);
+        }
+    }
+}
+
+/// HTTP or HTTPS GET: (status, headers, body). Follows up to 4 redirects.
 pub fn http_get(url: &str, mut progress: impl FnMut(usize)) -> core::result::Result<(u32, String, Vec<u8>), String> {
     let mut url = String::from(url);
     for _ in 0..5 {
         let u = parse_url(&url).ok_or_else(|| String::from("that is not a web address"))?;
-        if u.https {
-            return Err(String::from("https:// needs TLS encryption, which QuartzOS does not have yet (http:// works)"));
-        }
-        let ip = resolve(&u.host).map_err(|_| alloc::format!("could not find {}", u.host))?;
-        let s = TcpStream::connect(ip, u.port).map_err(|_| alloc::format!("could not connect to {}", u.host))?;
         let req = alloc::format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: QuartzOS/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.path, u.host);
-        s.write_all(req.as_bytes()).map_err(|_| String::from("sending the request failed"))?;
-        let all = s.read_to_end(32 * 1024 * 1024, &mut progress).map_err(|_| String::from("the download stopped"))?;
+        let all = if u.https {
+            let mut s = tls_connect(&u.host, u.port)?;
+            s.write_all(req.as_bytes())?;
+            read_all(&mut s, 32 * 1024 * 1024, &mut progress)?
+        } else {
+            let ip = resolve(&u.host).map_err(|_| alloc::format!("could not find {}", u.host))?;
+            let s = TcpStream::connect(ip, u.port).map_err(|_| alloc::format!("could not connect to {}", u.host))?;
+            s.write_all(req.as_bytes()).map_err(|_| String::from("sending the request failed"))?;
+            s.read_to_end(32 * 1024 * 1024, &mut progress).map_err(|_| String::from("the download stopped"))?
+        };
         let split = all.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| String::from("the server's answer was not HTTP"))?;
         let head = String::from_utf8_lossy(&all[..split]).into_owned();
         let status: u32 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         if (300..400).contains(&status) {
             if let Some(loc) = head.lines().find_map(|l| l.strip_prefix("Location: ").or_else(|| l.strip_prefix("location: "))) {
-                url = if loc.starts_with('/') { alloc::format!("http://{}{}", u.host, loc) } else { String::from(loc.trim()) };
+                let scheme = if u.https { "https" } else { "http" };
+                url = if loc.starts_with('/') { alloc::format!("{scheme}://{}{}", u.host, loc.trim()) } else { String::from(loc.trim()) };
                 continue;
             }
         }

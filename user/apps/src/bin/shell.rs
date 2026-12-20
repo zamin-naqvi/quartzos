@@ -478,7 +478,7 @@ impl Shell {
 
     /// `get <url> [file]`: download over HTTP into home/Downloads.
     fn get(&mut self, rest: &[&str]) {
-        let Some(url) = rest.first() else { return self.out("usage: get <http://address> [file name]\n") };
+        let Some(url) = rest.first() else { return self.out("usage: get <https://address> [file name]\n") };
         let name = match rest.get(1) {
             Some(n) => String::from(*n),
             None => {
@@ -527,7 +527,7 @@ impl Shell {
              \x20 net               network interfaces and addresses\n\
              \x20 ping <host>       check a connection\n\
              \x20 host <name>       look up a name (DNS)\n\
-             \x20 get <url> [file]  download (http://) to home/Downloads\n\
+             \x20 get <url> [file]  download (http:// or https://) to home/Downloads\n\
              \x20 linux             Linux shell (BusyBox: ls, grep, sed, awk, vi, tar ...)\n\
              \x20 <linux tool>      run a BusyBox tool directly, e.g. grep, wc, sort\n\
              \x20 home/...          run a Linux program you downloaded\n\
