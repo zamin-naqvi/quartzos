@@ -1305,9 +1305,17 @@ fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
     lay.heading(c, "Wi-Fi and Bluetooth");
     let r = lay.group(c, &[64])[0];
     c.icon(Icon::Wifi, r.x + 16, r.y + 20, 24, theme::DIM);
-    let wl = wifi.unwrap_or_else(|| String::from("Wireless card"));
+    // the kernel's Wi-Fi report: name|pci id|location|registers|firmware
+    let wst = libquartz::net::info().lines().find_map(|l| l.strip_prefix("wifi=").map(String::from));
+    let parts: Vec<&str> = wst.as_deref().map(|w| w.split('|').collect()).unwrap_or_default();
+    let wl = parts.first().map(|s| String::from(*s)).or(wifi).unwrap_or_else(|| String::from("Wireless card"));
     c.text(&gui::ellipsize(&wl, 14, false, r.w - 80), r.x + 52, r.y + 13, 14, false, theme::INK);
-    c.text("Driver in progress: until then, use USB tethering from your phone", r.x + 52, r.y + 34, 12, false, theme::DIM);
+    let sub = match parts.get(4) {
+        Some(f) if f.starts_with("firmware") => "Card found, Intel firmware ready. Joining networks comes next; use USB tethering until then",
+        Some(_) => "Card found; its firmware file is missing. Use USB tethering for now",
+        None => "Wi-Fi driver in progress: use USB tethering from your phone (Android or iPhone)",
+    };
+    c.text(&gui::ellipsize(sub, 12, false, r.w - 70), r.x + 52, r.y + 34, 12, false, theme::DIM);
     lay.note(c, "In the Terminal: net, ping, host and get (downloads to home/Downloads).");
 }
 

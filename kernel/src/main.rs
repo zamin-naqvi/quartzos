@@ -68,6 +68,7 @@ mod nvme;
 mod net;
 mod e1000;
 mod linux;
+mod wifi;
 mod uvc;
 mod vmm;
 mod widgets;
@@ -239,6 +240,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     crate::install::set_safe(safe);
     let nnvme = if safe { 0 } else { nvme::init() };
     let nnet = e1000::init();
+    wifi::init();
     serial_println!("net : {nnet} Ethernet card(s)");
     if boot_info.revision >= 3 {
         install::init(boot_info.boot_flags, boot_info.loader_image, boot_info.loader_image_len, boot_info.boot_part_guid);

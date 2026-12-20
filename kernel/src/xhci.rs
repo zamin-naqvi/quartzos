@@ -241,6 +241,8 @@ enum NetKind {
     Rndis,
     Ecm,
     Ncm,
+    /// Apple's iPhone/iPad tethering protocol (Linux ipheth).
+    Ipheth,
 }
 
 struct UsbNet {
@@ -295,6 +297,7 @@ fn parse_usbnet(cfg: &[u8]) -> Option<NetDesc> {
                         (0xe0, 1, 3) | (2, 2, 0xff) | (0xef, 4, 1) => Some(NetKind::Rndis),
                         (2, 6, _) => Some(NetKind::Ecm),
                         (2, 0x0d, _) => Some(NetKind::Ncm),
+                        (0xff, 0xfd, 1) => Some(NetKind::Ipheth),
                         _ => None,
                     };
                     if let Some(k) = k {
@@ -303,7 +306,7 @@ fn parse_usbnet(cfg: &[u8]) -> Option<NetDesc> {
                 }
             }
             0x24 if len >= 4 && d[2] == 0x0f && found.is_some() => mac_idx = d[3],
-            5 if len >= 7 && found.is_some() && cur.2 == 0x0a && d[3] & 3 == 2 => {
+            5 if len >= 7 && found.is_some() && (cur.2 == 0x0a || (cur.2, cur.3) == (0xff, 0xfd)) && d[3] & 3 == 2 => {
                 let mp = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
                 data = cur.0;
                 alt = cur.1;
@@ -831,7 +834,20 @@ impl Xhci {
         // Configuration 1.
         let c9 = self.get_descriptor(di, 2, 0, 0, 9, 0x80)?;
         let total = u16::from_le_bytes([c9[2], c9[3]]).min(4096);
-        let cfg = self.get_descriptor(di, 2, 0, 0, total, 0x80)?;
+        let mut cfg = self.get_descriptor(di, 2, 0, 0, total, 0x80)?;
+        // iPhones and iPads put USB tethering in a later configuration
+        if vid == 0x05ac && dd[17] > 1 {
+            for idx in 1..dd[17].min(8) {
+                let Ok(h) = self.get_descriptor(di, 2, idx, 0, 9, 0x80) else { continue };
+                let t = u16::from_le_bytes([h[2], h[3]]).min(4096);
+                let Ok(c) = self.get_descriptor(di, 2, idx, 0, t, 0x80) else { continue };
+                if parse_usbnet(&c).is_some_and(|n| n.kind == NetKind::Ipheth) {
+                    serial_println!("usb : {}: Apple device: tethering in configuration {}", self.name, c[5]);
+                    cfg = c;
+                    break;
+                }
+            }
+        }
         let config_value = cfg[5];
         if dd[4] == 9 {
             return self.setup_hub(di, config_value, product.unwrap_or_else(|| format!("hub {vid:04x}:{pid:04x}")));
@@ -1158,6 +1174,18 @@ impl Xhci {
             NetKind::Rndis => {
                 mac = self.rndis_init(di, ctrl).map_err(|e| format!("RNDIS: {e}"))?;
             }
+            NetKind::Ipheth => {
+                if nd.alt != 0 {
+                    self.control(di, 0x01, 11, nd.alt as u16, nd.data as u16, 0).map_err(|e| format!("set interface: {e}"))?;
+                }
+                // IPHETH_CMD_GET_MACADDR
+                if self.control(di, 0xc1, 0x00, 0, nd.data as u16, 6).is_ok() {
+                    mac.copy_from_slice(&self.data(di, 6));
+                }
+                if mac == [0; 6] {
+                    mac = [0x02, 0x51, 0x55, slot, 0xa9, 0x1e];
+                }
+            }
             NetKind::Ecm | NetKind::Ncm => {
                 if nd.alt != 0 {
                     self.control(di, 0x01, 11, nd.alt as u16, nd.data as u16, 0).map_err(|e| format!("set interface: {e}"))?;
@@ -1201,6 +1229,7 @@ impl Xhci {
             NetKind::Rndis => "RNDIS",
             NetKind::Ecm => "CDC-ECM",
             NetKind::Ncm => "CDC-NCM",
+            NetKind::Ipheth => "iPhone",
         };
         serial_println!("usb : {}: network ({kind}) {what}", self.name);
         self.devices[di].net = Some(n);
@@ -1279,6 +1308,12 @@ impl Xhci {
                         crate::net::rx(n.iface, d);
                     }
                 }
+                NetKind::Ipheth => {
+                    // two bytes of padding before each frame
+                    if len >= 16 {
+                        crate::net::rx(n.iface, &d[2..]);
+                    }
+                }
                 NetKind::Rndis => {
                     let mut o = 0;
                     while o + 44 <= len {
@@ -1336,7 +1371,7 @@ impl Xhci {
                 let out = unsafe { core::slice::from_raw_parts_mut(b.1 as *mut u8, 4096) };
                 let fl = f.len().min(1514);
                 let mut len = match n.kind {
-                    NetKind::Ecm => {
+                    NetKind::Ecm | NetKind::Ipheth => {
                         out[..fl].copy_from_slice(&f[..fl]);
                         fl
                     }

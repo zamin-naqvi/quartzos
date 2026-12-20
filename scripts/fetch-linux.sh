@@ -48,6 +48,19 @@ if fetch ca-certificates; then
     cat "$CACHE"/ca-certificates/usr/share/ca-certificates/mozilla/*.crt > "$OUT/linux/etc/ssl/certs/ca-certificates.crt"
     echo "[linux] root certificates: $(grep -c "BEGIN CERT" "$OUT/linux/etc/ssl/certs/ca-certificates.crt")"
 fi
+# Intel Wi-Fi firmware for the AX201 (Intel's redistributable licence), the
+# file Linux's iwlwifi loads; QuartzOS's own Wi-Fi driver uses it.
+FW=iwlwifi-QuZ-a0-hr-b0-77.ucode
+FWURL=https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/iwlwifi
+if [ ! -s "$CACHE/$FW" ]; then
+    echo "[linux] downloading Wi-Fi firmware $FW"
+    curl -sfL -o "$CACHE/$FW" "$FWURL/$FW" || rm -f "$CACHE/$FW"
+fi
+if [ -s "$CACHE/$FW" ]; then
+    mkdir -p "$OUT/linux/lib/firmware"
+    cp "$CACHE/$FW" "$OUT/linux/lib/firmware/$FW"
+    echo "[linux] Wi-Fi firmware: $FW"
+fi
 if [ "${LINUX_TESTS:-0}" = 1 ]; then
     cat > "$CACHE/hello.c" <<'EOF'
 #include <stdio.h>

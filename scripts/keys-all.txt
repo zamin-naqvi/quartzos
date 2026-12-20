@@ -1,0 +1,24 @@
+{wait:8}
+{enter}
+{wait:3}
+net
+{enter}
+{wait:3}
+get https://example.com/ ex.html
+{enter}
+{wait:20}
+wc -c home/Downloads/ex.html
+{enter}
+{wait:3}
+linux
+{enter}
+{wait:4}
+echo linux shell ok; uname -sm; ls /lib/firmware
+{enter}
+{wait:4}
+exit
+{enter}
+{wait:3}
+hello
+{enter}
+{wait:3}

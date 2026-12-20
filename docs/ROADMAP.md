@@ -292,8 +292,13 @@ including graphical apps.
   the Mozilla root certificates, host name and dates. `get https://...` works.
 - ⬜ TLS 1.2-only servers, IPv6, a TCP server side, sockets for Linux and C
   programs.
-- ⬜ Wi-Fi: Intel AX201 (iwlwifi firmware loading, 802.11, WPA2).
-  iPhone tethering uses Apple's own protocol and is not supported.
+- ✅ iPhone/iPad USB tethering (Apple's protocol, like Linux ipheth); not
+  yet tested on a phone. The phone may first ask to trust the computer.
+- 🚧 Wi-Fi (`kernel/src/wifi.rs`): stage 1 done: the Intel card is found,
+  its identity registers read, and Intel's firmware file
+  (`iwlwifi-QuZ-a0-hr-b0-77.ucode`) ships in the boot image and is checked.
+  ⬜ Next: firmware boot (PCIe gen2 context info), command queue, scanning,
+  association, WPA2.
 
 **Deliverable:** internet connectivity.
 
