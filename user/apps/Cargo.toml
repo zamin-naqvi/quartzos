@@ -141,3 +141,8 @@ name = "downloads"
 path = "src/bin/downloads.rs"
 test = false
 bench = false
+[[bin]]
+name = "chrome"
+path = "src/bin/chrome.rs"
+test = false
+bench = false

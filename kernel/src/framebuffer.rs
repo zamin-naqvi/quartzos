@@ -50,6 +50,26 @@ impl Display {
         unsafe { self.addr.add(y * self.stride + x).write_volatile(word) };
     }
 
+    /// Copy an `w` x `h` block of packed pixels (already in this display's
+    /// format) to (x, y): every pixel is written once, so nothing flickers.
+    pub fn blit_packed(&mut self, x: usize, y: usize, w: usize, h: usize, px: &[u32]) {
+        for row in 0..h {
+            let yy = y + row;
+            if yy >= self.height {
+                break;
+            }
+            let n = w.min(self.width.saturating_sub(x));
+            for col in 0..n {
+                unsafe { self.addr.add(yy * self.stride + x + col).write_volatile(px[row * w + col]) };
+            }
+        }
+    }
+
+    /// The display's packed value for a colour.
+    pub fn pack(&self, r: u8, g: u8, b: u8) -> u32 {
+        self.fb.pixel(r, g, b)
+    }
+
     /// Fill the whole screen with one color.
     pub fn clear(&mut self, r: u8, g: u8, b: u8) {
         let word = self.fb.pixel(r, g, b);

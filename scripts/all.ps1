@@ -26,7 +26,7 @@ Invoke-InWsl "tr -d '\r' < scripts/fetch-chrome.sh > /tmp/fc.sh && bash /tmp/fc.
 if (-not $NoTest) {
     Write-Host "== 3/4 one test run in QEMU (about 4 minutes)" -ForegroundColor Cyan
     wsl -d Ubuntu-24.04 -- pkill -f qemu-system 2>$null
-    Invoke-InWsl "tr -d '\r' < scripts/qemu-test.sh > /tmp/q.sh && MEM=4096M NET=1 BOOTDISK=build/disk-apps.img timeout 600 bash /tmp/q.sh 260 @scripts/keys-smoke.txt > /tmp/q.out 2>&1 || true"
+    Invoke-InWsl "tr -d '\r' < scripts/qemu-test.sh > /tmp/q.sh && MEM=4096M NET=1 BOOTDISK=build/disk-apps.img timeout 800 bash /tmp/q.sh 420 @scripts/keys-smoke.txt > /tmp/q.out 2>&1 || true"
     $log = Get-Content "$repo\build\serial.log" -Raw
     $checks = [ordered]@{
         "boots to the desktop"      = 'QuartzOS shell - pid'
@@ -37,6 +37,7 @@ if (-not $NoTest) {
         "FFmpeg probes video"       = 'duration=8'
         "FFmpeg decodes video"      = '230400 /home/frame.raw'
         "Chrome renders a page"     = 'chrome.jpeg'
+        "Chrome app shows a page"   = 'chrome: frame'
         "no kernel panic"           = '^(?!.*PANIC)'
     }
     $fail = 0

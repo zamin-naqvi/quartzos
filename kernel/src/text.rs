@@ -13,6 +13,26 @@ const WEIGHT: FontWeight = FontWeight::Regular;
 pub const HEIGHT: RasterHeight = RasterHeight::Size32;
 
 /// Advance width of one glyph (the font is monospace).
+/// Blend glyph `ch` into a RAM image `buf` (`bw` wide, RGB triples).
+pub fn draw_char_rgb(buf: &mut [(u8, u8, u8)], bw: usize, x: usize, y: usize, ch: char, color: (u8, u8, u8), alpha: u8) {
+    if let Some(glyph) = get_raster(ch, WEIGHT, HEIGHT) {
+        let w = glyph.width();
+        for (i, &intensity) in glyph.pixels().iter().enumerate() {
+            let a = intensity as u32 * alpha as u32 / 255;
+            if a == 0 {
+                continue;
+            }
+            let (px, py) = (x + i % w, y + i / w);
+            if px >= bw || py * bw + px >= buf.len() {
+                continue;
+            }
+            let d = &mut buf[py * bw + px];
+            let mix = |b: u8, c: u8| ((b as u32 * (255 - a) + c as u32 * a) / 255) as u8;
+            *d = (mix(d.0, color.0), mix(d.1, color.1), mix(d.2, color.2));
+        }
+    }
+}
+
 pub fn char_width() -> usize {
     get_raster_width(WEIGHT, HEIGHT)
 }

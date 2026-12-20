@@ -361,6 +361,10 @@ impl Shell {
             "exit" => return Some(rest.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
             "wifi" => self.wifi(&rest),
             "chrome" => {
+                let _ = process::spawn("bin/chrome", &rest, None);
+                self.out("opening Chrome\n");
+            }
+            "chromeshot" => {
                 // Google Chrome (headless) through the Linux layer: renders a
                 // page into home/Pictures/chrome.jpg (open it in Photos)
                 let url = rest.first().copied().unwrap_or("file:///usr/share/quartz/hello.html");

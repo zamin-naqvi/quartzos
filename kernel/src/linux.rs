@@ -215,6 +215,8 @@ enum Dev {
 }
 
 enum Open {
+    /// Chrome's DevTools pipe (fd 3 in, fd 4 out) over the bootstrap channel
+    Cdp(Arc<Endpoint>, Vec<u8>),
     Sock(SockEnd),
     Tcp(TcpSock),
     /// a Unix socket with nothing behind it (D-Bus, sound servers)
@@ -1022,6 +1024,7 @@ fn tty_readable(ep: &Option<Arc<Endpoint>>) -> bool {
 
 fn do_read(d: &Desc, cap: usize) -> Result<Vec<u8>, i64> {
     let kind = match &*d.lock() {
+        Open::Cdp(..) => 6,
         Open::Sock(_) | Open::Tcp(_) | Open::Unbound => 1,
         Open::Event(..) => 2,
         Open::Mem(..) => 3,
@@ -1063,6 +1066,27 @@ fn do_read(d: &Desc, cap: usize) -> Result<Vec<u8>, i64> {
             return q.pop_front().ok_or(EAGAIN);
         }
         5 => return Err(EAGAIN),
+        6 => loop {
+            let ep = {
+                let mut o = d.lock();
+                let Open::Cdp(ep, buf) = &mut *o else { unreachable!() };
+                if !buf.is_empty() {
+                    let n = cap.min(buf.len());
+                    return Ok(buf.drain(..n).collect());
+                }
+                ep.clone()
+            };
+            match ep.recv(MAX_MESSAGE, true) {
+                Ok(m) => {
+                    let mut o = d.lock();
+                    if let Open::Cdp(_, buf) = &mut *o {
+                        buf.extend_from_slice(&m.data);
+                    }
+                }
+                Err(RecvError::Interrupted) => return Err(EINTR),
+                Err(_) => return Ok(Vec::new()),
+            }
+        },
         _ => {}
     }
     // Terminal and pipe reads block: do not hold the descriptor lock then.
@@ -1123,6 +1147,11 @@ fn do_write(d: &Desc, data: &[u8]) -> R {
             Open::Sock(_) | Open::Tcp(_) | Open::Unbound => {
                 drop(o);
                 return sock_write(d, data.to_vec(), Vec::new());
+            }
+            Open::Cdp(ep, _) => {
+                let ep = Some(ep.clone());
+                drop(o);
+                return tty_write(&ep, data);
             }
             Open::Event(e, _) => {
                 if data.len() < 8 {
@@ -1223,6 +1252,7 @@ fn ready(d: &Desc) -> (bool, bool) {
                 (n > 0 || p.p.writers.load(Ordering::SeqCst) == 0, false)
             }
         }
+        Open::Cdp(ep, buf) => (!buf.is_empty() || ep.pending() > 0 || ep.peer_closed(), true),
         Open::Sock(s) => (s.readable(), s.peer_open() || true),
         Open::Tcp(t) => (!t.rx.is_empty() || t.eof || t.k.is_some_and(|k| crate::net::tcp_readable(t.owner, k)), t.k.is_some()),
         Open::Event(e, _) => (*e.count.lock() > 0, true),
@@ -1488,7 +1518,18 @@ pub fn spawn(path: &str, file: &[u8], args: &[&[u8]], bootstrap: Option<Object>,
     };
     let pid = process::register(parent, &exe, aspace, vec![bootstrap])?;
     let tty: Desc = Arc::new(Mutex::new(Open::Tty(console.clone())));
-    let fds = (0..3).map(|_| Some(Fd { d: tty.clone(), cloexec: false })).collect();
+    let cdp = args.iter().any(|a| *a == b"--remote-debugging-pipe");
+    let fds: Vec<Option<Fd>> = match (&console, cdp) {
+        // a program driven over Chrome's DevTools pipe: the channel carries
+        // the protocol; its own output goes to the kernel log
+        (Some(ep), true) => {
+            let null: Desc = Arc::new(Mutex::new(Open::Dev(Dev::Null)));
+            let log: Desc = Arc::new(Mutex::new(Open::Tty(None)));
+            let pipe: Desc = Arc::new(Mutex::new(Open::Cdp(ep.clone(), Vec::new())));
+            vec![Some(Fd { d: null, cloexec: false }), Some(Fd { d: log.clone(), cloexec: false }), Some(Fd { d: log, cloexec: false }), Some(Fd { d: pipe.clone(), cloexec: false }), Some(Fd { d: pipe, cloexec: false })]
+        }
+        _ => (0..3).map(|_| Some(Fd { d: tty.clone(), cloexec: false })).collect(),
+    };
     // A shell starts in /home; a tool started from the QuartzOS shell starts
     // at / so its paths mean the same as QuartzOS paths (home/Downloads/...).
     let interactive = args.is_empty() || args.first().is_some_and(|a| *a == b"sh" || *a == b"ash");
@@ -1636,6 +1677,18 @@ fn call(nr: u64, a: [u64; 6]) -> R {
             Ok(v.len() as u64)
         }
         46 => sys_sendmsg(a[0], a[1], a[2]),
+        307 => {
+            // sendmmsg (glibc sends the A and AAAA queries together)
+            let n = a[2].min(64);
+            let mut done = 0;
+            for i in 0..n {
+                let hdr = a[1] + i * 64;
+                let r = sys_sendmsg(a[0], hdr, a[3])?;
+                wr(hdr + 56, &(r as u32).to_le_bytes())?;
+                done += 1;
+            }
+            Ok(done)
+        }
         47 => sys_recvmsg(a[0], a[1], a[2]),
         48 | 49 | 50 | 54 => Ok(0), // shutdown, bind, listen, setsockopt
         51 | 52 => {
@@ -3402,6 +3455,7 @@ fn sys_connect(fd: u64, addr: u64, len: u64) -> R {
             Ok(0)
         }
         Open::Unbound => Err(ENOENT),
+        Open::Dns(_) => Ok(0),
         _ => Err(ENOTSOCK),
     }
 }

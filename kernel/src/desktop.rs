@@ -53,7 +53,7 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 17;
+const NAPPS: usize = 18;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 360;
 const CAL_W: i32 = 316;
@@ -65,13 +65,13 @@ type R = (i32, i32, i32, i32);
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS", "App Store", "Videos", "Downloads"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS", "App Store", "Videos", "Downloads", "Chrome"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 15] = [
+const PROGRAMS: [(usize, &str); 16] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
@@ -87,6 +87,7 @@ const PROGRAMS: [(usize, &str); 15] = [
     (14, "bin/store"),
     (15, "bin/videos"),
     (16, "bin/downloads"),
+    (17, "bin/chrome"),
 ];
 
 /// Names of the settings in `desktop.conf`.
@@ -219,12 +220,13 @@ fn app_icon(app: usize) -> Option<usize> {
         12 => Some(11),
         15 => Some(12),
         16 => Some(13),
+        17 => Some(14),
         _ => None,
     }
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 15] = [0, 1, 11, 15, 12, 16, 10, 7, 8, 9, 5, 6, 2, 14, 3];
+const DOCK: [usize; 16] = [0, 1, 17, 11, 15, 12, 16, 10, 7, 8, 9, 5, 6, 2, 14, 3];
 
 /// Apps removed with the App Store (bit per app id).
 static REMOVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -379,6 +381,10 @@ struct Win {
     /// Minimizing or restoring right now (drawn with the genie effect).
     genie: bool,
     prev_min: bool,
+    /// Genie start time and the rectangle it started from (it runs for a
+    /// fixed time, however slow the frames are).
+    genie_t0: u64,
+    genie_from: (f32, f32, f32, f32),
 }
 
 impl Win {
@@ -398,6 +404,8 @@ impl Win {
             ah: 0.0,
             genie: false,
             prev_min: false,
+            genie_t0: 0,
+            genie_from: (0.0, 0.0, 0.0, 0.0),
         }
     }
     fn rect(&self) -> (i32, i32, i32, i32) {
@@ -703,6 +711,7 @@ impl Shell {
             Win::new(cx - 210, 120, 420, 420), // App Store: program only
             Win::new(cx - 210, 120, 420, 420), // Videos: program only
             Win::new(cx - 210, 120, 420, 420), // Downloads: program only
+            Win::new(cx - 210, 120, 420, 420), // Chrome: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),
@@ -2556,8 +2565,6 @@ impl Shell {
 
     fn tick_springs(&mut self, dt: u64) {
         let anim = self.animations;
-        // the genie pours more slowly than other window motion
-        let kg = ease_keep(dt, 0.84);
         // Time-based easing: the same fraction of the distance per 16 ms, so
         // a slow frame moves things further instead of slowing them down.
         let k = ease_k(dt);
@@ -2599,20 +2606,21 @@ impl Shell {
             if wn.min != wn.prev_min {
                 wn.prev_min = wn.min;
                 wn.genie = true;
+                wn.genie_t0 = crate::apic::now_ms();
+                wn.genie_from = (wn.ax, wn.ay, wn.aw, wn.ah);
             }
             if wn.genie && anim && self.min_effect == 0 {
-                let g = |c: f32, t: f32| {
-                    let n = c + (t - c) * kg;
-                    if (t - n).abs() < 0.4 {
-                        t
-                    } else {
-                        n
-                    }
-                };
-                wn.ax = g(wn.ax, tx);
-                wn.ay = g(wn.ay, ty);
-                wn.aw = g(wn.aw, tw);
-                wn.ah = g(wn.ah, th);
+                const GENIE_MS: f32 = 420.0;
+                let p = ((crate::apic::now_ms() - wn.genie_t0) as f32 / GENIE_MS).clamp(0.0, 1.0);
+                let e = p * p * (3.0 - 2.0 * p);
+                let (fx, fy, fw, fh) = wn.genie_from;
+                wn.ax = fx + (tx - fx) * e;
+                wn.ay = fy + (ty - fy) * e;
+                wn.aw = fw + (tw - fw) * e;
+                wn.ah = fh + (th - fh) * e;
+                if p >= 1.0 {
+                    wn.genie = false;
+                }
             } else {
                 wn.ax = ev(wn.ax, tx);
                 wn.ay = ev(wn.ay, ty);

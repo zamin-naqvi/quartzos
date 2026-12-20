@@ -16,10 +16,13 @@ wifi
 sh /usr/share/quartz/selftest.sh
 {enter}
 {wait:60}
-chrome
+chromeshot
 {enter}
 {wait:120}
 ls home/Pictures
 {enter}
 {wait:3}
 
+chrome https://example.com/
+{enter}
+{wait:150}

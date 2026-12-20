@@ -1040,9 +1040,26 @@ impl Canvas {
             let right = (fx + fw) as f32 + ((tx + tw) - (fx + fw)) as f32 * k;
             let src_y = fy as f32 + j as f32;
             let y = (src_y + (ty as f32 + v * th as f32 - src_y) * ym) as i32;
-            let (l, r) = (left as i32, right as i32);
+            let (mut l, mut r) = (left as i32, right as i32);
             if r <= l {
                 continue;
+            }
+            // rounded corners that shrink with the window
+            let rad = (11 * (r - l) / fw.max(1)).clamp(2, 11);
+            let edge = j.min(fh - 1 - j);
+            if edge < rad {
+                let dy = (rad - edge) as f32 - 0.5;
+                let q = ((rad * rad) as f32 - dy * dy).max(0.0);
+                let mut root = q.max(1.0);
+                for _ in 0..6 {
+                    root = 0.5 * (root + q / root);
+                }
+                let inset = rad as f32 - if q == 0.0 { 0.0 } else { root };
+                l += inset as i32;
+                r -= inset as i32;
+                if r <= l {
+                    continue;
+                }
             }
             let (y0, y1) = match prev {
                 Some(p) if p < y => (p + 1, y),
@@ -1054,6 +1071,15 @@ impl Canvas {
             for yy in y0..=y1 {
                 if yy < 0 || yy >= self.h as i32 {
                     continue;
+                }
+                // a soft shadow at both sides
+                for s in 1..=10i32 {
+                    let a = (34 - s * 3).max(0) as u8;
+                    for x in [l - s, r - 1 + s] {
+                        if x >= 0 && x < self.w as i32 {
+                            self.blend(x as usize, yy as usize, (0, 0, 0), a);
+                        }
+                    }
                 }
                 let row = yy as usize * self.w;
                 for x in l.max(0)..r.min(self.w as i32) {

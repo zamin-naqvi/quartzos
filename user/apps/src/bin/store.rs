@@ -36,7 +36,8 @@ struct AppInfo {
     c2: Rgb,
 }
 
-const CATALOG: [AppInfo; 16] = [
+const CATALOG: [AppInfo; 17] = [
+    AppInfo { id: 17, name: "Chrome", bin: "bin/chrome", cat: "Utilities", tagline: "Google Chrome on QuartzOS", about: "The real Google Chrome engine (through the Linux layer) in a QuartzOS window: browse, sign in, download.", features: ["Chrome's engine", "Downloads to Downloads", "Address bar search"], icon: Icon::Globe, c1: rgb(66, 133, 244), c2: rgb(15, 157, 88) },
     AppInfo { id: 15, name: "Videos", bin: "bin/videos", cat: "Create", tagline: "Every video, beautifully", about: "Plays MP4, MKV, WebM, AVI, MOV and more (H.264, H.265, VP9, AV1) from Downloads, Movies and Videos.", features: ["All common formats", "Seek and resize", "Sound in sync"], icon: Icon::Play, c1: rgb(40, 40, 46), c2: rgb(255, 69, 58) },
     AppInfo { id: 16, name: "Downloads", bin: "bin/downloads", cat: "Utilities", tagline: "Save anything from the web", about: "A download manager: HTTP and HTTPS, several at once, progress, speed and time left.", features: ["HTTPS", "Parallel downloads", "Open in the right app"], icon: Icon::Download, c1: rgb(48, 199, 136), c2: rgb(24, 156, 186) },
     AppInfo { id: 11, name: "Photos", bin: "bin/photos", cat: "Create", tagline: "Your pictures, beautifully", about: "Browse the pictures in home/ and the wallpapers, open them full screen, rotate and edit.", features: ["Grid and full-screen views", "Edit and save copies", "JPEG and BMP"], icon: Icon::Image, c1: rgb(255, 149, 10), c2: rgb(255, 69, 120) },

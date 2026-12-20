@@ -40,7 +40,7 @@ fn main() {
 /// App icons rasterized to RGBA at build time: the QuartzOS PNG set where it
 /// has the app, otherwise the Papirus SVG.
 /// Order maps to `APP_ICONS` indices used in desktop.rs.
-const APP_ICON_FILES: &[&str] = &["terminal", "files", "monitor", "settings", "calculator", "clock", "notes", "calendar", "paint", "camera", "photos", "music", "videos", "downloads"];
+const APP_ICON_FILES: &[&str] = &["terminal", "files", "monitor", "settings", "calculator", "clock", "notes", "calendar", "paint", "camera", "photos", "music", "videos", "downloads", "chrome"];
 const APP_ICON_PX: u32 = 128;
 
 fn embed_app_icons(manifest_dir: &str) {

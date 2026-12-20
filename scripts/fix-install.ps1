@@ -3,8 +3,7 @@
 #     (256 MiB): put the new loader there.
 #  2. The newer QuartzOS boot partition (937 MiB) keeps the apps
 #     (Chrome, FFmpeg); refresh APPS.TAR on it. The loader finds it there.
-#  3. The home partition is missing: create it in the free space right after
-#     the QuartzOS partitions (QuartzOS formats it at the next start).
+#  3. Check the home partition is there (created once, 2026-12-20).
 # Nothing outside these QuartzOS areas is written. No firmware (NVRAM) writes.
 $ErrorActionPreference = "Stop"
 $repo = "C:\Users\zaman\Documents\operating_system"
@@ -25,12 +24,6 @@ try {
     $p8 = Get-Partition -DiskNumber 0 -PartitionNumber 8
     if ($p5.Guid -ne '{8e83a38e-424d-48d5-98c2-1b8c5f0a9d3c}' -or $p5.Offset -ne 72888MB -or $p5.Size -ne 256MB) { throw "partition 5 is not the old QuartzOS boot partition" }
     if ($p8.Guid -ne '{56e2b4c8-5315-4f76-b451-d20fbea71d6b}' -or $p8.Offset -ne 73144MB) { throw "partition 8 is not the new QuartzOS boot partition" }
-    $homeStart = $p8.Offset + $p8.Size
-    $next = Get-Partition -DiskNumber 0 | Where-Object { $_.Offset -ge $homeStart } | Sort-Object Offset | Select-Object -First 1
-    $free = $next.Offset - $homeStart
-    Say "free space after QuartzOS: $([math]::Round($free/1GB,1)) GB (up to partition $($next.PartitionNumber))"
-    if ($free -lt 1GB) { throw "no free space after the QuartzOS partitions" }
-
     # 1. new loader on the old boot partition
     Invoke-Dp @("select disk 0", "select partition 5", "assign letter=Q")
     try {
@@ -53,11 +46,8 @@ try {
     } finally {
         Invoke-Dp @("select disk 0", "select partition 8", "remove letter=R")
     }
-    # 3. home partition in the free space (QuartzOS home type)
-    $kb = [int64]($homeStart / 1KB)
-    Invoke-Dp @("select disk 0", "create partition primary offset=$kb id=51a27205-3d0a-4f2e-9c62-0e5b7a1d4c33")
     $h = Get-Partition -DiskNumber 0 | Where-Object { $_.GptType -eq '{51a27205-3d0a-4f2e-9c62-0e5b7a1d4c33}' }
-    Say "3. home partition: $(if ($h) { "ok, $([math]::Round($h.Size/1GB,1)) GB at $($h.Offset/1MB) MiB" } else {'NOT CREATED'})"
+    Say "3. home partition: $(if ($h) { 'present' } else { 'MISSING' })"
     Say "done"
 } catch {
     Say "ERROR: $_"
