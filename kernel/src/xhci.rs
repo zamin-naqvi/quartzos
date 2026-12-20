@@ -233,6 +233,101 @@ struct Msc {
     block: u32,
 }
 
+/// USB network adapters: a phone sharing its connection (USB tethering)
+/// or a USB Ethernet dongle. RNDIS (most Android phones), CDC-ECM and
+/// CDC-NCM (newer Android, many dongles).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NetKind {
+    Rndis,
+    Ecm,
+    Ncm,
+}
+
+struct UsbNet {
+    kind: NetKind,
+    in_dci: u8,
+    out_dci: u8,
+    in_ring: Ring,
+    out_ring: Ring,
+    /// receive buffers queued on the IN ring: (TRB address, page)
+    rx_q: alloc::collections::VecDeque<(u64, (u64, u64))>,
+    tx_bufs: Vec<(u64, u64)>,
+    tx_next: usize,
+    tx_inflight: usize,
+    maxp: u16,
+    iface: usize,
+    seq: u16,
+}
+
+struct NetDesc {
+    kind: NetKind,
+    ctrl: u8,
+    data: u8,
+    alt: u8,
+    inp: (u8, u16),
+    out: (u8, u16),
+    mac_idx: u8,
+}
+
+/// Find a USB network function in a configuration descriptor.
+fn parse_usbnet(cfg: &[u8]) -> Option<NetDesc> {
+    let mut found: Option<(NetKind, u8)> = None;
+    let mut mac_idx = 0u8;
+    let mut cur: (u8, u8, u8, u8, u8) = (0, 0, 0, 0, 0); // num, alt, class, sub, proto
+    let (mut inp, mut out, mut data, mut alt) = (None, None, 0u8, 0u8);
+    let mut i = 0;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
+            break;
+        }
+        let d = &cfg[i..i + len];
+        match d[1] {
+            4 if len >= 9 => {
+                if inp.is_some() && out.is_some() {
+                    break;
+                }
+                cur = (d[2], d[3], d[5], d[6], d[7]);
+                inp = None;
+                out = None;
+                if found.is_none() {
+                    let k = match (d[5], d[6], d[7]) {
+                        (0xe0, 1, 3) | (2, 2, 0xff) | (0xef, 4, 1) => Some(NetKind::Rndis),
+                        (2, 6, _) => Some(NetKind::Ecm),
+                        (2, 0x0d, _) => Some(NetKind::Ncm),
+                        _ => None,
+                    };
+                    if let Some(k) = k {
+                        found = Some((k, d[2]));
+                    }
+                }
+            }
+            0x24 if len >= 4 && d[2] == 0x0f && found.is_some() => mac_idx = d[3],
+            5 if len >= 7 && found.is_some() && cur.2 == 0x0a && d[3] & 3 == 2 => {
+                let mp = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                data = cur.0;
+                alt = cur.1;
+                if d[2] & 0x80 != 0 {
+                    inp.get_or_insert((d[2], mp));
+                } else {
+                    out.get_or_insert((d[2], mp));
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    let (kind, ctrl) = found?;
+    Some(NetDesc { kind, ctrl, data, alt, inp: inp?, out: out?, mac_idx })
+}
+
+fn le32b(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn le16b(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
 /// Pages in a mass-storage data buffer (128 KiB; commands use up to 120 KiB).
 const MSC_FRAMES: usize = 32;
 
@@ -298,6 +393,7 @@ struct Device {
     data: (u64, u64),
     hid: Vec<HidEp>,
     msc: Option<Msc>,
+    net: Option<UsbNet>,
     name: String,
 }
 
@@ -403,16 +499,18 @@ impl Xhci {
         let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
         let input = req_type & 0x80 != 0;
         let trt = if len == 0 { 0 } else if input { 3 } else { 2 };
-        dev.ep0.push(setup, 8, TRB_SETUP << 10 | 1 << 6 | trt << 16);
+        // an error in the setup or data stage is reported on that TRB
+        let setup_trb = dev.ep0.push(setup, 8, TRB_SETUP << 10 | 1 << 6 | trt << 16);
+        let mut data_trb = u64::MAX;
         if len > 0 {
-            dev.ep0.push(dev.data.0, len as u32, TRB_DATA << 10 | (input as u32) << 16);
+            data_trb = dev.ep0.push(dev.data.0, len as u32, TRB_DATA << 10 | (input as u32) << 16);
         }
         let status_in = len == 0 || !input;
         let trb = dev.ep0.push(0, 0, TRB_STATUS << 10 | 1 << 5 | (status_in as u32) << 16);
         let slot = dev.slot;
         self.doorbell(slot, 1);
         let e = self
-            .wait_event(1000, |e| e.kind() == EV_TRANSFER && e.slot() == slot && e.ep() == 1 && e.param == trb)
+            .wait_event(1000, |e| e.kind() == EV_TRANSFER && e.slot() == slot && e.ep() == 1 && (e.param == trb || e.param == setup_trb || e.param == data_trb))
             .ok_or("control transfer timed out")?;
         match e.code() {
             CC_SUCCESS | CC_SHORT_PACKET => Ok(len as usize),
@@ -657,6 +755,7 @@ impl Xhci {
             data,
             hid: Vec::new(),
             msc: None,
+            net: None,
             name: String::new(),
         });
         let di = self.devices.len() - 1;
@@ -812,6 +911,10 @@ impl Xhci {
             hid.push((f.num, epn * 2 + 1, maxp.max(1), interval as u8, kind));
         }
         if hid.is_empty() {
+            if let Some(nd) = parse_usbnet(&cfg) {
+                let what = product.clone().unwrap_or_else(|| format!("network {vid:04x}:{pid:04x}"));
+                return self.setup_net(di, config_value, nd, what);
+            }
             if let Some(m) = parse_msc(&cfg) {
                 let what = product.clone().unwrap_or_else(|| format!("storage {vid:04x}:{pid:04x}"));
                 return self.setup_msc(di, config_value, m, what);
@@ -1022,6 +1125,266 @@ impl Xhci {
         }
         let root = self.devices[di].port;
         self.enumerate(root, route, depth, speed, tt)
+    }
+
+    // ------------------------------------------------------ networking
+
+    fn setup_net(&mut self, di: usize, config_value: u8, nd: NetDesc, what: String) -> Result<(), String> {
+        let slot = self.devices[di].slot;
+        self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        let in_dci = (nd.inp.0 & 0x0f) * 2 + 1;
+        let out_dci = (nd.out.0 & 0x0f) * 2;
+        let in_ring = Ring::new().ok_or("out of memory")?;
+        let out_ring = Ring::new().ok_or("out of memory")?;
+        let ic = self.devices[di].in_ctx.1;
+        unsafe { core::ptr::write_bytes(ic as *mut u8, 0, 4096) };
+        wr32(ic + 4, 1 | 1 << in_dci | 1 << out_dci);
+        self.write_slot(di, in_dci.max(out_dci) as u32);
+        for (dci, phys, maxp, ty) in [(in_dci, in_ring.phys, nd.inp.1, 6u32), (out_dci, out_ring.phys, nd.out.1, 2u32)] {
+            let ep = self.in_ep(di, dci);
+            wr32(ep, 0);
+            wr32(ep + 4, 3 << 1 | ty << 3 | (maxp.max(8) as u32) << 16);
+            wr64(ep + 8, phys | 1);
+            wr32(ep + 16, 1514);
+        }
+        if let Err(e) = self.command(self.devices[di].in_ctx.0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24) {
+            in_ring.free();
+            out_ring.free();
+            return Err(e);
+        }
+        let ctrl = nd.ctrl as u16;
+        let mut mac = [0u8; 6];
+        match nd.kind {
+            NetKind::Rndis => {
+                mac = self.rndis_init(di, ctrl).map_err(|e| format!("RNDIS: {e}"))?;
+            }
+            NetKind::Ecm | NetKind::Ncm => {
+                if nd.alt != 0 {
+                    self.control(di, 0x01, 11, nd.alt as u16, nd.data as u16, 0).map_err(|e| format!("set interface: {e}"))?;
+                }
+                if nd.kind == NetKind::Ncm {
+                    // ask for NTBs that fit one receive page
+                    let _ = self.control_out(di, 0x21, 0x86, 0, ctrl, &4096u32.to_le_bytes());
+                } else {
+                    let _ = self.control(di, 0x21, 0x43, 0x0e, ctrl, 0); // directed, broadcast, all multicast
+                }
+                if nd.mac_idx != 0 {
+                    if let Some(t) = self.string(di, nd.mac_idx) {
+                        let h: Vec<u8> = t.bytes().filter(|c| c.is_ascii_hexdigit()).collect();
+                        if h.len() >= 12 {
+                            for k in 0..6 {
+                                let hv = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+                                mac[k] = hv(h[2 * k]) << 4 | hv(h[2 * k + 1]);
+                            }
+                        }
+                    }
+                }
+                if mac == [0; 6] {
+                    mac = [0x02, 0x51, 0x55, slot, (crate::apic::now_ms() >> 8) as u8, crate::apic::now_ms() as u8];
+                }
+            }
+        }
+        let mut tx_bufs = Vec::new();
+        for _ in 0..8 {
+            tx_bufs.push(frame().ok_or("out of memory")?);
+        }
+        let name = format!("usb{}", di);
+        let iface = crate::net::add_iface(&name, mac);
+        let mut n = UsbNet { kind: nd.kind, in_dci, out_dci, in_ring, out_ring, rx_q: alloc::collections::VecDeque::new(), tx_bufs, tx_next: 0, tx_inflight: 0, maxp: nd.out.1.max(64), iface, seq: 0 };
+        for _ in 0..16 {
+            let b = frame().ok_or("out of memory")?;
+            let trb = n.in_ring.push(b.0, 4096, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
+            n.rx_q.push_back((trb, b));
+        }
+        self.doorbell(slot, in_dci as u32);
+        let kind = match nd.kind {
+            NetKind::Rndis => "RNDIS",
+            NetKind::Ecm => "CDC-ECM",
+            NetKind::Ncm => "CDC-NCM",
+        };
+        serial_println!("usb : {}: network ({kind}) {what}", self.name);
+        self.devices[di].net = Some(n);
+        self.devices[di].name = format!("{what} [network, {kind}]");
+        Ok(())
+    }
+
+    /// One RNDIS control message and its reply.
+    fn rndis_call(&mut self, di: usize, ctrl: u16, msg: &[u8]) -> Result<Vec<u8>, String> {
+        self.control_out(di, 0x21, 0x00, 0, ctrl, msg).map_err(|e| format!("send: {e}"))?;
+        let want = le32b(msg, 8);
+        for _ in 0..50 {
+            sched::sleep_ms(10);
+            if self.control(di, 0xa1, 0x01, 0, ctrl, 1025).is_err() {
+                continue;
+            }
+            let r = self.data(di, 1025);
+            let len = le32b(&r, 4) as usize;
+            if len >= 16 && len <= 1025 && le32b(&r, 0) & 0x8000_0000 != 0 && le32b(&r, 8) == want {
+                return Ok(r[..len].to_vec());
+            }
+        }
+        Err(String::from("no reply"))
+    }
+
+    fn rndis_init(&mut self, di: usize, ctrl: u16) -> Result<[u8; 6], String> {
+        let mut m = Vec::new();
+        for v in [2u32, 24, 1, 1, 0, 4096] {
+            m.extend_from_slice(&v.to_le_bytes());
+        }
+        let r = self.rndis_call(di, ctrl, &m)?;
+        if le32b(&r, 12) != 0 {
+            return Err(format!("initialize failed ({:#x})", le32b(&r, 12)));
+        }
+        // the MAC address (802.3 permanent address); like Linux, the query
+        // carries an input buffer the size of the answer
+        let mut q = Vec::new();
+        for v in [4u32, 28 + 8, 2, 0x0101_0101, 8, 20, 0, 0, 0] {
+            q.extend_from_slice(&v.to_le_bytes());
+        }
+        let r = self.rndis_call(di, ctrl, &q)?;
+        let (n, off) = (le32b(&r, 16) as usize, le32b(&r, 20) as usize);
+        let mut mac = [0u8; 6];
+        if n >= 6 && 8 + off + 6 <= r.len() {
+            mac.copy_from_slice(&r[8 + off..8 + off + 6]);
+        }
+        // receive: directed, all multicast, broadcast
+        let mut sm = Vec::new();
+        for v in [5u32, 32, 3, 0x0001_010e, 4, 20, 0, 0x0d] {
+            sm.extend_from_slice(&v.to_le_bytes());
+        }
+        self.rndis_call(di, ctrl, &sm)?;
+        Ok(mac)
+    }
+
+    /// A completed receive on a network adapter.
+    fn net_event(&mut self, di: usize, e: Event) {
+        let slot = self.devices[di].slot;
+        let Some(n) = self.devices[di].net.as_mut() else { return };
+        if e.ep() == n.out_dci {
+            n.tx_inflight = n.tx_inflight.saturating_sub(1);
+            return;
+        }
+        if e.ep() != n.in_dci {
+            return;
+        }
+        let Some(pos) = n.rx_q.iter().position(|q| q.0 == e.param) else { return };
+        let (_, buf) = n.rx_q.remove(pos).unwrap();
+        let code = e.code();
+        if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+            let len = 4096usize.saturating_sub((e.status & 0xff_ffff) as usize);
+            let d = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, len) };
+            match n.kind {
+                NetKind::Ecm => {
+                    if len >= 14 {
+                        crate::net::rx(n.iface, d);
+                    }
+                }
+                NetKind::Rndis => {
+                    let mut o = 0;
+                    while o + 44 <= len {
+                        let (ty, ml, doff, dl) = (le32b(d, o), le32b(d, o + 4) as usize, le32b(d, o + 8) as usize, le32b(d, o + 12) as usize);
+                        if ty != 1 || ml < 44 {
+                            break;
+                        }
+                        let a = o + 8 + doff;
+                        if a + dl <= len {
+                            crate::net::rx(n.iface, &d[a..a + dl]);
+                        }
+                        o += ml;
+                    }
+                }
+                NetKind::Ncm => {
+                    if len >= 12 && &d[0..4] == b"NCMH" {
+                        let mut ndp = le16b(d, 10) as usize;
+                        let mut guard = 0;
+                        while ndp != 0 && ndp + 8 <= len && guard < 8 {
+                            guard += 1;
+                            let mut k = ndp + 8;
+                            while k + 4 <= len {
+                                let (idx, l) = (le16b(d, k) as usize, le16b(d, k + 2) as usize);
+                                if idx == 0 || l == 0 {
+                                    break;
+                                }
+                                if idx + l <= len {
+                                    crate::net::rx(n.iface, &d[idx..idx + l]);
+                                }
+                                k += 4;
+                            }
+                            ndp = le16b(d, ndp + 6) as usize;
+                        }
+                    }
+                }
+            }
+        }
+        // requeue the page
+        let trb = n.in_ring.push(buf.0, 4096, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
+        n.rx_q.push_back((trb, buf));
+        let dci = n.in_dci as u32;
+        self.doorbell(slot, dci);
+    }
+
+    /// Send frames the network stack queued for USB adapters.
+    fn net_service(&mut self) {
+        for di in 0..self.devices.len() {
+            let slot = self.devices[di].slot;
+            let Some(n) = self.devices[di].net.as_mut() else { continue };
+            let mut rang = false;
+            while n.tx_inflight < n.tx_bufs.len() {
+                let Some(f) = crate::net::take_tx(n.iface) else { break };
+                let b = n.tx_bufs[n.tx_next];
+                n.tx_next = (n.tx_next + 1) % n.tx_bufs.len();
+                let out = unsafe { core::slice::from_raw_parts_mut(b.1 as *mut u8, 4096) };
+                let fl = f.len().min(1514);
+                let mut len = match n.kind {
+                    NetKind::Ecm => {
+                        out[..fl].copy_from_slice(&f[..fl]);
+                        fl
+                    }
+                    NetKind::Rndis => {
+                        out[..44].fill(0);
+                        let total = 44 + fl;
+                        out[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        out[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+                        out[8..12].copy_from_slice(&36u32.to_le_bytes());
+                        out[12..16].copy_from_slice(&(fl as u32).to_le_bytes());
+                        out[44..44 + fl].copy_from_slice(&f[..fl]);
+                        total
+                    }
+                    NetKind::Ncm => {
+                        out[..32].fill(0);
+                        n.seq = n.seq.wrapping_add(1);
+                        let total = 32 + fl;
+                        out[0..4].copy_from_slice(b"NCMH");
+                        out[4..6].copy_from_slice(&12u16.to_le_bytes());
+                        out[6..8].copy_from_slice(&n.seq.to_le_bytes());
+                        out[8..10].copy_from_slice(&(total as u16).to_le_bytes());
+                        out[10..12].copy_from_slice(&12u16.to_le_bytes());
+                        out[12..16].copy_from_slice(b"NCM0");
+                        out[16..18].copy_from_slice(&16u16.to_le_bytes());
+                        out[20..22].copy_from_slice(&32u16.to_le_bytes());
+                        out[22..24].copy_from_slice(&(fl as u16).to_le_bytes());
+                        out[32..32 + fl].copy_from_slice(&f[..fl]);
+                        total
+                    }
+                };
+                // a transfer that is a whole number of packets would need a
+                // zero-length packet; one spare byte is simpler and harmless
+                if len % n.maxp as usize == 0 {
+                    out[len] = 0;
+                    len += 1;
+                    if n.kind == NetKind::Rndis {
+                        out[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+                    }
+                }
+                n.out_ring.push(b.0, len as u32, TRB_NORMAL << 10 | 1 << 5);
+                n.tx_inflight += 1;
+                rang = true;
+            }
+            if rang {
+                let dci = n.out_dci as u32;
+                self.doorbell(slot, dci);
+            }
+        }
     }
 
     // ----------------------------------------------------- mass storage
@@ -1536,6 +1899,10 @@ impl Xhci {
             self.cam_event(di, e);
             return;
         }
+        if self.devices[di].net.is_some() {
+            self.net_event(di, e);
+            return;
+        }
         let Some(k) = self.devices[di].hid.iter().position(|h| h.dci == e.ep()) else { return };
         let now = apic::now_ms();
         let code = e.code();
@@ -1576,6 +1943,9 @@ impl Xhci {
         if self.devices[di].cam.is_some() {
             self.cam_stop(di);
             uvc::PRESENT.store(false, Ordering::Release);
+        }
+        if let Some(n) = &self.devices[di].net {
+            crate::net::remove_iface(n.iface);
         }
         if let Some(m) = &self.devices[di].msc {
             if m.id != 0 {
@@ -1635,6 +2005,7 @@ impl Xhci {
         self.poll_hubs(now);
         self.cam_poll(now);
         self.msc_service();
+        self.net_service();
         for d in &mut self.devices {
             for h in &mut d.hid {
                 if let HidKind::Keyboard(kb) = &mut h.kind {

@@ -78,6 +78,21 @@ pub mod nr {
     /// `(in_ptr: *const DateTime) -> 0` - set the real-time clock (only its
     /// time and date registers are written).
     pub const TIME_SET: u64 = 63;
+    /// `(buf, len) -> total` - network interfaces as `key=value` lines:
+    /// `if=name|mac|ip|mask|gateway|dns|state|rx|tx`.
+    pub const NET_INFO: u64 = 64;
+    /// `(name_ptr, name_len) -> ipv4` - look up a host name (DNS).
+    pub const NET_RESOLVE: u64 = 65;
+    /// `(ipv4, timeout_ms) -> round trip ms` - ping.
+    pub const NET_PING: u64 = 66;
+    /// `(ipv4, port) -> socket` - open a TCP connection.
+    pub const TCP_CONNECT: u64 = 67;
+    /// `(socket, ptr, len) -> sent`.
+    pub const TCP_SEND: u64 = 68;
+    /// `(socket, ptr, cap, timeout_ms) -> received` (0 = closed by the peer).
+    pub const TCP_RECV: u64 = 69;
+    /// `(socket) -> 0`.
+    pub const TCP_CLOSE: u64 = 70;
     /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
     /// for CPU-usage displays. (v3)
     pub const CPU_TIMES: u64 = 18;

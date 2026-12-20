@@ -431,6 +431,37 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             copy_out_struct(a[0], &dt)?;
             Ok(0)
         }
+        nr::NET_INFO => {
+            let text = crate::net::info();
+            let b = text.as_bytes();
+            let n = (a[1] as usize).min(b.len());
+            if n > 0 {
+                copy_out(a[0], &b[..n])?;
+            }
+            Ok(b.len() as u64)
+        }
+        nr::NET_RESOLVE => {
+            let name = copy_in_str(a[0], a[1], 255)?;
+            crate::net::resolve(&name).map(|ip| ip as u64).map_err(|_| Error::NotFound)
+        }
+        nr::NET_PING => crate::net::ping(a[0] as u32, a[1].clamp(100, 10_000)).map_err(|_| Error::WouldBlock),
+        nr::TCP_CONNECT => crate::net::tcp_connect(sched::current_pid(), a[0] as u32, a[1] as u16).map(|k| k as u64).map_err(|_| Error::PeerClosed),
+        nr::TCP_SEND => {
+            let data = copy_in(a[1], a[2], 64 * 1024)?;
+            crate::net::tcp_send(sched::current_pid(), a[0] as usize, &data).map(|n| n as u64).map_err(|_| Error::PeerClosed)
+        }
+        nr::TCP_RECV => {
+            let mut buf = alloc::vec![0u8; (a[2] as usize).min(64 * 1024)];
+            let n = crate::net::tcp_recv(sched::current_pid(), a[0] as usize, &mut buf, a[3].clamp(1, 60_000)).map_err(|e| if e == "timed out" { Error::WouldBlock } else { Error::PeerClosed })?;
+            if n > 0 {
+                copy_out(a[1], &buf[..n])?;
+            }
+            Ok(n as u64)
+        }
+        nr::TCP_CLOSE => {
+            crate::net::tcp_close(sched::current_pid(), a[0] as usize);
+            Ok(0)
+        }
         nr::TIME_SET => {
             let raw = copy_in(a[0], core::mem::size_of::<quartz_abi::DateTime>() as u64, 64)?;
             let d: quartz_abi::DateTime = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const quartz_abi::DateTime) };

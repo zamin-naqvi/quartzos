@@ -65,6 +65,8 @@ mod blk;
 mod ctlcenter;
 mod install;
 mod nvme;
+mod net;
+mod e1000;
 mod uvc;
 mod vmm;
 mod widgets;
@@ -235,6 +237,8 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     let safe = boot_info.revision >= 3 && boot_info.boot_flags & boot_protocol::BOOT_SAFE != 0;
     crate::install::set_safe(safe);
     let nnvme = if safe { 0 } else { nvme::init() };
+    let nnet = e1000::init();
+    serial_println!("net : {nnet} Ethernet card(s)");
     if boot_info.revision >= 3 {
         install::init(boot_info.boot_flags, boot_info.loader_image, boot_info.loader_image_len, boot_info.boot_part_guid);
     }
@@ -264,6 +268,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         if xhci::present() {
             sched::spawn_kernel("usb", xhci::usb_main);
         }
+        sched::spawn_kernel("net", net::net_main);
         if thermal::supported() {
             sched::spawn_kernel("thermal", thermal::main);
         }

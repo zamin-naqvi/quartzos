@@ -44,6 +44,14 @@ fi
 if [ -n "${NVME:-}" ]; then
   USB_ARGS+=(-drive "if=none,id=nv,format=raw,file=$NVME" -device nvme,serial=qtest,drive=nv)
 fi
+# NET=1: an e1000 card on QEMU's user network (DHCP, DNS, the internet
+# through the host). USBNET=1: a USB network adapter (RNDIS/CDC) instead.
+if [ "${NET:-0}" = 1 ]; then
+  USB_ARGS+=(-netdev user,id=n0 -device e1000,netdev=n0)
+fi
+if [ "${USBNET:-0}" = 1 ]; then
+  USB_ARGS+=(-device qemu-xhci,id=xhcin -netdev user,id=n1 -device usb-net,bus=xhcin.0,netdev=n1)
+fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 

@@ -1,0 +1,18 @@
+{wait:8}
+{enter}
+{wait:3}
+net
+{enter}
+{wait:2}
+ping 10.0.2.2 2
+{enter}
+{wait:4}
+host example.com
+{enter}
+{wait:4}
+get http://example.com/
+{enter}
+{wait:12}
+cat home/Downloads/index.html
+{enter}
+{wait:3}

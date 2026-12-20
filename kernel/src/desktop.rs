@@ -4011,8 +4011,14 @@ impl Shell {
                     let net = self.net_status();
                     let dim = (150, 152, 160);
                     let (wc, bc) = (if net.0 { INK } else { dim }, if net.1 { INK } else { dim });
-                    icon::draw(cv, Icon::Wifi, x + 6, cy - 10, 20, wc);
-                    if !net.0 {
+                    let online = crate::net::connected();
+                    if online {
+                        // a wired / tethered connection: the globe, lit
+                        icon::draw(cv, Icon::Globe, x + 6, cy - 10, 20, INK);
+                    } else {
+                        icon::draw(cv, Icon::Wifi, x + 6, cy - 10, 20, wc);
+                    }
+                    if !net.0 && !online {
                         cv.aa_line16((x + 9) * 16, (cy + 8) * 16, (x + 25) * 16, (cy - 8) * 16, 22, dim, 255);
                     }
                     icon::draw(cv, Icon::Bluetooth, x + 34, cy - 10, 20, bc);

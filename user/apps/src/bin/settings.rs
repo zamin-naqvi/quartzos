@@ -1267,42 +1267,48 @@ fn page_datetime(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts:
     lay.note(c, &m);
 }
 
-fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, _s: &Settings) {
-    // what is in the machine, from the hardware report
+fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
+    // connections the network stack has (USB tethering, Ethernet)
+    let info = libquartz::net::info();
+    let ifs: Vec<Vec<String>> = info.lines().filter_map(|l| l.strip_prefix("if=")).map(|v| v.split('|').map(String::from).collect::<Vec<String>>()).filter(|f| f.len() >= 9).collect();
+    lay.heading(c, "Connections");
+    if ifs.is_empty() {
+        let r = lay.group(c, &[76])[0];
+        c.icon(Icon::Globe, r.x + 16, r.y + 26, 24, theme::DIM);
+        c.text("Not connected", r.x + 52, r.y + 16, 14, true, theme::INK);
+        c.text("Plug in your phone and turn on USB tethering, or use an Ethernet cable", r.x + 52, r.y + 40, 12, false, theme::DIM);
+    } else {
+        for f in &ifs {
+            let online = f[6] == "connected";
+            let rows = lay.group(c, &[64, 40, 40, 40]);
+            let r = rows[0];
+            let kind = if f[0].starts_with("usb") { "USB tethering (phone)" } else { "Ethernet" };
+            c.circle(r.x + 28, r.y + 32, 16, if online { s.accent } else { theme::TRACK });
+            c.icon(Icon::Globe, r.x + 18, r.y + 22, 20, theme::WHITE);
+            c.text(kind, r.x + 56, r.y + 14, 14, true, theme::INK);
+            c.text(if online { "Connected to the internet" } else { "Getting an address..." }, r.x + 56, r.y + 36, 12, false, if online { rgb(48, 160, 90) } else { theme::DIM });
+            for (k, (name, v)) in [("IP address", &f[2]), ("Router", &f[4]), ("DNS", &f[5])].iter().enumerate() {
+                label(c, rows[k + 1], name, None);
+                value(c, rows[k + 1], v);
+            }
+        }
+    }
+    // the wireless card, honestly
     let mut wifi = None;
-    let mut wired = None;
     for line in process::hw_info().lines() {
         let Some(v) = line.strip_prefix("pci=") else { continue };
         let f: Vec<&str> = v.split('|').collect();
-        if f.len() < 4 || !f[2].starts_with("02.") {
-            continue;
-        }
-        if f[2].starts_with("02.80") {
+        if f.len() >= 4 && f[2].starts_with("02.80") {
             wifi = Some(String::from(f[3]));
-        } else if wired.is_none() {
-            wired = Some(String::from(f[3]));
         }
     }
-    lay.heading(c, "Wi-Fi");
+    lay.heading(c, "Wi-Fi and Bluetooth");
     let r = lay.group(c, &[64])[0];
     c.icon(Icon::Wifi, r.x + 16, r.y + 20, 24, theme::DIM);
-    let wl = wifi.unwrap_or_else(|| String::from("No wireless card found"));
-    c.text(&gui::ellipsize(&wl, 14, false, r.w - 200), r.x + 52, r.y + 13, 14, false, theme::INK);
-    c.text("Not available: QuartzOS has no driver for it yet", r.x + 52, r.y + 34, 12, false, theme::DIM);
-
-    lay.heading(c, "Bluetooth");
-    let r = lay.group(c, &[64])[0];
-    c.icon(Icon::Bluetooth, r.x + 16, r.y + 20, 24, theme::DIM);
-    c.text("Bluetooth", r.x + 52, r.y + 13, 14, false, theme::INK);
-    c.text("Not available: no Bluetooth driver yet", r.x + 52, r.y + 34, 12, false, theme::DIM);
-
-    lay.heading(c, "Wired");
-    let r = lay.group(c, &[64])[0];
-    c.icon(Icon::Globe, r.x + 16, r.y + 20, 24, theme::DIM);
-    let wd = wired.unwrap_or_else(|| String::from("Ethernet or phone USB tethering"));
-    c.text(&gui::ellipsize(&wd, 14, false, r.w - 200), r.x + 52, r.y + 13, 14, false, theme::INK);
-    c.text("Not connected: networking is the next big piece of QuartzOS", r.x + 52, r.y + 34, 12, false, theme::DIM);
-    lay.note(c, "Internet through a phone's USB tethering comes first, Wi-Fi after it.");
+    let wl = wifi.unwrap_or_else(|| String::from("Wireless card"));
+    c.text(&gui::ellipsize(&wl, 14, false, r.w - 80), r.x + 52, r.y + 13, 14, false, theme::INK);
+    c.text("Driver in progress: until then, use USB tethering from your phone", r.x + 52, r.y + 34, 12, false, theme::DIM);
+    lay.note(c, "In the Terminal: net, ping, host and get (downloads to home/Downloads).");
 }
 
 fn page_access(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {

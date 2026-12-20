@@ -294,6 +294,19 @@ impl Shell {
                 self.fetch();
             }
             "logo" => self.logo(),
+            "net" | "ifconfig" | "ip" => self.net_info(),
+            "ping" => self.ping(&rest),
+            "host" | "nslookup" => match rest.first() {
+                Some(h) => match libquartz::net::resolve(h) {
+                    Ok(ip) => self.out(&format!("{h} has address {}\n", libquartz::net::ip_str(ip))),
+                    Err(e) => {
+                        self.last_status = 1;
+                        self.out(&format!("host: {h}: {}\n", e.name()));
+                    }
+                },
+                None => self.out("usage: host <name>\n"),
+            },
+            "get" | "wget" | "curl" => self.get(&rest),
             "disks" => {
                 for l in process::disk_report().lines() {
                     if let Some(v) = l.strip_prefix("disk=") {
@@ -401,6 +414,89 @@ impl Shell {
         }
     }
 
+    fn net_info(&self) {
+        let info = libquartz::net::info();
+        if info.trim().is_empty() {
+            return self.out("no network interfaces. Connect a phone with USB tethering on, or an Ethernet cable.\n");
+        }
+        for l in info.lines() {
+            let Some(v) = l.strip_prefix("if=") else { continue };
+            let f: Vec<&str> = v.split('|').collect();
+            if f.len() < 9 {
+                continue;
+            }
+            self.out(&format!("\x1b[1m{}\x1b[0m  {}  \x1b[2m{}\x1b[0m\n", f[0], f[6], f[1]));
+            self.out(&format!("  address {}  mask {}\n  gateway {}  dns {}\n  frames in {}, out {}\n", f[2], f[3], f[4], f[5], f[7], f[8]));
+        }
+    }
+
+    fn ping(&mut self, rest: &[&str]) {
+        let Some(h) = rest.first() else { return self.out("usage: ping <host> [count]\n") };
+        let count: u32 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(4);
+        let ip = match libquartz::net::resolve(h) {
+            Ok(ip) => ip,
+            Err(e) => {
+                self.last_status = 1;
+                return self.out(&format!("ping: {h}: {}\n", e.name()));
+            }
+        };
+        self.out(&format!("PING {h} ({})\n", libquartz::net::ip_str(ip)));
+        let mut ok = 0;
+        for _ in 0..count {
+            match libquartz::net::ping(ip, 2000) {
+                Ok(ms) => {
+                    ok += 1;
+                    self.out(&format!("reply from {}: time {ms} ms\n", libquartz::net::ip_str(ip)));
+                }
+                Err(_) => self.out("no reply\n"),
+            }
+            process::sleep_ms(700);
+        }
+        self.out(&format!("{count} sent, {ok} received\n"));
+        if ok == 0 {
+            self.last_status = 1;
+        }
+    }
+
+    /// `get <url> [file]`: download over HTTP into home/Downloads.
+    fn get(&mut self, rest: &[&str]) {
+        let Some(url) = rest.first() else { return self.out("usage: get <http://address> [file name]\n") };
+        let name = match rest.get(1) {
+            Some(n) => String::from(*n),
+            None => {
+                let p = libquartz::net::parse_url(url).map(|u| u.path).unwrap_or_default();
+                let last = p.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("");
+                if last.is_empty() { String::from("index.html") } else { String::from(last) }
+            }
+        };
+        self.out(&format!("downloading {url}\n"));
+        let mut shown = 0usize;
+        let con = &self.con;
+        let r = libquartz::net::http_get(url, |n| {
+            if n >= shown + 256 * 1024 {
+                shown = n;
+                let _ = con.write(format!("  {} KB\n", n / 1024).as_bytes());
+            }
+        });
+        match r {
+            Ok((status, _, body)) => {
+                let _ = fs::mkdir("home/Downloads");
+                let path = format!("home/Downloads/{name}");
+                match fs::write(&path, &body) {
+                    Ok(()) => self.out(&format!("HTTP {status}: saved {} bytes to {path}\n", body.len())),
+                    Err(e) => self.out(&format!("could not save: {}\n", e.name())),
+                }
+                if status >= 400 {
+                    self.last_status = 1;
+                }
+            }
+            Err(e) => {
+                self.last_status = 1;
+                self.out(&format!("get: {e}\n"));
+            }
+        }
+    }
+
     fn help(&self) {
         self.out(
             "\x1b[1mbuilt-in commands\x1b[0m\n\
@@ -410,6 +506,10 @@ impl Shell {
              \x20 ver | about       version and ABI\n\
              \x20 fetch             this computer at a glance (also neofetch)\n\
              \x20 disks             disks and partitions\n\
+             \x20 net               network interfaces and addresses\n\
+             \x20 ping <host>       check a connection\n\
+             \x20 host <name>       look up a name (DNS)\n\
+             \x20 get <url> [file]  download (http://) to home/Downloads\n\
              \x20 install           install QuartzOS on a disk (see the Installer app)\n\
              \x20 mem               physical memory and kernel heap\n\
              \x20 cpu               processor information\n\

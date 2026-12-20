@@ -274,10 +274,21 @@ including graphical apps.
 
 **Deliverable:** a working filesystem.
 
-## ⬜ Phase 10 — Networking
+## 🚧 Phase 10 — Networking
 
-- Network device abstraction, Ethernet.
-- IPv4/IPv6, TCP/UDP, DNS, socket API.
+- ✅ Network device abstraction (`kernel/src/net.rs`): Ethernet, ARP, IPv4,
+  ICMP echo, UDP, a DHCP client, a DNS resolver and a client-side TCP
+  (in-order receive, retransmit on timeout).
+- ✅ Drivers: Intel e1000 family (QEMU, VirtualBox, older Intel desktop
+  NICs) and USB network adapters over xHCI: RNDIS (Android USB tethering),
+  CDC-ECM and CDC-NCM (USB Ethernet dongles, newer phones). Tested in QEMU
+  with e1000 and usb-net (RNDIS).
+- ✅ Syscalls 64-70 (net info, resolve, ping, TCP connect/send/recv/close);
+  `libquartz::net` with an HTTP/1.0 client; shell `net`, `ping`, `host`,
+  `get`; Settings > Network shows interfaces; top bar globe when online.
+- ⬜ TLS (HTTPS), IPv6, a TCP server side, a socket API for C programs.
+- ⬜ Wi-Fi: Intel AX201 (iwlwifi firmware loading, 802.11, WPA2).
+  iPhone tethering uses Apple's own protocol and is not supported.
 
 **Deliverable:** internet connectivity.
 

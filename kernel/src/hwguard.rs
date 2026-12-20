@@ -159,6 +159,7 @@ pub fn wrmsr(msr: u32, val: u64) {
 fn driven(d: &crate::pci::Device) -> bool {
     matches!((d.class, d.subclass, d.prog_if), (0x0c, 0x03, 0x30) | (0x01, 0x06, 0x01) | (0x01, 0x08, 0x02) | (0x04, 0x03, _))
         || (d.class, d.subclass, d.vendor) == (0x04, 0x01, 0x8086)
+        || (d.class == 0x02 && d.subclass == 0x00 && d.vendor == 0x8086 && crate::e1000::IDS.contains(&d.device))
         || (d.class == 0x0c && d.subclass == 0x80 && d.bus == 0 && (d.dev == 0x10 || d.dev == 0x15 || d.dev == 0x19))
 }
 
