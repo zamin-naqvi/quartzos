@@ -75,6 +75,9 @@ pub mod nr {
     /// `(out_ptr: *mut DateTime) -> 0` — wall-clock date and time from the
     /// real-time clock, as the firmware keeps it (no time zones yet). (v3)
     pub const TIME_NOW: u64 = 17;
+    /// `(in_ptr: *const DateTime) -> 0` - set the real-time clock (only its
+    /// time and date registers are written).
+    pub const TIME_SET: u64 = 63;
     /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
     /// for CPU-usage displays. (v3)
     pub const CPU_TIMES: u64 = 18;
@@ -308,6 +311,9 @@ pub mod win {
     pub const S_LOCK_NOTIFS: u32 = 33;
     /// Top bar shows the date next to the time: 0/1.
     pub const S_BAR_DATE: u32 = 34;
+    /// Apps removed with the App Store: bit n = launcher app n is not in
+    /// the dock or the app library.
+    pub const S_APPS_REMOVED: u32 = 35;
     /// Not a setting: lock the screen now.
     pub const S_LOCK_NOW: u32 = 100;
     /// Not a setting: open the desktop's widget editor.
@@ -359,6 +365,7 @@ pub mod win {
         pub show_seconds: u32,
         pub lock_notifs: u32,
         pub bar_date: u32,
+        pub apps_removed: u32,
     }
 
     impl Default for Settings {
@@ -398,12 +405,13 @@ pub mod win {
                 show_seconds: 0,
                 lock_notifs: 1,
                 bar_date: 1,
+                apps_removed: 0,
             }
         }
     }
 
     /// Size of an encoded `SETTINGS` message.
-    pub const SETTINGS_LEN: usize = 35 * 4;
+    pub const SETTINGS_LEN: usize = 36 * 4;
 
     impl Settings {
         pub fn encode(&self) -> [u8; SETTINGS_LEN] {
@@ -444,6 +452,7 @@ pub mod win {
                 self.show_seconds,
                 self.lock_notifs,
                 self.bar_date,
+                self.apps_removed,
             ];
             for (i, x) in v.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -494,6 +503,7 @@ pub mod win {
                 show_seconds: o(32, d.show_seconds),
                 lock_notifs: o(33, d.lock_notifs),
                 bar_date: o(34, d.bar_date),
+                apps_removed: o(35, 0),
             })
         }
     }

@@ -10,9 +10,12 @@
 //!    current `home/` copied in if asked.
 //!
 //! The partition contents are written first and the partition table last,
-//! so a failure part-way leaves the disk's table as it was. Finally a
-//! "QuartzOS" boot entry is added to the firmware (`efirt`), first in the
-//! boot order if asked.
+//! so a failure part-way leaves the disk's table as it was.
+//!
+//! The firmware's NVRAM is never written (no boot entries, no BootNext):
+//! some firmware bricks on SetVariable. The new partition is an EFI system
+//! partition with the standard fallback path, so the firmware's own boot
+//! menu (F12) lists the disk.
 //!
 //! Safety rules: only 512-byte-sector disks; the GPT must check out (header
 //! and entry CRCs) before anything is written; the requested region must be
@@ -25,7 +28,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::blk::{self, Disk, Gpt};
-use crate::{apic, efirt, homestore, rtc, sched, serial_println, vmm};
+use crate::{apic, homestore, rtc, sched, serial_println, vmm};
 
 const SECTOR: usize = 512;
 /// Size of the QuartzOS boot partition.
@@ -42,6 +45,16 @@ static BOOT_GUID: spin::Mutex<[u8; 16]> = spin::Mutex::new([0; 16]);
 static IMAGE: AtomicU64 = AtomicU64::new(0);
 static IMAGE_LEN: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static SAFE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_safe(on: bool) {
+    SAFE.store(on, Ordering::Release);
+}
+
+/// Booted in safe mode?
+pub fn safe_mode() -> bool {
+    SAFE.load(Ordering::Acquire)
+}
 
 struct Status {
     state: &'static str,
@@ -93,7 +106,7 @@ fn holds_boot(g: &Gpt) -> bool {
 /// `disk=id|kind|name|sectors|block|state`, `part=id|num|first|last|type|name`,
 /// `free=id|first|sectors`, plus `live=` and `image=`.
 pub fn report() -> String {
-    let mut s = format!("live={}\nimage={}\nfirmware_vars={}\nmin={}\n", live() as u8, IMAGE_LEN.load(Ordering::Relaxed), efirt::available() as u8, MIN_SECTORS);
+    let mut s = format!("live={}\nimage={}\nfirmware_vars={}\nmin={}\n", live() as u8, IMAGE_LEN.load(Ordering::Relaxed), 0, MIN_SECTORS);
     for d in blk::list() {
         let id = d.disk.id();
         let gpt = if d.block == SECTOR as u32 { blk::read_gpt(d.disk) } else { Ok(None) };
@@ -381,77 +394,6 @@ fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
-// ------------------------------------------------------------ boot entry
-
-/// EFI_LOAD_OPTION for `\EFI\BOOT\BOOTX64.EFI` on GPT partition `num`.
-fn load_option(num: u32, first: u64, sectors: u64, uniq: &[u8; 16]) -> Vec<u8> {
-    let mut dp = Vec::new();
-    dp.extend_from_slice(&[4, 1, 42, 0]);
-    dp.extend_from_slice(&num.to_le_bytes());
-    dp.extend_from_slice(&first.to_le_bytes());
-    dp.extend_from_slice(&sectors.to_le_bytes());
-    dp.extend_from_slice(uniq);
-    dp.extend_from_slice(&[2, 2]);
-    let path: Vec<u16> = "\\EFI\\BOOT\\BOOTX64.EFI".encode_utf16().chain(core::iter::once(0)).collect();
-    let plen = 4 + path.len() * 2;
-    dp.extend_from_slice(&[4, 4, plen as u8, (plen >> 8) as u8]);
-    for u in &path {
-        dp.extend_from_slice(&u.to_le_bytes());
-    }
-    dp.extend_from_slice(&[0x7f, 0xff, 4, 0]);
-    let mut o = Vec::new();
-    o.extend_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
-    o.extend_from_slice(&(dp.len() as u16).to_le_bytes());
-    for u in "QuartzOS".encode_utf16().chain(core::iter::once(0)) {
-        o.extend_from_slice(&u.to_le_bytes());
-    }
-    o.extend_from_slice(&dp);
-    o
-}
-
-fn option_description(o: &[u8]) -> String {
-    let units: Vec<u16> = o.get(6..).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect()
-}
-
-/// Add (or update) the firmware's "QuartzOS" boot entry.
-fn register_boot(num: u32, first: u64, sectors: u64, uniq: &[u8; 16], first_in_order: bool) -> Result<String, String> {
-    if !efirt::available() {
-        return Err(String::from("the firmware's variable services are not available"));
-    }
-    let order: Vec<u16> = efirt::get("BootOrder", &efirt::GLOBAL).map(|(d, _)| d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()).unwrap_or_default();
-    // reuse an old QuartzOS entry, else the lowest free number
-    let mut slot = None;
-    for n in 0..0x100u16 {
-        match efirt::get(&format!("Boot{n:04X}"), &efirt::GLOBAL) {
-            Some((d, _)) if option_description(&d) == "QuartzOS" => {
-                slot = Some(n);
-                break;
-            }
-            None if slot.is_none() && !order.contains(&n) => slot = Some(n),
-            _ => {}
-        }
-    }
-    let n = slot.ok_or_else(|| String::from("no free boot entry number"))?;
-    let opt = load_option(num, first, sectors, uniq);
-    efirt::set(&format!("Boot{n:04X}"), &efirt::GLOBAL, efirt::NV_BS_RT, &opt).map_err(|st| format!("the firmware refused the boot entry (status {st:#x})"))?;
-    let mut new: Vec<u16> = order.iter().copied().filter(|&x| x != n).collect();
-    if first_in_order {
-        new.insert(0, n);
-    } else {
-        new.push(n);
-    }
-    let bytes: Vec<u8> = new.iter().flat_map(|x| x.to_le_bytes()).collect();
-    efirt::set("BootOrder", &efirt::GLOBAL, efirt::NV_BS_RT, &bytes).map_err(|st| format!("the firmware refused the boot order (status {st:#x})"))?;
-    // read it back
-    let ok = efirt::get(&format!("Boot{n:04X}"), &efirt::GLOBAL).is_some_and(|(d, _)| d == opt);
-    serial_println!("install: firmware entry Boot{n:04X} {}, boot order {:04X?}", if ok { "written" } else { "NOT readable back" }, new);
-    if !ok {
-        return Err(String::from("the boot entry did not stick"));
-    }
-    Ok(format!("Boot{n:04X}"))
-}
-
 // ------------------------------------------------------------------ install
 
 fn run(j: Job) -> Result<String, String> {
@@ -515,6 +457,7 @@ fn run(j: Job) -> Result<String, String> {
     let esp = (first, first + ESP_SECTORS - 1);
     let home = (esp.1 + 1, first + sectors - 1);
     let esp_guid = new_guid();
+    let _ = &esp_guid;
     let home_guid = new_guid();
     // 1. contents
     set_step("Making the boot partition", 10);
@@ -547,13 +490,12 @@ fn run(j: Job) -> Result<String, String> {
         Ok(Some(g)) if g.parts.iter().any(|p| p.uniq == esp_guid) => {}
         _ => return Err(e("the new partition table did not read back correctly")),
     }
-    // 3. firmware boot entry
-    set_step("Adding QuartzOS to the boot menu", 94);
-    let entry = register_boot(free_slots[0] as u32 + 1, esp.0, ESP_SECTORS, &esp_guid, j.flags & F_DEFAULT != 0);
     let t = sectors * 512 * 10 / (1024 * 1024 * 1024);
-    let size = format!("{}.{} GB", t / 10, t % 10);
-    Ok(match entry {
-        Ok(n) => format!("Installed on {} ({size}). Boot entry {n}.", info.name),
-        Err(m) => format!("Installed on {} ({size}), but {m}. Pick the disk in the firmware's boot menu (F12).", info.name),
-    })
+    let _ = j.flags & F_DEFAULT;
+    Ok(format!(
+        "Installed on {} ({}.{} GB). Restart, press F12 and choose the disk (or the QuartzOS entry if it is already there).",
+        info.name,
+        t / 10,
+        t % 10
+    ))
 }

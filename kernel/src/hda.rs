@@ -685,6 +685,29 @@ pub fn chime() {
     write(0, s);
 }
 
+/// A short soft tick, played at the new volume after a volume key.
+pub fn click() {
+    static CLICK: spin::Once<Vec<i16>> = spin::Once::new();
+    if !present() {
+        return;
+    }
+    let s = CLICK.call_once(|| {
+        let n = (RATE * 40 / 1000) as usize;
+        let mut v = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let phase = (i as u64 * 1200 * 1024 / RATE as u64) as u32;
+            let env = ((n - i) as i32 * 1000 / n as i32).pow(2) / 1000;
+            let x = (isin(phase) * 9000 / 1024 * env / 1000) as i16;
+            v.push(x);
+            v.push(x);
+        }
+        v
+    });
+    if queued(0) == 0 {
+        write(0, s);
+    }
+}
+
 /// sin(x / 1024 * 2pi) * 1024, integer (Bhaskara I approximation).
 fn isin(x: u32) -> i32 {
     let x = (x % 1024) as i64;
@@ -701,8 +724,12 @@ fn isin(x: u32) -> i32 {
 }
 
 fn mix_chunk(out: &mut [i16]) {
+    // perceptual curve (/10000): 50 % -> 0.38, 70 % -> 0.6, 100 % -> 1.0;
+    // ramped from the last chunk's gain so a change never jumps
     let vol = VOLUME.load(Ordering::Relaxed) as i32;
-    let gain = vol * vol; // perceptual curve, /10000
+    let target = vol * vol / 2 + vol * 50;
+    static LAST_GAIN: AtomicU32 = AtomicU32::new(0);
+    let from = LAST_GAIN.swap(target as u32, Ordering::Relaxed) as i32;
     let mut acc = vec![0i32; out.len()];
     let mut m = MIX.lock();
     let now = apic::now_ms();
@@ -716,8 +743,10 @@ fn mix_chunk(out: &mut [i16]) {
         }
     }
     drop(m);
-    for (o, a) in out.iter_mut().zip(acc) {
-        *o = (a as i64 * gain as i64 / 10000).clamp(-32767, 32767) as i16;
+    let n = out.len().max(1) as i64;
+    for (k, (o, a)) in out.iter_mut().zip(acc).enumerate() {
+        let g = from as i64 + (target - from) as i64 * k as i64 / n;
+        *o = (a as i64 * g / 10000).clamp(-32767, 32767) as i16;
     }
 }
 

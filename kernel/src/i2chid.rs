@@ -142,6 +142,9 @@ impl Bus {
     /// `sleepy` sleeps between FIFO refills instead of spinning (polling).
     /// Err carries the abort source (0 = timeout).
     fn xfer(&mut self, addr: u8, wr: &[u8], rd: &mut [u8], sleepy: bool) -> Result<(), u32> {
+        if !wr.is_empty() && !crate::hwguard::i2c_write_ok(addr) {
+            return Err(0);
+        }
         self.set_target(addr);
         let _ = self.r(IC_CLR_TX_ABRT);
         let _ = self.r(IC_CLR_INTR);

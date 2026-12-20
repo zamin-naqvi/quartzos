@@ -31,6 +31,8 @@ mod hda;
 mod heap;
 mod homestore;
 mod hidparse;
+mod hwguard;
+mod thermal;
 mod hwinfo;
 mod i2chid;
 mod icon;
@@ -61,7 +63,6 @@ mod usbhid;
 mod usbstore;
 mod blk;
 mod ctlcenter;
-mod efirt;
 mod install;
 mod nvme;
 mod uvc;
@@ -231,16 +232,21 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     // Phase 8 (first part): PCI, SATA disks, and home/ kept on a data disk.
     let npci = pci::init();
     let ndisks = ahci::init();
-    let nnvme = nvme::init();
+    let safe = boot_info.revision >= 3 && boot_info.boot_flags & boot_protocol::BOOT_SAFE != 0;
+    crate::install::set_safe(safe);
+    let nnvme = if safe { 0 } else { nvme::init() };
     if boot_info.revision >= 3 {
         install::init(boot_info.boot_flags, boot_info.loader_image, boot_info.loader_image_len, boot_info.boot_part_guid);
-        efirt::init(boot_info.efi_runtime);
     }
     serial_println!("pci : {npci} functions; {ndisks} SATA disk(s), {nnvme} NVMe disk(s)");
     smbios::init(boot_info.smbios_addr, boot_info.hhdm_offset);
     homestore::init();
-    hda::init();
-    i2chid::init();
+    if safe {
+        serial_println!("boot: SAFE MODE: no audio, touch, camera or NVMe drivers");
+    } else {
+        hda::init();
+        i2chid::init();
+    }
 
     // Phase 6: start the scheduler with a few worker threads, then run the live
     // status screen as the boot thread's body. Preemption needs the timer.
@@ -257,6 +263,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
         }
         if xhci::present() {
             sched::spawn_kernel("usb", xhci::usb_main);
+        }
+        if thermal::supported() {
+            sched::spawn_kernel("thermal", thermal::main);
         }
         if i2chid::present() {
             sched::spawn_kernel("touchpad", i2chid::touchpad_main);
@@ -426,3 +435,4 @@ fn panic(info: &PanicInfo) -> ! {
     let _ = writeln!(Screen, "\n*** KERNEL PANIC ***\n{info}\nPlease take a photo of this screen.");
     halt();
 }
+

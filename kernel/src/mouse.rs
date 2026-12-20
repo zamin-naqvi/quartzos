@@ -61,11 +61,11 @@ fn wait_output_full() -> bool {
 }
 fn write_cmd(b: u8) {
     wait_input_clear();
-    unsafe { Port::<u8>::new(STATUS_CMD).write(b) };
+    crate::hwguard::out8(STATUS_CMD, b);
 }
 fn write_data(b: u8) {
     wait_input_clear();
-    unsafe { Port::<u8>::new(DATA).write(b) };
+    crate::hwguard::out8(DATA, b);
 }
 fn read_data() -> u8 {
     unsafe { Port::<u8>::new(DATA).read() }

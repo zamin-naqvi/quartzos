@@ -52,8 +52,10 @@ pub fn restores() -> u64 {
 
 /// Log files the system rewrites every few seconds: kept in memory only,
 /// so they don't make the disk rewrite home/ again and again.
+/// The custom wallpaper's pixels (wallpaper.qwp, ~7 MB) are rebuilt from
+/// the chosen photo at boot, so they stay out of the saved snapshot too.
 fn volatile(p: &str) -> bool {
-    p.ends_with(".log")
+    p.ends_with(".log") || p.ends_with(".qwp")
 }
 
 /// (change counter, uptime ms of the last change)

@@ -125,44 +125,47 @@ fn corner_cov(i: i32, j: i32, w: i32, h: i32, r: i32) -> u32 {
 }
 
 /// Separable box blur over a heap RGB buffer (used by frosted panels).
+/// Running sums with clamped edges: the cost does not grow with the
+/// radius, and there is no divide per pixel (a fixed-point reciprocal).
 fn blur_vec(buf: &mut [Rgb], w: usize, h: usize, radius: i32, passes: usize) {
     if radius <= 0 || w == 0 || h == 0 {
         return;
     }
-    let mut tmp = buf.to_vec();
+    let r = radius as usize;
+    let inv = (1u32 << 16) / (2 * r as u32 + 1);
+    let n = w.max(h);
+    let mut line: Vec<Rgb> = vec![(0, 0, 0); n];
+    let mut out: Vec<Rgb> = vec![(0, 0, 0); n];
+    let run = |line: &[Rgb], out: &mut [Rgb], len: usize| {
+        let at = |i: isize| line[i.clamp(0, len as isize - 1) as usize];
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for k in -(r as isize)..=(r as isize) {
+            let p = at(k);
+            sr += p.0 as u32;
+            sg += p.1 as u32;
+            sb += p.2 as u32;
+        }
+        for i in 0..len {
+            out[i] = (((sr * inv) >> 16) as u8, ((sg * inv) >> 16) as u8, ((sb * inv) >> 16) as u8);
+            let (add, sub) = (at(i as isize + r as isize + 1), at(i as isize - r as isize));
+            sr = sr + add.0 as u32 - sub.0 as u32;
+            sg = sg + add.1 as u32 - sub.1 as u32;
+            sb = sb + add.2 as u32 - sub.2 as u32;
+        }
+    };
     for _ in 0..passes {
         for j in 0..h {
-            for i in 0..w {
-                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                let lo = i as i32 - radius;
-                let hi = i as i32 + radius;
-                for k in lo..=hi {
-                    if k >= 0 && (k as usize) < w {
-                        let p = buf[j * w + k as usize];
-                        r += p.0 as u32;
-                        g += p.1 as u32;
-                        b += p.2 as u32;
-                        n += 1;
-                    }
-                }
-                tmp[j * w + i] = ((r / n) as u8, (g / n) as u8, (b / n) as u8);
-            }
+            line[..w].copy_from_slice(&buf[j * w..j * w + w]);
+            run(&line, &mut out, w);
+            buf[j * w..j * w + w].copy_from_slice(&out[..w]);
         }
         for i in 0..w {
             for j in 0..h {
-                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                let lo = j as i32 - radius;
-                let hi = j as i32 + radius;
-                for k in lo..=hi {
-                    if k >= 0 && (k as usize) < h {
-                        let p = tmp[k as usize * w + i];
-                        r += p.0 as u32;
-                        g += p.1 as u32;
-                        b += p.2 as u32;
-                        n += 1;
-                    }
-                }
-                buf[j * w + i] = ((r / n) as u8, (g / n) as u8, (b / n) as u8);
+                line[j] = buf[j * w + i];
+            }
+            run(&line, &mut out, h);
+            for j in 0..h {
+                buf[j * w + i] = out[j];
             }
         }
     }
@@ -779,15 +782,17 @@ impl Canvas {
         let (w, h) = (self.w, self.h);
         let mut cover = vec![(0u8, 0u8, 0u8); w * h];
         if sw > 0 && sh > 0 {
+            // cover-fit with integer maps (soft-float per pixel was slow)
             let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
             let ox = (sw as f32 * scale - w as f32) * 0.5;
             let oy = (sh as f32 * scale - h as f32) * 0.5;
+            let xs: Vec<usize> = (0..w).map(|x| (((x as f32 + ox) / scale) as usize).min(sw - 1) * 3).collect();
             for y in 0..h {
                 let sy = (((y as f32 + oy) / scale) as usize).min(sh - 1);
-                for x in 0..w {
-                    let sx = (((x as f32 + ox) / scale) as usize).min(sw - 1);
-                    let i = (sy * sw + sx) * 3;
-                    cover[y * w + x] = (rgb[i], rgb[i + 1], rgb[i + 2]);
+                let src = &rgb[sy * sw * 3..];
+                let dst = &mut cover[y * w..y * w + w];
+                for (d, &sx) in dst.iter_mut().zip(xs.iter()) {
+                    *d = (src[sx], src[sx + 1], src[sx + 2]);
                 }
             }
         }

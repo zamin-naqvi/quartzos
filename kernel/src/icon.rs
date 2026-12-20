@@ -103,6 +103,7 @@ pub enum Icon {
     CornersOut = 81,
     MusicNote = 82,
     CloudSun = 83,
+    Bag = 84,
 }
 
 fn nearest(set: &'static [IconGlyph], size: i32) -> &'static IconGlyph {

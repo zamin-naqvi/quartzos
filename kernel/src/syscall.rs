@@ -179,7 +179,7 @@ pub fn init_cpu(cpu: usize) {
         // STAR[47:32] = kernel CS (SS = +8); STAR[63:48] = 0x10 so that
         // SYSRET's CS = 0x20|3 and SS = 0x18|3 (see gdt.rs).
         let star = (0x10u64 << 48) | ((gdt::KERNEL_CS as u64) << 32);
-        x86_64::registers::model_specific::Msr::new(0xC000_0081).write(star);
+        crate::hwguard::wrmsr(0xC000_0081, star);
         LStar::write(VirtAddr::new(ENTRIES[cpu] as *const () as u64));
         // Mask IF (no interrupts until we are on the kernel stack), DF (the
         // ABI requires it clear), TF and AC.
@@ -430,6 +430,12 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             };
             copy_out_struct(a[0], &dt)?;
             Ok(0)
+        }
+        nr::TIME_SET => {
+            let raw = copy_in(a[0], core::mem::size_of::<quartz_abi::DateTime>() as u64, 64)?;
+            let d: quartz_abi::DateTime = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const quartz_abi::DateTime) };
+            let t = crate::rtc::DateTime { sec: d.sec, min: d.min, hour: d.hour, day: d.day, month: d.month, year: d.year, wday: 0 };
+            crate::rtc::set(&t).map(|_| 0).map_err(|_| Error::InvalidArgument)
         }
         nr::CPU_TIMES => {
             let (total, idle) = sched::tick_totals();

@@ -21,7 +21,8 @@ fn read(reg: u8) -> u8 {
     unsafe {
         let mut idx = Port::<u8>::new(0x70);
         let mut data = Port::<u8>::new(0x71);
-        idx.write(reg);
+        let _ = &mut idx;
+        crate::hwguard::out8(0x70, reg);
         data.read()
     }
 }
@@ -94,6 +95,46 @@ pub fn now() -> DateTime {
             wday: weekday(year, month, day),
         };
     }
+}
+
+fn write(reg: u8, val: u8) {
+    crate::hwguard::out8(0x70, reg);
+    crate::hwguard::out8(0x71, val);
+}
+
+/// Set the clock (Settings > Date & Time). Writes only the time and date
+/// registers, with status B's SET bit held while they change; the century
+/// byte and every other CMOS byte are left alone (BIOS settings).
+pub fn set(t: &DateTime) -> Result<(), &'static str> {
+    if !(2000..=2099).contains(&t.year) || !(1..=12).contains(&t.month) || !(1..=31).contains(&t.day) || t.hour > 23 || t.min > 59 || t.sec > 59 {
+        return Err("invalid date or time");
+    }
+    let statb = read(0x0B);
+    let bcd = statb & 0x04 == 0;
+    let h24 = statb & 0x02 != 0;
+    let enc = |v: u8| if bcd { (v / 10) << 4 | (v % 10) } else { v };
+    let hour = if h24 {
+        enc(t.hour)
+    } else {
+        let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
+        enc(h12) | if t.hour >= 12 { 0x80 } else { 0 }
+    };
+    let f = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    write(0x0B, statb | 0x80); // SET: stop updates
+    write(0x00, enc(t.sec));
+    write(0x02, enc(t.min));
+    write(0x04, hour);
+    write(0x06, weekday(t.year, t.month, t.day) + 1);
+    write(0x07, enc(t.day));
+    write(0x08, enc(t.month));
+    write(0x09, enc((t.year % 100) as u8));
+    write(0x0B, statb & !0x80);
+    if f {
+        x86_64::instructions::interrupts::enable();
+    }
+    crate::serial_println!("rtc : set to {:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.min, t.sec);
+    Ok(())
 }
 
 pub const WDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

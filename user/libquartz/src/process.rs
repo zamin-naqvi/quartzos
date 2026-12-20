@@ -101,6 +101,12 @@ pub fn time_now() -> quartz_abi::DateTime {
     t
 }
 
+/// Set the computer's clock.
+pub fn set_time(t: &quartz_abi::DateTime) -> Result<()> {
+    let r = unsafe { sys::syscall1(nr::TIME_SET, t as *const _ as u64) };
+    sys::check(r).map(|_| ())
+}
+
 /// Scheduler tick counters since boot (for CPU-usage displays).
 pub fn cpu_times() -> quartz_abi::CpuTimes {
     let mut t = quartz_abi::CpuTimes::default();

@@ -16,6 +16,9 @@ pub const BOOT_PROTOCOL_REVISION: u64 = 3;
 
 /// [`BootInfo::boot_flags`]: running from a live USB stick (not installed).
 pub const BOOT_LIVE: u64 = 1;
+/// [`BootInfo::boot_flags`]: safe mode (S held at boot): skip the drivers
+/// that poke the most hardware (audio, I2C touch, camera, NVMe).
+pub const BOOT_SAFE: u64 = 2;
 
 /// Base of the Higher Half Direct Map. Every byte of usable physical memory is
 /// mapped at `phys + HHDM_OFFSET` by the bootloader, so the kernel can reach any
@@ -126,8 +129,8 @@ pub struct BootInfo {
     /// (read from the boot volume), so the installer can copy it to a disk.
     pub loader_image: u64,
     pub loader_image_len: u64,
-    /// Physical address of the UEFI runtime services table (still callable
-    /// in physical mode: the loader never calls SetVirtualAddressMap).
+    /// Always 0: QuartzOS never calls UEFI runtime services (no NVRAM
+    /// writes, ever). Kept so the layout stays the same.
     pub efi_runtime: u64,
     /// Unique GUID of the GPT partition the loader was started from (zero
     /// if unknown), in on-disk byte order.

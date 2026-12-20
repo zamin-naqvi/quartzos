@@ -261,8 +261,8 @@ including graphical apps.
   a SATA, NVMe or USB disk, in unallocated space next to another system or
   over the whole disk: a 256 MiB FAT32 boot partition with the loader, a
   home partition (optionally with the live session's files), the GPT
-  written last, and a "QuartzOS" firmware boot entry through UEFI runtime
-  services. Tested in QEMU (NVMe and SATA, next to a Windows-style layout);
+  written last; no firmware boot entry is written (no NVRAM writes, ever),
+  the firmware's F12 menu lists the disk. Tested in QEMU (NVMe and SATA, next to a Windows-style layout);
   not yet on a real laptop.
 - ✅ NVMe driver (polled, one I/O queue).
 - ✅ `home/` persists on a data disk (crash-safe snapshots, two slots,
@@ -305,6 +305,15 @@ including graphical apps.
 **Deliverable:** a complete desktop environment.
 
 ## ⬜ Phase 14 — Security and reliability
+
+- ✅ Hardware write guard (`kernel/src/hwguard.rs`): every port, MSR and PCI
+  configuration write and every MMIO mapping goes through an allow list.
+  Never written: UEFI variables (no runtime services are called at all),
+  SPI flash / LPC / SMBus / host bridge, the embedded controller and Super
+  I/O ports, CMOS outside the clock registers, MSRs other than APIC /
+  syscall / PAT, I2C EEPROM addresses. Blocked writes are logged.
+- ✅ Safe mode (press S at the loader): no audio, touch, camera or NVMe
+  drivers. Read-only CPU temperature watchdog (shuts down at TjMax - 3).
 
 - Capability-based permissions, secure process isolation, sandboxing.
 - Secure boot integration, cryptographic services.

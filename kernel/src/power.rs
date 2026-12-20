@@ -107,6 +107,19 @@ pub fn init(rsdp_phys: u64, hhdm: u64) {
         f.slp_typ_a.map_or("not found".into(), |a| alloc::format!("SLP_TYP {a}/{}", f.slp_typ_b)),
         f.reset.map_or("via keyboard controller".into(), |(s, a, v)| alloc::format!("register {a:#x} (space {s}) <- {v:#x}"))
     );
+    // the registers the guard lets us write
+    crate::hwguard::allow_acpi_port(f.pm1a_cnt, 2);
+    crate::hwguard::allow_acpi_port(f.pm1b_cnt, 2);
+    if f.smi_cmd != 0 && f.acpi_enable != 0 {
+        crate::hwguard::allow_smi(f.smi_cmd, f.acpi_enable);
+    }
+    if let Some((space, addr, _)) = f.reset {
+        match space {
+            1 => crate::hwguard::allow_acpi_port(addr as u16, 1),
+            0 => crate::hwguard::allow_mmio(addr, 1),
+            _ => {}
+        }
+    }
     FADT.call_once(|| f);
 }
 
@@ -127,7 +140,7 @@ pub fn shutdown() {
             let mut cnt = Port::<u16>::new(f.pm1a_cnt);
             // Switch to ACPI mode first if the firmware left it off (SCI_EN).
             if cnt.read() & 1 == 0 && f.smi_cmd != 0 && f.acpi_enable != 0 {
-                Port::<u8>::new(f.smi_cmd).write(f.acpi_enable);
+                crate::hwguard::out8(f.smi_cmd, f.acpi_enable);
                 for _ in 0..3_000_000 {
                     if cnt.read() & 1 != 0 {
                         break;
@@ -135,9 +148,9 @@ pub fn shutdown() {
                     core::hint::spin_loop();
                 }
             }
-            cnt.write((a as u16) << 10 | 1 << 13);
+            crate::hwguard::out16(f.pm1a_cnt, (a as u16) << 10 | 1 << 13);
             if f.pm1b_cnt != 0 {
-                Port::<u16>::new(f.pm1b_cnt).write((f.slp_typ_b as u16) << 10 | 1 << 13);
+                crate::hwguard::out16(f.pm1b_cnt, (f.slp_typ_b as u16) << 10 | 1 << 13);
             }
             for _ in 0..10_000_000 {
                 core::hint::spin_loop();
@@ -145,9 +158,10 @@ pub fn shutdown() {
         }
         // Emulator power-off ports, for firmware without a usable \_S5_:
         // QEMU (PIIX/ICH9 PM base defaults) and Bochs/VirtualBox.
-        Port::<u16>::new(0x604).write(0x2000);
-        Port::<u16>::new(0xb004).write(0x2000);
-        Port::<u16>::new(0x4004).write(0x3400);
+        // (the guard only lets these through inside a virtual machine)
+        crate::hwguard::out16(0x604, 0x2000);
+        crate::hwguard::out16(0xb004, 0x2000);
+        crate::hwguard::out16(0x4004, 0x3400);
     }
     serial_println!("power: shutdown did not take effect");
     x86_64::instructions::interrupts::enable();
@@ -162,7 +176,7 @@ pub fn restart() -> ! {
     unsafe {
         if let Some((space, addr, val)) = f.reset {
             match space {
-                1 => Port::<u8>::new(addr as u16).write(val),
+                1 => crate::hwguard::out8(addr as u16, val),
                 0 => {
                     let va = crate::vmm::map_mmio(addr, 1);
                     core::ptr::write_volatile(va as *mut u8, val);
@@ -180,7 +194,7 @@ pub fn restart() -> ! {
                 break;
             }
         }
-        status.write(0xfe);
+        crate::hwguard::out8(0x64, 0xfe);
         for _ in 0..5_000_000 {
             core::hint::spin_loop();
         }

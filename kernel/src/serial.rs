@@ -26,13 +26,13 @@ impl SerialPort {
     /// Program the UART: 115200 baud, 8 data bits, no parity, 1 stop bit, FIFO on.
     pub fn init(&mut self) {
         unsafe {
-            Port::<u8>::new(self.base + 1).write(0x00); // disable interrupts
-            Port::<u8>::new(self.base + 3).write(0x80); // enable DLAB (set baud divisor)
-            Port::<u8>::new(self.base + 0).write(0x01); // divisor low  = 1  -> 115200 baud
-            Port::<u8>::new(self.base + 1).write(0x00); // divisor high = 0
-            Port::<u8>::new(self.base + 3).write(0x03); // 8 bits, no parity, 1 stop; DLAB off
-            Port::<u8>::new(self.base + 2).write(0xC7); // enable+clear FIFO, 14-byte threshold
-            Port::<u8>::new(self.base + 4).write(0x0B); // RTS/DSR set, OUT2 (IRQ gate) on
+            crate::hwguard::out8(self.base + 1, 0x00); // disable interrupts
+            crate::hwguard::out8(self.base + 3, 0x80); // enable DLAB (set baud divisor)
+            crate::hwguard::out8(self.base + 0, 0x01); // divisor low  = 1  -> 115200 baud
+            crate::hwguard::out8(self.base + 1, 0x00); // divisor high = 0
+            crate::hwguard::out8(self.base + 3, 0x03); // 8 bits, no parity, 1 stop; DLAB off
+            crate::hwguard::out8(self.base + 2, 0xC7); // enable+clear FIFO, 14-byte threshold
+            crate::hwguard::out8(self.base + 4, 0x0B); // RTS/DSR set, OUT2 (IRQ gate) on
         }
     }
 
@@ -52,7 +52,7 @@ impl SerialPort {
         while !self.transmit_empty() {
             core::hint::spin_loop();
         }
-        unsafe { Port::<u8>::new(self.base).write(byte) };
+        unsafe { crate::hwguard::out8(self.base, byte) };
     }
 }
 

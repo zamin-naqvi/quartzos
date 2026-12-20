@@ -53,7 +53,7 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 14;
+const NAPPS: usize = 15;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 360;
 const CAL_W: i32 = 316;
@@ -65,13 +65,13 @@ type R = (i32, i32, i32, i32);
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS", "App Store"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 12] = [
+const PROGRAMS: [(usize, &str); 13] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
@@ -84,10 +84,11 @@ const PROGRAMS: [(usize, &str); 12] = [
     (11, "bin/photos"),
     (12, "bin/music"),
     (13, "bin/installer"),
+    (14, "bin/store"),
 ];
 
 /// Names of the settings in `desktop.conf`.
-const PREF_KEYS: [(&str, u32); 34] = [
+const PREF_KEYS: [(&str, u32); 35] = [
     ("accent", win::S_ACCENT),
     ("animations", win::S_ANIMATIONS),
     ("transitions", win::S_TRANSITIONS),
@@ -114,6 +115,7 @@ const PREF_KEYS: [(&str, u32); 34] = [
     ("open_animation", win::S_OPEN_ANIM),
     ("top_bar", win::S_TOPBAR),
     ("minimize_effect", win::S_MIN_EFFECT),
+    ("apps_removed", win::S_APPS_REMOVED),
     ("dock_hover", win::S_DOCK_HOVER),
     ("bar_hover", win::S_BAR_HOVER),
     ("natural_scroll", win::S_NATURAL_SCROLL),
@@ -161,6 +163,7 @@ fn setting_value(s: &win::Settings, key: u32) -> u32 {
         win::S_SHOW_SECONDS => s.show_seconds,
         win::S_LOCK_NOTIFS => s.lock_notifs,
         win::S_BAR_DATE => s.bar_date,
+        win::S_APPS_REMOVED => s.apps_removed,
         _ => 0,
     }
 }
@@ -217,7 +220,28 @@ fn app_icon(app: usize) -> Option<usize> {
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 12] = [0, 1, 11, 10, 12, 7, 8, 9, 5, 6, 2, 3];
+const DOCK: [usize; 13] = [0, 1, 11, 10, 12, 7, 8, 9, 5, 6, 2, 14, 3];
+
+/// Apps removed with the App Store (bit per app id).
+static REMOVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Apps that can't be removed: Terminal, Files, Settings, About, the
+/// installer and the App Store itself.
+pub(crate) const SYSTEM_APPS: u32 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 13 | 1 << 14;
+
+fn removed(app: usize) -> bool {
+    REMOVED.load(core::sync::atomic::Ordering::Relaxed) & (1 << app) != 0
+}
+
+/// The dock's apps right now (pinned, not removed).
+fn dock_apps() -> Vec<usize> {
+    DOCK.iter().copied().filter(|&a| !removed(a)).collect()
+}
+
+/// The App Library's apps (the installer only on the live stick).
+fn library_apps() -> Vec<usize> {
+    (0..NAPPS).filter(|&a| !removed(a) && (a != 13 || crate::install::live())).collect()
+}
 
 /// A window owned by a user-space program (window protocol client).
 struct ExtWin {
@@ -279,6 +303,7 @@ fn menu_icon(a: MenuAct) -> Icon {
         MenuAct::Launch(4) => Icon::InfoLine,
         MenuAct::Launch(7) => Icon::NotePen,
         MenuAct::Launch(13) => Icon::Drives,
+        MenuAct::Launch(14) => Icon::Grid,
         MenuAct::Launch(_) => Icon::Eye,
         MenuAct::Minimize(_) => Icon::Minus,
         MenuAct::Maximize(_) => Icon::CornersOut,
@@ -521,15 +546,19 @@ struct Shell {
     /// Months away from today's month shown in the calendar panel.
     cal_shift: i32,
     /// Animated dock icon scale per slot (hover effects).
-    dock_scale: [f32; 12],
+    dock_scale: [f32; 16],
     /// Animated hover highlight per top bar item.
     bar_glow: [f32; 8],
     /// The clock in the top bar (with seconds when chosen).
     bar_time: String,
     /// A hover effect (dock, top bar) is still easing.
     fx_moving: bool,
+    /// Volume indicator: when it was last shown.
+    osd_at: u64,
     /// memfs restore count last seen (home/ came from a USB stick).
     restores_seen: u64,
+    /// Rebuilding the custom wallpaper's pixels from its photo (at boot).
+    wall_regen: Option<u64>,
     /// Last idle-animation frame of the lock screen.
     lock_frame: u64,
     /// First-start welcome on an installed system.
@@ -667,6 +696,7 @@ impl Shell {
             Win::new(cx - 210, 120, 420, 420), // Photos: program only
             Win::new(cx - 210, 120, 420, 420), // Music: program only
             Win::new(cx - 210, 120, 420, 420), // Installer: program only
+            Win::new(cx - 210, 120, 420, 420), // App Store: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),
@@ -782,11 +812,13 @@ impl Shell {
             cal_open: false,
             cal_pos: 0.0,
             cal_shift: 0,
-            dock_scale: [1.0; 12],
+            dock_scale: [1.0; 16],
             bar_glow: [0.0; 8],
             bar_time: String::new(),
             fx_moving: false,
+            osd_at: 0,
             restores_seen: 0,
+            wall_regen: None,
             lock_frame: 0,
             onboard: None,
             preview_app: None,
@@ -990,6 +1022,7 @@ impl Shell {
             show_seconds: self.show_seconds as u32,
             lock_notifs: self.lock_notifs as u32,
             bar_date: self.bar_date as u32,
+            apps_removed: REMOVED.load(core::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -1088,6 +1121,10 @@ impl Shell {
             }
             win::S_LOCK_NOTIFS => self.lock_notifs = v != 0,
             win::S_BAR_DATE => self.bar_date = v != 0,
+            win::S_APPS_REMOVED => {
+                REMOVED.store(v & !SYSTEM_APPS, core::sync::atomic::Ordering::Relaxed);
+                self.dirty = true;
+            }
             win::S_LOCK_NOW => self.lock_screen(),
             win::S_ONBOARD => self.start_onboarding(),
             win::S_EDIT_WIDGETS => {
@@ -1121,8 +1158,12 @@ impl Shell {
                     }
                 }
             }
-            if !done {
-                crate::serial_println!("desktop: custom wallpaper missing or invalid; using the built-in one");
+            if !done && self.wall_regen.is_none() {
+                // the pixels are not kept on disk: rebuild them from the photo
+                crate::serial_println!("desktop: rebuilding the custom wallpaper");
+                if crate::process::spawn("bin/settings", &[b"--apply-wallpaper"], None, 0).is_ok() {
+                    self.wall_regen = Some(apic::now_ms());
+                }
             }
         }
         if !done {
@@ -1864,7 +1905,7 @@ impl Shell {
         if w.closing {
             // Shared-element close: fly back into the dock icon.
             if self.transitions {
-                if let Some(a) = self.win_app(app).filter(|a| DOCK.contains(a)) {
+                if let Some(a) = self.win_app(app).filter(|a| dock_apps().contains(a)) {
                     let (ix, iy, s) = self.dock_icon_rect(a);
                     return (ix as f32 + s as f32 / 2.0, iy as f32 + s as f32 / 2.0, 0.0, 0.0);
                 }
@@ -1895,6 +1936,32 @@ impl Shell {
     }
 
     fn update(&mut self, now: u64) {
+        // the keyboard's volume keys
+        let (up, dn, mt) = kbd::take_media();
+        if up + dn + mt > 0 {
+            let step = 1.0 / 16.0;
+            if mt % 2 == 1 {
+                self.mute = !self.mute;
+            }
+            if up > 0 || dn > 0 {
+                let v = self.volume + step * up as f32 - step * dn as f32;
+                self.volume = ((v * 16.0 + 0.5) as i32).clamp(0, 16) as f32 / 16.0;
+                if up > 0 {
+                    self.mute = false;
+                }
+            }
+            self.osd_at = now.max(1);
+            self.dirty = true;
+            if up > 0 || mt > 0 {
+                crate::hda::click();
+            }
+        }
+        if self.osd_at != 0 {
+            if now.wrapping_sub(self.osd_at) > 1800 {
+                self.osd_at = 0;
+            }
+            self.dirty = true;
+        }
         crate::hda::set_volume(if self.mute { 0 } else { (self.volume * 100.0 + 0.5) as u32 });
         // Keep preferences in home/ (and so on the data disk) as they change.
         let cur = (self.settings_now(), self.dnd);
@@ -1927,6 +1994,14 @@ impl Shell {
             self.widgets.load();
             self.cc.load();
             self.dirty = true;
+        }
+        if let Some(t0) = self.wall_regen {
+            if crate::memfs::size(win::WALLPAPER_FILE).is_some() {
+                self.wall_regen = Some(u64::MAX);
+                self.load_wallpaper();
+            } else if t0 != u64::MAX && now.wrapping_sub(t0) > 30_000 {
+                self.wall_regen = Some(u64::MAX);
+            }
         }
         if self.blur_due.is_some_and(|t| now >= t) {
             self.blur_due = None;
@@ -3329,12 +3404,20 @@ impl Shell {
         if o.step == 0 {
             let t = now.wrapping_sub(o.start) as f32 / 1000.0;
             let size = if h >= 1000 { 200 } else { 150 };
-            self.draw_wordmark(cv, t, h * 42 / 100, size, 255);
-            let a = (ease((t - 1.9) / 0.6) * 255.0) as u8;
-            if a > 0 {
+            let top_y = h * 34 / 100;
+            self.draw_wordmark(cv, t, top_y, size, 255);
+            // under the letters (their full height plus room for the squash)
+            let below = top_y + font::clock_digit_height(size, false) + 46;
+            let a = ease((t - 1.9) / 0.6);
+            if a > 0.0 {
                 let sub = "Welcome to your new computer";
-                let sw = font::measure(sub, F_BIG, false);
-                font::draw(cv, sub, (w - sw) / 2, h * 42 / 100 + size / 2 + 10, (230, 232, 240), F_BIG, false);
+                let sw = font::measure(sub, F_BIG + 4, false);
+                let lift = ((1.0 - a) * 14.0) as i32;
+                // a soft glass band behind it so it reads on any photo
+                let bw = sw + 64;
+                self.glass(cv, (w - bw) / 2, below - 12 + lift, bw, 52, 26, (250, 250, 253), (110.0 * a) as u8);
+                font::draw(cv, sub, (w - sw) / 2, below + lift, (24, 26, 32), F_BIG + 4, false);
+                let _ = a;
             }
             let b = ease((t - 2.4) / 0.5);
             if b > 0.0 {
@@ -3358,9 +3441,11 @@ impl Shell {
         font::draw_clock(cv, "Quartz", (w - ww) / 2, cy - 104 - top, WHITE, small, false);
         let qw = font::measure_clock("Quartz", small, false);
         font::draw_clock(cv, "OS", (w - ww) / 2 + qw, cy - 104 - top, self.accent, small, false);
+        // frosted like the windows: the blurred photo shows through
         soft_shadow(cv, cx, cy, cw, ch, 26);
-        self.glass(cv, cx, cy, cw, ch, 26, (248, 248, 251), 236);
-        cv.stroke_round(cx, cy, cw, ch, 26, WHITE, 150, 1.0);
+        self.glass(cv, cx, cy, cw, ch, 26, (250, 250, 253), 196);
+        cv.stroke_round(cx, cy, cw, ch, 26, (0, 0, 0), 30, 1.0);
+        cv.stroke_round(cx + 1, cy + 1, cw - 2, ch - 2, 25, WHITE, 150, 1.0);
         // step dots
         for k in 0..3 {
             let on = k + 1 == o.step as i32;
@@ -3441,6 +3526,34 @@ impl Shell {
                 font::draw_clock_char_scaled(cv, ch, pen, y - top + dy as i32, size, false, sx, sy, col, a);
             }
             pen += adv;
+        }
+    }
+
+    /// The volume indicator: a glass pill above the dock, 16 steps.
+    fn draw_osd(&self, cv: &mut Canvas, now: u64) {
+        if self.osd_at == 0 {
+            return;
+        }
+        let age = now.wrapping_sub(self.osd_at);
+        let a = if age < 120 { age as f32 / 120.0 } else if age > 1400 { (1800u64.saturating_sub(age)) as f32 / 400.0 } else { 1.0 };
+        if a <= 0.01 {
+            return;
+        }
+        let (w, h) = (300, 56);
+        let x = (self.w - w) / 2;
+        let rise = ((1.0 - a) * 12.0) as i32;
+        let y = self.dock_top().min(self.h) - h - 24 + rise;
+        soft_shadow(cv, x, y, w, h, 28);
+        self.glass(cv, x, y, w, h, 28, FROST, (205.0 * a) as u8 + 20);
+        cv.stroke_round(x, y, w, h, 28, WHITE, (130.0 * a) as u8, 1.0);
+        let ic = if self.mute || self.volume <= 0.0 { Icon::SpeakerSlash } else { Icon::Speaker };
+        icon::draw_a(cv, ic, x + 18, y + 16, 24, INK, (255.0 * a) as u8);
+        let lit = if self.mute { 0 } else { (self.volume * 16.0 + 0.5) as i32 };
+        let (bx, bw) = (x + 56, w - 76);
+        let sw = bw / 16;
+        for k in 0..16 {
+            let on = k < lit;
+            cv.fill_round(bx + k * sw, y + 23, sw - 4, 10, 3, if on { INK } else { (0, 0, 0) }, if on { (230.0 * a) as u8 } else { (40.0 * a) as u8 });
         }
     }
 
@@ -3648,6 +3761,7 @@ impl Shell {
             self.draw_app_library(cv);
         }
         self.draw_menu(cv);
+        self.draw_osd(cv, now);
         self.draw_ripples(cv, now);
         if cover > 0.001 {
             let dy = -((1.0 - cover) * self.h as f32) as i32;
@@ -4237,8 +4351,9 @@ impl Shell {
         let cols = NAPPS.min(5) as i32;
         let (cell, tile) = (140, 86);
         let gx = self.w / 2 - cols * cell / 2;
-        let col = app as i32 % cols;
-        let row = app as i32 / cols;
+        let k = library_apps().iter().position(|&a| a == app).unwrap_or(0) as i32;
+        let col = k % cols;
+        let row = k / cols;
         (gx + col * cell + (cell - tile) / 2, 170 + row * (cell + 20), tile, tile)
     }
 
@@ -4784,6 +4899,13 @@ impl Shell {
         (0..self.wins.len()).filter(|&i| self.wins[i].open && !self.wins[i].closing && (i < NAPPS || self.ext[i].is_some())).collect()
     }
     fn draw_app_tile(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, s: i32) {
+        if app == 14 {
+            // the App Store: a white bag on accent-blue glass
+            cv.fill_round(x, y, s, s, s * 23 / 100, (24, 122, 250), 255);
+            cv.fill_round(x, y, s, s / 2, s * 23 / 100, (255, 255, 255), 30);
+            icon::draw(cv, Icon::Bag, x + s / 5, y + s / 5, s * 3 / 5, WHITE);
+            return;
+        }
         if app == 13 {
             // the installer: the crystal on a dark tile
             cv.fill_round(x, y, s, s, s * 23 / 100, (30, 32, 42), 255);
@@ -4815,9 +4937,9 @@ impl Shell {
         let gw = cols * cell;
         let gx = self.w / 2 - gw / 2;
         let gy = 170;
-        for app in 0..NAPPS {
-            let col = app as i32 % cols;
-            let row = app as i32 / cols;
+        for (k, app) in library_apps().into_iter().enumerate() {
+            let col = k as i32 % cols;
+            let row = k as i32 / cols;
             let cxp = gx + col * cell + (cell - tile) / 2;
             let cyp = gy + row * (cell + 20);
             // scale/fade in
@@ -4843,9 +4965,9 @@ impl Shell {
         let gw = cols * cell;
         let gx = self.w / 2 - gw / 2;
         let gy = 170;
-        for app in 0..NAPPS {
-            let col = app as i32 % cols;
-            let row = app as i32 / cols;
+        for (k, app) in library_apps().into_iter().enumerate() {
+            let col = k as i32 % cols;
+            let row = k as i32 / cols;
             let cxp = gx + col * cell + (cell - tile) / 2;
             let cyp = gy + row * (cell + 20);
             if inside(mx, my, cxp, cyp, tile, tile) {
@@ -5084,7 +5206,8 @@ fn launcher() -> u32 {
 /// The App Shelf has no pinned icons; its single button is [`shelf_button`].
 fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
     let big = DOCK_ICON.load(core::sync::atomic::Ordering::Relaxed);
-    let n = DOCK.len() as i32;
+    let apps = dock_apps();
+    let n = apps.len() as i32;
     match launcher() {
         L_RAIL_LEFT | L_RAIL_RIGHT => {
             // slim vertical rail attached to the screen edge
@@ -5095,14 +5218,14 @@ fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
             let pw = icon + pad * 2;
             let px = if launcher() == L_RAIL_LEFT { 0 } else { w - pw };
             let py = top() + (h - top() - ph) / 2;
-            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (px + pad, py + pad + i as i32 * step, icon, icon))).collect();
+            let slots = apps.iter().enumerate().map(|(i, &a)| (a, (px + pad, py + pad + i as i32 * step, icon, icon))).collect();
             ((px, py, pw, ph), slots)
         }
         L_WORKBENCH => {
             // full-width strip on the bottom edge: pinned apps on the left
             let icon = (big - 18).clamp(30, 44);
             let bh = icon + 16;
-            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (12 + i as i32 * (icon + 8), h - bh + 8, icon, icon))).collect();
+            let slots = apps.iter().enumerate().map(|(i, &a)| (a, (12 + i as i32 * (icon + 8), h - bh + 8, icon, icon))).collect();
             ((0, h - bh, w, bh), slots)
         }
         L_SHELF => {
@@ -5116,7 +5239,7 @@ fn launcher_layout(w: i32, h: i32) -> (R, Vec<(usize, R)>) {
             let dh = icon + pad * 2;
             let dy = if style == L_DOCK_TOP { top() } else { h - dh - 14 };
             let dx = w / 2 - dw / 2;
-            let slots = DOCK.iter().enumerate().map(|(i, &a)| (a, (dx + pad + i as i32 * (icon + gap), dy + pad, icon, icon))).collect();
+            let slots = apps.iter().enumerate().map(|(i, &a)| (a, (dx + pad + i as i32 * (icon + gap), dy + pad, icon, icon))).collect();
             ((dx, dy, dw, dh), slots)
         }
     }

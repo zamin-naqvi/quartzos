@@ -179,12 +179,42 @@ struct St {
     largest: Vec<(String, usize)>,
     used: usize,
     files: usize,
+    // date & time being edited
+    set_time: Option<libquartz::abi::DateTime>,
+    time_msg: Option<String>,
     // apps
     procs_at: u64,
     procs: Vec<libquartz::abi::ProcInfo>,
 }
 
+/// Decode `path`, cover-fit it to the screen and write the desktop's
+/// wallpaper file.
+fn make_wallpaper(path: &str) -> Result<(), String> {
+    let img = fs::read(path).map_err(|e| String::from(e.name())).and_then(|d| imgcodec::decode(&d).map_err(String::from))?;
+    let disp = process::sys_info().display;
+    let (dw, dh) = if disp != 0 { ((disp >> 16) as i32, (disp & 0xffff) as i32) } else { (1280, 800) };
+    let rgb = cover_rgb(&img, dw, dh);
+    let mut file = Vec::with_capacity(12 + rgb.len());
+    file.extend_from_slice(b"QWP1");
+    file.extend_from_slice(&(dw as u32).to_le_bytes());
+    file.extend_from_slice(&(dh as u32).to_le_bytes());
+    file.extend_from_slice(&rgb);
+    let _ = fs::mkdir("home/.config");
+    fs::write(win::WALLPAPER_FILE, &file).map_err(|e| String::from(e.name()))
+}
+
 fn main(args: Args) -> i32 {
+    // started by the desktop at boot: rebuild the wallpaper file, no window
+    if args.get(1) == Some("--apply-wallpaper") {
+        let path = fs::read(WALL_PATH).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
+        return match make_wallpaper(&path) {
+            Ok(()) => 0,
+            Err(e) => {
+                process::debug_log(&format!("settings: wallpaper {path}: {e}\n"));
+                1
+            }
+        };
+    }
     let win = match Window::open("Settings", INIT_W as u32, INIT_H as u32) {
         Ok(w) => w,
         Err(e) => {
@@ -220,6 +250,8 @@ fn main(args: Args) -> i32 {
         largest: Vec::new(),
         used: 0,
         files: 0,
+        set_time: None,
+        time_msg: None,
         procs_at: 0,
         procs: Vec::new(),
     };
@@ -415,30 +447,14 @@ impl App {
         let Some(path) = self.st.pics.get(i).cloned() else { return };
         self.st.wall_msg = Some(String::from("Setting wallpaper..."));
         self.frame_quiet();
-        let img = match fs::read(&path).map_err(|e| e.name()).and_then(|d| imgcodec::decode(&d)) {
-            Ok(img) => img,
-            Err(e) => {
-                self.st.wall_msg = Some(format!("Could not open that picture: {e}"));
-                return;
-            }
-        };
-        let disp = process::sys_info().display;
-        let (dw, dh) = if disp != 0 { ((disp >> 16) as i32, (disp & 0xffff) as i32) } else { (1280, 800) };
-        let rgb = cover_rgb(&img, dw, dh);
-        let mut file = Vec::with_capacity(12 + rgb.len());
-        file.extend_from_slice(b"QWP1");
-        file.extend_from_slice(&(dw as u32).to_le_bytes());
-        file.extend_from_slice(&(dh as u32).to_le_bytes());
-        file.extend_from_slice(&rgb);
-        let _ = fs::mkdir("home/.config");
-        match fs::write(win::WALLPAPER_FILE, &file) {
+        match make_wallpaper(&path) {
             Ok(()) => {
                 let _ = fs::write(WALL_PATH, path.as_bytes());
                 self.st.wall_path = path;
                 self.st.wall_msg = None;
                 self.win.set_setting(win::S_WALLPAPER, 1);
             }
-            Err(e) => self.st.wall_msg = Some(format!("Could not save the wallpaper: {}", e.name())),
+            Err(e) => self.st.wall_msg = Some(format!("Could not use that picture: {e}")),
         }
     }
 
@@ -1200,7 +1216,55 @@ fn page_datetime(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts:
     switch_row(st, c, rows[0], "24-hour time", Some("Off shows 1:30 PM instead of 13:30"), s, win::S_CLOCK_24H, true, acts);
     switch_row(st, c, rows[1], "Show seconds", Some("In the top bar clock"), s, win::S_SHOW_SECONDS, true, acts);
     switch_row(st, c, rows[2], "Show the date", Some("Weekday and date next to the time in the top bar"), s, win::S_BAR_DATE, s.topbar == 0, acts);
-    lay.note(c, "The time comes from the computer's clock. Time zones are not supported yet.");
+    lay.heading(c, "Set date and time");
+    let r = lay.group(c, &[110])[0];
+    if st.set_time.is_none() {
+        st.set_time = Some(process::time_now());
+    }
+    let mut t = st.set_time.unwrap();
+    let fields: [(&str, i32, i32, i32); 5] = [("Day", t.day as i32, 1, 31), ("Month", t.month as i32, 1, 12), ("Year", t.year as i32, 2000, 2099), ("Hour", t.hour as i32, 0, 23), ("Minute", t.min as i32, 0, 59)];
+    let fw = (r.w - 32 - 4 * 10) / 5;
+    for (k, (name, v, lo, hi)) in fields.iter().enumerate() {
+        let x = r.x + 16 + k as i32 * (fw + 10);
+        c.text(name, x, r.y + 12, 12, false, theme::DIM);
+        let box_r = Rect::new(x, r.y + 32, fw, 36);
+        c.round(box_r, 9, SEG_BG);
+        let minus = Rect::new(box_r.x, box_r.y, 28, 36);
+        let plus = Rect::new(box_r.x + box_r.w - 28, box_r.y, 28, 36);
+        c.icon(Icon::Minus, minus.x + 6, minus.y + 10, 16, theme::SUBINK);
+        c.icon(Icon::Plus, plus.x + 6, plus.y + 10, 16, theme::SUBINK);
+        c.text_centered(&format!("{v:02}"), box_r, 15, true, theme::INK);
+        let mut nv = *v;
+        if st.ui.clicked(minus) {
+            nv = if *v <= *lo { *hi } else { v - 1 };
+        }
+        if st.ui.clicked(plus) {
+            nv = if *v >= *hi { *lo } else { v + 1 };
+        }
+        if nv != *v {
+            match k {
+                0 => t.day = nv as u8,
+                1 => t.month = nv as u8,
+                2 => t.year = nv as u16,
+                3 => t.hour = nv as u8,
+                _ => t.min = nv as u8,
+            }
+            t.sec = 0;
+        }
+    }
+    st.set_time = Some(t);
+    if small_button(&mut st.ui, c, r.x + r.w - 16, r.y + 76, "Set clock") {
+        st.time_msg = Some(match process::set_time(&t) {
+            Ok(()) => String::from("The clock is set."),
+            Err(_) => String::from("That date is not valid."),
+        });
+        st.set_time = None;
+    }
+    if small_button(&mut st.ui, c, r.x + r.w - 130, r.y + 76, "Now") {
+        st.set_time = None;
+    }
+    let m = st.time_msg.clone().unwrap_or_else(|| String::from("Only the clock's own registers are written, never the BIOS settings next to them."));
+    lay.note(c, &m);
 }
 
 fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, _s: &Settings) {
@@ -1587,7 +1651,7 @@ fn play_test_sound() {
         for i in 0..n {
             // quick attack, smooth decay
             let env = if i < 240 { i as i32 * 1000 / 240 } else { ((n - i) as i32 * 1000 / (n - 240) as i32).max(0) };
-            let v = (isin(ph) * env / 1000 / 4) as i16;
+            let v = (isin(ph) * env / 1000 / 2) as i16;
             out.push(v);
             out.push(v);
             ph = ph.wrapping_add(step);

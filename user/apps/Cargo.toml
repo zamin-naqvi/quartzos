@@ -125,3 +125,9 @@ name = "installer"
 path = "src/bin/installer.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "store"
+path = "src/bin/store.rs"
+test = false
+bench = false

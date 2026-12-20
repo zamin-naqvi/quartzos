@@ -39,12 +39,12 @@ fn wait_output_full() -> bool {
 
 fn write_cmd(byte: u8) {
     wait_input_clear();
-    unsafe { Port::<u8>::new(STATUS_CMD).write(byte) };
+    crate::hwguard::out8(STATUS_CMD, byte);
 }
 
 fn write_data(byte: u8) {
     wait_input_clear();
-    unsafe { Port::<u8>::new(DATA).write(byte) };
+    crate::hwguard::out8(DATA, byte);
 }
 
 fn read_data() -> u8 {
@@ -273,6 +273,25 @@ static EXTENDED: AtomicBool = AtomicBool::new(false);
 /// Produces the byte stream of console protocol v1 (see `quartz_abi::console`):
 /// ASCII, Ctrl+letter as control codes (Ctrl-C = 0x03), and `ESC [ A..D` for
 /// the arrow keys.
+/// Volume key presses not yet handled: up, down, mute (also held repeats).
+static VOL_UP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static VOL_DOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static MUTE_KEY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// (up presses, down presses, mute presses) since the last call.
+pub fn take_media() -> (u32, u32, u32) {
+    (VOL_UP.swap(0, Ordering::Relaxed), VOL_DOWN.swap(0, Ordering::Relaxed), MUTE_KEY.swap(0, Ordering::Relaxed))
+}
+
+/// A volume key from a USB keyboard (consumer page): 0 up, 1 down, 2 mute.
+pub fn media_key(k: u8) {
+    match k {
+        0 => VOL_UP.fetch_add(1, Ordering::Relaxed),
+        1 => VOL_DOWN.fetch_add(1, Ordering::Relaxed),
+        _ => MUTE_KEY.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
 pub fn on_scancode(code: u8) {
     if code == 0xFA {
         return; // ACK of a command we sent (typematic rate)
@@ -296,6 +315,15 @@ pub fn on_scancode(code: u8) {
                 if !SUPER_USED.load(Ordering::Relaxed) {
                     SUPER_TAP.store(true, Ordering::Relaxed);
                 }
+            }
+            0x30 => {
+                VOL_UP.fetch_add(1, Ordering::Relaxed);
+            }
+            0x2E => {
+                VOL_DOWN.fetch_add(1, Ordering::Relaxed);
+            }
+            0x20 => {
+                MUTE_KEY.fetch_add(1, Ordering::Relaxed);
             }
             0x48 | 0x50 | 0x4D | 0x4B => {
                 let dir = match code {

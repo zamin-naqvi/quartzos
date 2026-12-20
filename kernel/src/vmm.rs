@@ -140,6 +140,17 @@ pub fn map_mmio(phys: u64, size: u64) -> u64 {
     let page_off = phys & 0xfff;
     let base_phys = phys - page_off;
     let pages = (page_off + size).div_ceil(4096);
+    if !crate::hwguard::mmio_ok(phys, size) {
+        // not a device we drive: hand out harmless RAM instead
+        crate::hwguard::mmio_blocked(phys, size);
+        let scratch = crate::pmm::alloc_frame().unwrap_or(0);
+        let span = pages * 4096;
+        let virt_base = MMIO_NEXT.fetch_add(span, Ordering::Relaxed);
+        for i in 0..pages {
+            let _ = map(virt_base + i * 4096, scratch, flags);
+        }
+        return virt_base + page_off;
+    }
     let span = pages * 4096;
     let virt_base = MMIO_NEXT.fetch_add(span, Ordering::Relaxed);
 

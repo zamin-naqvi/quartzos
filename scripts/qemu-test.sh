@@ -201,6 +201,8 @@ for k in keys:
     elif k.startswith("{shot:"):
         cmd({"execute": "screendump", "arguments": {"filename": "build/" + k[6:-1] + ".png", "format": "png"}})
         time.sleep(0.5)
+    elif k.startswith("{key:"):
+        key([k[5:-1]])
     elif k == "{enter}":
         key(['ret'])
     elif k == "{ctrl-c}":

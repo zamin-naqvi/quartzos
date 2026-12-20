@@ -69,6 +69,23 @@ fn main() -> Status {
     uefi::helpers::init().expect("uefi helpers init failed");
     say("QuartzOS loader: starting");
 
+    // Hold S (or press it now) for safe mode.
+    say("QuartzOS loader: press S for safe mode");
+    let mut safe = false;
+    for _ in 0..12 {
+        let k = uefi::system::with_stdin(|i| i.read_key());
+        if let Ok(Some(uefi::proto::console::text::Key::Printable(c))) = k {
+            let c = u16::from(c);
+            if c == b's' as u16 || c == b'S' as u16 {
+                safe = true;
+                break;
+            }
+        }
+        boot::stall(core::time::Duration::from_millis(50));
+    }
+    if safe {
+        say("QuartzOS loader: SAFE MODE");
+    }
     let fbr = query_framebuffer();
     say("QuartzOS loader: screen ready, preparing the kernel");
     let fb_size = (fbr.stride as u64 * 4) * fbr.height as u64;
@@ -118,7 +135,8 @@ fn main() -> Status {
     let smbios = find_smbios();
     let (live, part_guid) = boot_source();
     let (img_phys, img_len) = read_own_image();
-    let efi_runtime = uefi::table::system_table_raw().map_or(0, |st| unsafe { st.as_ref().runtime_services as u64 });
+    // never handed on: QuartzOS does not call firmware runtime services
+    let efi_runtime = 0u64;
     bprintln!("live={live} image={img_len} bytes runtime={efi_runtime:#x}");
     bprintln!("rsdp at {rsdp:#018x}; stack_top {stack_top:#x}; exiting boot services");
     say("QuartzOS loader: starting the kernel");
@@ -157,7 +175,7 @@ fn main() -> Status {
         kernel_phys_base: prep.kernel_phys_base,
         kernel_virt_base: prep.kernel_virt_base,
         smbios_addr: smbios,
-        boot_flags: if live { boot_protocol::BOOT_LIVE } else { 0 },
+        boot_flags: if live { boot_protocol::BOOT_LIVE } else { 0 } | if safe { boot_protocol::BOOT_SAFE } else { 0 },
         loader_image: img_phys,
         loader_image_len: img_len,
         efi_runtime,

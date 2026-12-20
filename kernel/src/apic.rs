@@ -100,7 +100,7 @@ fn lapic_read(reg: u32) -> u32 {
 #[inline]
 fn lapic_write(reg: u32, val: u32) {
     if x2() {
-        unsafe { x86_64::registers::model_specific::Msr::new(0x800 + reg / 16).write(val as u64) };
+        crate::hwguard::wrmsr(0x800 + reg / 16, val as u64);
         return;
     }
     let base = LAPIC_VIRT.load(Ordering::Relaxed);
@@ -166,6 +166,8 @@ pub fn init(madt: &Madt) -> (u64, u32) {
         crate::serial_println!("apic: firmware enabled x2APIC mode; using MSR access");
     }
     // Map the LAPIC and I/O APIC MMIO windows uncached.
+    crate::hwguard::allow_mmio(madt.lapic_base, 0x1000);
+    crate::hwguard::allow_mmio(madt.ioapic_base, 0x1000);
     let lapic_virt = vmm::map_mmio(madt.lapic_base, 0x1000);
     LAPIC_VIRT.store(lapic_virt, Ordering::Relaxed);
     if madt.ioapic_base != 0 {
@@ -278,16 +280,16 @@ fn calibrate_pit() -> Option<(u64, u32)> {
     unsafe {
         // Speaker off, gate low (counter loaded but not counting yet).
         let v = p61.read() & 0xFC;
-        p61.write(v);
-        cmd.write(0xB0); // channel 2, lo/hi, mode 0, binary
-        ch2.write((pit_count & 0xFF) as u8);
-        ch2.write((pit_count >> 8) as u8);
+        crate::hwguard::out8(0x61, v);
+        crate::hwguard::out8(0x43, 0xB0); // channel 2, lo/hi, mode 0, binary
+        crate::hwguard::out8(0x42, (pit_count & 0xFF) as u8);
+        crate::hwguard::out8(0x42, (pit_count >> 8) as u8);
 
         // Arm the LAPIC countdown and snapshot the TSC, then open the gate.
         lapic_write(LAPIC_TIMER_INIT, 0xFFFF_FFFF);
         let tsc0 = rdtsc();
         let v = p61.read() & 0xFC;
-        p61.write(v | 1); // gate high -> start counting
+        crate::hwguard::out8(0x61, v | 1); // gate high -> start counting
 
         // Wait for PIT OUT (bit 5). Each port read takes ~0.5-1 us, so this
         // bound is a few seconds at worst, far above the 30 ms needed.
@@ -335,7 +337,8 @@ pub fn enable_this_lapic() {
             let mut m = x86_64::registers::model_specific::Msr::new(IA32_APIC_BASE);
             let v = m.read();
             if v & (1 << 10) == 0 {
-                m.write(v | (1 << 11) | (1 << 10));
+                let _ = &mut m;
+        crate::hwguard::wrmsr(IA32_APIC_BASE, v | (1 << 11) | (1 << 10));
             }
         }
     }
@@ -353,7 +356,7 @@ pub fn delay_ms(ms: u64) {
 fn send_ipi(dest_apic_id: u32, low: u32) {
     if x2() {
         // one 64-bit ICR MSR, destination in the high half; no busy bit
-        unsafe { x86_64::registers::model_specific::Msr::new(0x830).write((dest_apic_id as u64) << 32 | low as u64) };
+        crate::hwguard::wrmsr(0x830, (dest_apic_id as u64) << 32 | low as u64);
         return;
     }
     lapic_write(LAPIC_ICR_HIGH, dest_apic_id << 24);
@@ -382,7 +385,8 @@ fn mask_legacy_pic() {
     let mut a1 = Port::<u8>::new(0x21);
     let mut b1 = Port::<u8>::new(0xA1);
     unsafe {
-        a1.write(0xFF);
-        b1.write(0xFF);
+        let _ = (&mut a1, &mut b1);
+        crate::hwguard::out8(0x21, 0xFF);
+        crate::hwguard::out8(0xA1, 0xFF);
     }
 }

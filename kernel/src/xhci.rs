@@ -1497,6 +1497,9 @@ impl Xhci {
 
     /// Start or stop streaming as programs ask.
     fn cam_poll(&mut self, now: u64) {
+        if crate::install::safe_mode() {
+            return; // safe mode: no camera streaming
+        }
         let Some(di) = self.devices.iter().position(|d| d.cam.is_some()) else { return };
         let streaming = self.devices[di].cam.as_ref().is_some_and(|c| c.stream.is_some());
         let idle = now.saturating_sub(uvc::LAST_POLL_MS.load(Ordering::Relaxed)) > 3000;

@@ -38,7 +38,12 @@ pub fn read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     }
 }
 
+/// Configuration writes are checked by the hardware-write guard (only
+/// devices QuartzOS drives, only registers it needs; never 00:1f.x).
 pub fn write32(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
+    if !crate::hwguard::pci_write_allowed(bus, dev, func, off, v) {
+        return;
+    }
     let _g = LOCK.lock();
     unsafe {
         Port::<u32>::new(0xCF8).write(addr(bus, dev, func, off));
