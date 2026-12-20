@@ -27,6 +27,28 @@ const SBOX: [u8; 256] = {
     s
 };
 
+const INV_SBOX: [u8; 256] = {
+    let mut inv = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        inv[SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+};
+
+fn gmul8(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
 fn xtime(x: u8) -> u8 {
     (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
 }
@@ -91,6 +113,38 @@ impl Aes {
             for i in 0..16 {
                 block[i] = t[i] ^ self.rk[r][i];
             }
+        }
+    }
+}
+
+impl Aes {
+    /// The inverse cipher (key unwrap needs it).
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        let n = self.rk.len() - 1;
+        for i in 0..16 {
+            block[i] ^= self.rk[n][i];
+        }
+        for r in (0..n).rev() {
+            // InvShiftRows + InvSubBytes
+            let mut t = [0u8; 16];
+            for c in 0..4 {
+                for row in 0..4 {
+                    t[4 * ((c + row) % 4) + row] = INV_SBOX[block[4 * c + row] as usize];
+                }
+            }
+            for i in 0..16 {
+                t[i] ^= self.rk[r][i];
+            }
+            if r != 0 {
+                // InvMixColumns
+                for c in 0..4 {
+                    let a = [t[4 * c], t[4 * c + 1], t[4 * c + 2], t[4 * c + 3]];
+                    for row in 0..4 {
+                        t[4 * c + row] = gmul8(a[row], 14) ^ gmul8(a[(row + 1) % 4], 11) ^ gmul8(a[(row + 2) % 4], 13) ^ gmul8(a[(row + 3) % 4], 9);
+                    }
+                }
+            }
+            *block = t;
         }
     }
 }

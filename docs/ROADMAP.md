@@ -294,11 +294,17 @@ including graphical apps.
   programs.
 - ✅ iPhone/iPad USB tethering (Apple's protocol, like Linux ipheth); not
   yet tested on a phone. The phone may first ask to trust the computer.
-- 🚧 Wi-Fi (`kernel/src/wifi.rs`): stage 1 done: the Intel card is found,
-  its identity registers read, and Intel's firmware file
-  (`iwlwifi-QuZ-a0-hr-b0-77.ucode`) ships in the boot image and is checked.
-  ⬜ Next: firmware boot (PCIe gen2 context info), command queue, scanning,
-  association, WPA2.
+- 🚧 Wi-Fi, full driver written, not yet run on the laptop (QEMU has no
+  Intel Wi-Fi to emulate): `iwl.rs` boots Intel's firmware through context
+  info and runs the RX/command/TX queues; `wifi.rs` sends the firmware's
+  setup commands (init, antennas, coexistence, power, PHY/MAC/binding/
+  station contexts, TX queue, session protection), finds networks by
+  listening on every channel, joins open and WPA2-Personal networks (auth,
+  association, 4-way handshake, group rekeying) and carries IP traffic with
+  CCMP done in software (`wpa.rs`, checked against reference crypto). The
+  network is remembered and rejoined at start. Terminal `wifi`, Settings >
+  Network list with password entry. Not yet: WPA3/SAE, enterprise, 802.11n/
+  ac/ax rates, power saving, roaming.
 
 **Deliverable:** internet connectivity.
 

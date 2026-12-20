@@ -471,6 +471,32 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             }
             Ok(n as u64)
         }
+        nr::WIFI => match a[0] {
+            0 | 4 => {
+                let text = if a[0] == 0 { crate::wifi::info_lines() } else { crate::wifi::log_text() };
+                let b = text.as_bytes();
+                let n = (a[2] as usize).min(b.len());
+                if n > 0 {
+                    copy_out(a[1], &b[..n])?;
+                }
+                Ok(b.len() as u64)
+            }
+            1 => {
+                crate::wifi::request(crate::wifi::Req::Scan);
+                Ok(0)
+            }
+            2 => {
+                let ssid = copy_in_str(a[1], a[2], 32)?;
+                let pass = copy_in_str(a[3], a[4], 63)?;
+                crate::wifi::request(crate::wifi::Req::Connect(ssid, pass));
+                Ok(0)
+            }
+            3 => {
+                crate::wifi::request(crate::wifi::Req::Disconnect);
+                Ok(0)
+            }
+            _ => Err(Error::InvalidArgument),
+        },
         nr::RANDOM => {
             let n = (a[1] as usize).min(64 * 1024);
             copy_out(a[0], &crate::linux::random_bytes(n))?;

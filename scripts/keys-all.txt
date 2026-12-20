@@ -22,3 +22,9 @@ exit
 hello
 {enter}
 {wait:3}
+wifi
+{enter}
+{wait:2}
+wifi log
+{enter}
+{wait:2}

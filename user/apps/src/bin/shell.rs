@@ -359,6 +359,7 @@ impl Shell {
                 self.run("selftest", &args, false);
             }
             "exit" => return Some(rest.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
+            "wifi" => self.wifi(&rest),
             "linux" | "busybox" | "sh" | "bash" => {
                 // Linux tools (BusyBox): `linux` alone opens a Linux shell
                 let mut args: Vec<&str> = Vec::new();
@@ -476,6 +477,90 @@ impl Shell {
         }
     }
 
+    /// `wifi [scan | connect <name> [password] | off | log]`.
+    fn wifi(&mut self, rest: &[&str]) {
+        use libquartz::net;
+        let Some((state, card, ssid, detail)) = net::wifi_state() else {
+            return self.out("no Wi-Fi card found\n");
+        };
+        match rest.first().copied() {
+            None | Some("status") => {
+                self.out(&format!("{card}: {state}"));
+                if !ssid.is_empty() && (state == "connected" || state == "connecting") {
+                    self.out(&format!(" to {ssid}"));
+                }
+                if !detail.is_empty() {
+                    self.out(&format!(" ({detail})"));
+                }
+                self.out("\n");
+                let nets = net::wifi_networks();
+                for n in nets.iter().take(25) {
+                    let bars = "####"[..net::wifi_bars(n.signal) as usize].to_string() + &"....."[..4 - net::wifi_bars(n.signal) as usize];
+                    self.out(&format!("  {bars} {:<32} ch {:<3} {:>4} dBm  {}\n", n.ssid, n.channel, n.signal, n.security));
+                }
+                if nets.is_empty() {
+                    self.out("  no networks yet: wifi scan\n");
+                }
+                self.out("join one with: wifi connect <name> <password>\n");
+            }
+            Some("scan") => {
+                net::wifi_scan();
+                self.out("scanning (about 6 seconds)...\n");
+                process::sleep_ms(500);
+                for _ in 0..40 {
+                    if net::wifi_state().is_some_and(|s| s.0 != "scanning") {
+                        break;
+                    }
+                    process::sleep_ms(250);
+                }
+                self.wifi(&[]);
+            }
+            Some("connect") | Some("join") => {
+                let args = &rest[1..];
+                if args.is_empty() {
+                    return self.out("usage: wifi connect <name> <password>\n");
+                }
+                let nets = net::wifi_networks();
+                let whole = args.join(" ");
+                let (name, pass) = if nets.iter().any(|n| n.ssid == whole && n.security == "open") || args.len() == 1 {
+                    (whole, String::new())
+                } else {
+                    (args[..args.len() - 1].join(" "), String::from(args[args.len() - 1]))
+                };
+                net::wifi_connect(&name, &pass);
+                self.out(&format!("joining {name}...\n"));
+                let mut last = String::new();
+                for _ in 0..100 {
+                    process::sleep_ms(250);
+                    let Some((st, _, _, d)) = net::wifi_state() else { break };
+                    if d != last && !d.is_empty() {
+                        self.out(&format!("  {d}\n"));
+                        last = d.clone();
+                    }
+                    if st == "connected" {
+                        self.out("connected. Addresses: run net\n");
+                        return;
+                    }
+                    if st == "error" {
+                        self.last_status = 1;
+                        self.out("could not connect (wifi log shows the details)\n");
+                        return;
+                    }
+                }
+                self.out("still joining in the background (check with wifi)\n");
+            }
+            Some("off") | Some("disconnect") => {
+                net::wifi_disconnect();
+                self.out("Wi-Fi disconnected and the saved network forgotten\n");
+            }
+            Some("log") => {
+                let l = net::wifi_log();
+                self.out(if l.is_empty() { "(empty)\n" } else { &l });
+            }
+            Some(x) => self.out(&format!("wifi: unknown command {x} (scan, connect, off, log)\n")),
+        }
+    }
+
     /// `get <url> [file]`: download over HTTP into home/Downloads.
     fn get(&mut self, rest: &[&str]) {
         let Some(url) = rest.first() else { return self.out("usage: get <https://address> [file name]\n") };
@@ -528,6 +613,7 @@ impl Shell {
              \x20 ping <host>       check a connection\n\
              \x20 host <name>       look up a name (DNS)\n\
              \x20 get <url> [file]  download (http:// or https://) to home/Downloads\n\
+             \x20 wifi [scan]       Wi-Fi networks; wifi connect <name> <password>, wifi off\n\
              \x20 linux             Linux shell (BusyBox: ls, grep, sed, awk, vi, tar ...)\n\
              \x20 <linux tool>      run a BusyBox tool directly, e.g. grep, wc, sort\n\
              \x20 home/...          run a Linux program you downloaded\n\

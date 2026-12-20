@@ -69,6 +69,8 @@ mod net;
 mod e1000;
 mod linux;
 mod wifi;
+mod iwl;
+mod wpa;
 mod uvc;
 mod vmm;
 mod widgets;
@@ -272,6 +274,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
             sched::spawn_kernel("usb", xhci::usb_main);
         }
         sched::spawn_kernel("net", net::net_main);
+        if wifi::present() {
+            sched::spawn_kernel("wifi", wifi::main);
+        }
         if thermal::supported() {
             sched::spawn_kernel("thermal", thermal::main);
         }

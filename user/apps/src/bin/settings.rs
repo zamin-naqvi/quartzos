@@ -151,6 +151,10 @@ enum Act {
 
 struct St {
     ui: Ui,
+    /// Wi-Fi: the network waiting for its password, the password typed so far.
+    wifi_sel: Option<String>,
+    wifi_pass: String,
+    wifi_show: bool,
     page: usize,
     hl: Tween,
     page_in: Tween,
@@ -236,6 +240,9 @@ fn main(args: Args) -> i32 {
         query: String::new(),
         search_focus: false,
         key: None,
+        wifi_sel: None,
+        wifi_pass: String::new(),
+        wifi_show: false,
         sl: [0; 7],
         pics: Vec::new(),
         thumbs: Vec::new(),
@@ -325,8 +332,10 @@ impl App {
                 16
             } else if page == Page::Sound && st.mic_on {
                 60
-            } else if page == Page::Apps || st.search_focus {
+            } else if page == Page::Apps || st.search_focus || st.wifi_sel.is_some() {
                 500
+            } else if page == Page::Network {
+                1000
             } else {
                 60_000
             };
@@ -342,6 +351,25 @@ impl App {
                 Event::Settings(s) => {
                     if !self.st.ui.down {
                         sync_sliders(&mut self.st, &s);
+                    }
+                }
+                Event::Key(0x1b) if self.st.wifi_sel.is_some() => {
+                    self.st.wifi_sel = None;
+                    self.st.wifi_pass.clear();
+                }
+                Event::Key(k) if self.st.wifi_sel.is_some() && PAGES[self.st.page].page == Page::Network => {
+                    match k {
+                        0x08 | 0x7f => {
+                            self.st.wifi_pass.pop();
+                        }
+                        b'\n' | b'\r' => {
+                            if let Some(ssid) = self.st.wifi_sel.take() {
+                                libquartz::net::wifi_connect(&ssid, &self.st.wifi_pass);
+                            }
+                            self.st.wifi_pass.clear();
+                        }
+                        0x20..=0x7e if self.st.wifi_pass.len() < 63 => self.st.wifi_pass.push(k as char),
+                        _ => {}
                     }
                 }
                 Event::Key(0x1b) => {
@@ -1267,7 +1295,7 @@ fn page_datetime(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts:
     lay.note(c, &m);
 }
 
-fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
+fn page_network(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
     // connections the network stack has (USB tethering, Ethernet)
     let info = libquartz::net::info();
     let ifs: Vec<Vec<String>> = info.lines().filter_map(|l| l.strip_prefix("if=")).map(|v| v.split('|').map(String::from).collect::<Vec<String>>()).filter(|f| f.len() >= 9).collect();
@@ -1293,30 +1321,130 @@ fn page_network(_st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
             }
         }
     }
-    // the wireless card, honestly
-    let mut wifi = None;
-    for line in process::hw_info().lines() {
-        let Some(v) = line.strip_prefix("pci=") else { continue };
-        let f: Vec<&str> = v.split('|').collect();
-        if f.len() >= 4 && f[2].starts_with("02.80") {
-            wifi = Some(String::from(f[3]));
+    page_wifi(st, c, lay, s);
+    lay.note(c, "In the Terminal: wifi, net, ping, host and get (downloads to home/Downloads).");
+}
+
+fn page_wifi(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
+    use libquartz::net;
+    lay.heading(c, "Wi-Fi");
+    let Some((state, card, ssid, detail)) = net::wifi_state() else {
+        let r = lay.group(c, &[64])[0];
+        c.icon(Icon::Wifi, r.x + 16, r.y + 20, 24, theme::DIM);
+        c.text("No Wi-Fi card found", r.x + 52, r.y + 22, 14, false, theme::INK);
+        return;
+    };
+    let r = lay.group(c, &[68])[0];
+    let on = state == "connected";
+    c.circle(r.x + 30, r.y + 34, 17, if on { s.accent } else { theme::TRACK });
+    c.icon(Icon::Wifi, r.x + 19, r.y + 23, 22, theme::WHITE);
+    let title = match state.as_str() {
+        "connected" => ssid.clone(),
+        "connecting" => format!("Joining {ssid}..."),
+        "scanning" => String::from("Looking for networks..."),
+        "starting" => String::from("Starting Wi-Fi..."),
+        "error" => String::from("Wi-Fi problem"),
+        "off" => String::from("Wi-Fi is off"),
+        _ => String::from("Not connected"),
+    };
+    let sub = if detail.is_empty() { card.clone() } else { detail.clone() };
+    let room = r.w - 64 - 230;
+    c.text(&gui::ellipsize(&title, 14, true, room), r.x + 60, r.y + 14, 14, true, theme::INK);
+    c.text(&gui::ellipsize(&sub, 12, false, room), r.x + 60, r.y + 38, 12, false, if state == "error" { rgb(214, 64, 52) } else { theme::DIM });
+    let by = r.y + 19;
+    if on && small_button(&mut st.ui, c, r.x + r.w - 16, by, "Disconnect") {
+        net::wifi_disconnect();
+    }
+    let sx = if on { r.x + r.w - 16 - gui::text_width("Disconnect", 13, true) - 40 } else { r.x + r.w - 16 };
+    if state != "scanning" && state != "starting" && small_button(&mut st.ui, c, sx, by, "Scan") {
+        net::wifi_scan();
+    }
+
+    // password entry for the chosen network
+    if let Some(sel) = st.wifi_sel.clone() {
+        lay.heading(c, &format!("Password for {sel}"));
+        let r = lay.group(c, &[56])[0];
+        let field = Rect::new(r.x + 12, r.y + 10, r.w - 24 - 180, 36);
+        c.round(field, 9, theme::WHITE);
+        c.stroke(field, 9, s.accent);
+        let shown: String = if st.wifi_show { st.wifi_pass.clone() } else { "\u{2022}".repeat(st.wifi_pass.chars().count()) };
+        let tw = c.text(&shown, field.x + 12, field.y + 9, 14, false, theme::INK);
+        if (process::clock_ms() / 500) % 2 == 0 {
+            c.fill(Rect::new(field.x + 12 + tw + 1, field.y + 8, 2, 20), s.accent);
+        }
+        if st.wifi_pass.is_empty() {
+            c.text("Type the password, then press Enter", field.x + 16, field.y + 9, 14, false, theme::DIM);
+        }
+        let bx = r.x + r.w - 12;
+        if small_button(&mut st.ui, c, bx, r.y + 13, "Join") {
+            net::wifi_connect(&sel, &st.wifi_pass);
+            st.wifi_sel = None;
+            st.wifi_pass.clear();
+        }
+        let cx = bx - gui::text_width("Join", 13, true) - 38;
+        if small_button(&mut st.ui, c, cx, r.y + 13, if st.wifi_show { "Hide" } else { "Show" }) {
+            st.wifi_show = !st.wifi_show;
+        }
+        lay.note(c, "Esc cancels. The network is remembered and joined again after a restart.");
+    }
+
+    let nets = net::wifi_networks();
+    lay.heading(c, "Networks");
+    if nets.is_empty() {
+        let r = lay.group(c, &[52])[0];
+        let t = if state == "scanning" || state == "starting" { "Searching..." } else { "No networks found yet. Press Scan." };
+        c.text(t, r.x + 16, r.y + 17, 14, false, theme::DIM);
+        return;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let list: Vec<&net::WifiNet> = nets
+        .iter()
+        .filter(|n| {
+            if seen.contains(&n.ssid) {
+                false
+            } else {
+                seen.push(n.ssid.clone());
+                true
+            }
+        })
+        .take(20)
+        .collect();
+    let heights: Vec<i32> = list.iter().map(|_| 48).collect();
+    let rows = lay.group(c, &heights);
+    for (n, r) in list.iter().zip(rows.iter()) {
+        let r = *r;
+        let current = on && n.ssid == ssid;
+        if st.ui.hovered(r) {
+            c.round_a(Rect::new(r.x + 4, r.y + 3, r.w - 8, r.h - 6), 8, 0, 10);
+        }
+        // signal bars
+        let bars = net::wifi_bars(n.signal) as i32;
+        for k in 0..4 {
+            let h = 5 + k * 4;
+            let col = if k < bars { theme::INK } else { theme::TRACK };
+            c.round(Rect::new(r.x + 16 + k * 6, r.y + 32 - h, 4, h), 2, col);
+        }
+        c.text(&gui::ellipsize(&n.ssid, 14, current, r.w - 220), r.x + 52, r.y + 15, 14, current, theme::INK);
+        let tag = match n.security.as_str() {
+            "open" => String::from("Open"),
+            "WPA2" => String::from("Secured"),
+            "WPA3" => String::from("WPA3 (not supported yet)"),
+            _ => String::from("Not supported yet"),
+        };
+        let tag = if current { String::from("Connected") } else { tag };
+        let tw = gui::text_width(&tag, 12, false);
+        c.text(&tag, r.x + r.w - 16 - tw, r.y + 17, 12, false, if current { rgb(48, 160, 90) } else { theme::DIM });
+        if !current && st.ui.clicked(r) {
+            match n.security.as_str() {
+                "open" => net::wifi_connect(&n.ssid, ""),
+                "WPA2" => {
+                    st.wifi_sel = Some(n.ssid.clone());
+                    st.wifi_pass.clear();
+                }
+                _ => {}
+            }
         }
     }
-    lay.heading(c, "Wi-Fi and Bluetooth");
-    let r = lay.group(c, &[64])[0];
-    c.icon(Icon::Wifi, r.x + 16, r.y + 20, 24, theme::DIM);
-    // the kernel's Wi-Fi report: name|pci id|location|registers|firmware
-    let wst = libquartz::net::info().lines().find_map(|l| l.strip_prefix("wifi=").map(String::from));
-    let parts: Vec<&str> = wst.as_deref().map(|w| w.split('|').collect()).unwrap_or_default();
-    let wl = parts.first().map(|s| String::from(*s)).or(wifi).unwrap_or_else(|| String::from("Wireless card"));
-    c.text(&gui::ellipsize(&wl, 14, false, r.w - 80), r.x + 52, r.y + 13, 14, false, theme::INK);
-    let sub = match parts.get(4) {
-        Some(f) if f.starts_with("firmware") => "Card found, Intel firmware ready. Joining networks comes next; use USB tethering until then",
-        Some(_) => "Card found; its firmware file is missing. Use USB tethering for now",
-        None => "Wi-Fi driver in progress: use USB tethering from your phone (Android or iPhone)",
-    };
-    c.text(&gui::ellipsize(sub, 12, false, r.w - 70), r.x + 52, r.y + 34, 12, false, theme::DIM);
-    lay.note(c, "In the Terminal: net, ping, host and get (downloads to home/Downloads).");
 }
 
 fn page_access(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mut Vec<Act>) {

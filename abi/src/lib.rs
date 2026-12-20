@@ -95,6 +95,10 @@ pub mod nr {
     pub const TCP_CLOSE: u64 = 70;
     /// `(buf, len) -> len` - random bytes from the CPU's generator (RDRAND).
     pub const RANDOM: u64 = 71;
+    /// `(op, ptr, len, ptr2, len2)` - Wi-Fi: op 0 status text (like
+    /// NET_INFO's wifi lines) into ptr/len, 1 scan, 2 connect (ssid in
+    /// ptr/len, password in ptr2/len2), 3 disconnect, 4 driver log text.
+    pub const WIFI: u64 = 72;
     /// `(out_ptr: *mut CpuTimes) -> 0` — scheduler tick counters since boot,
     /// for CPU-usage displays. (v3)
     pub const CPU_TIMES: u64 = 18;

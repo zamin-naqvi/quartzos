@@ -211,3 +211,80 @@ pub fn http_get(url: &str, mut progress: impl FnMut(usize)) -> core::result::Res
     }
     Err(String::from("too many redirects"))
 }
+
+/// A Wi-Fi network seen in the last scan.
+#[derive(Clone)]
+pub struct WifiNet {
+    pub ssid: String,
+    pub bssid: String,
+    pub channel: u32,
+    /// dBm (negative; closer to 0 is stronger)
+    pub signal: i32,
+    /// "open", "WPA2", "WPA3" or "other"
+    pub security: String,
+}
+
+fn wifi_call(op: u64, a: &[u8], b: &[u8]) -> u64 {
+    unsafe { sys::syscall5(nr::WIFI, op, a.as_ptr() as u64, a.len() as u64, b.as_ptr() as u64, b.len() as u64) }
+}
+
+fn wifi_text(op: u64) -> String {
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let n = unsafe { sys::syscall5(nr::WIFI, op, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) };
+    let n = sys::check(n).unwrap_or(0) as usize;
+    buf.truncate(n.min(buf.len()));
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// (state, card, network, detail) - state is off, starting, error, ready,
+/// scanning, connecting or connected. `None` without a Wi-Fi card.
+pub fn wifi_state() -> Option<(String, String, String, String)> {
+    let t = wifi_text(0);
+    let l = t.lines().find_map(|l| l.strip_prefix("wifi="))?;
+    let f: Vec<&str> = l.split('|').collect();
+    let g = |i: usize| String::from(*f.get(i).unwrap_or(&""));
+    Some((g(0), g(1), g(2), g(3)))
+}
+
+pub fn wifi_networks() -> Vec<WifiNet> {
+    wifi_text(0)
+        .lines()
+        .filter_map(|l| l.strip_prefix("wifiap="))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('|').collect();
+            if f.len() < 5 {
+                return None;
+            }
+            Some(WifiNet { ssid: f[0].into(), bssid: f[1].into(), channel: f[2].parse().unwrap_or(0), signal: f[3].parse().unwrap_or(-100), security: f[4].into() })
+        })
+        .collect()
+}
+
+pub fn wifi_log() -> String {
+    wifi_text(4)
+}
+
+pub fn wifi_scan() {
+    wifi_call(1, &[], &[]);
+}
+
+/// Join a network (the password is ignored for open networks). The kernel
+/// remembers it and joins it again at the next start.
+pub fn wifi_connect(ssid: &str, password: &str) {
+    wifi_call(2, ssid.as_bytes(), password.as_bytes());
+}
+
+pub fn wifi_disconnect() {
+    wifi_call(3, &[], &[]);
+}
+
+/// Signal as 0..=4 bars.
+pub fn wifi_bars(dbm: i32) -> u32 {
+    match dbm {
+        d if d >= -55 => 4,
+        d if d >= -65 => 3,
+        d if d >= -75 => 2,
+        d if d >= -85 => 1,
+        _ => 0,
+    }
+}

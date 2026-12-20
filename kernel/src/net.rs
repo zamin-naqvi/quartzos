@@ -772,9 +772,7 @@ pub fn info() -> String {
         s.push_str(&format!("if={}|{}|{}|{}|{}|{}|{}|{}|{}\n", f.name, mac_str(&f.mac), ip_str(f.ip), ip_str(f.mask), ip_str(f.gw), ip_str(f.dns), state, f.rx_frames, f.tx_frames));
     }
     drop(st);
-    if let Some(w) = crate::wifi::status() {
-        s.push_str(&format!("wifi={w}\n"));
-    }
+    s.push_str(&crate::wifi::info_lines());
     s
 }
 
