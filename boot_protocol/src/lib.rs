@@ -12,7 +12,10 @@
 pub const BOOT_MAGIC: u64 = 0x_0053_4e4f_5752_414b; // "KARWONS\0"-ish tag
 
 /// Current protocol revision. Bump whenever the layout changes.
-pub const BOOT_PROTOCOL_REVISION: u64 = 2;
+pub const BOOT_PROTOCOL_REVISION: u64 = 3;
+
+/// [`BootInfo::boot_flags`]: running from a live USB stick (not installed).
+pub const BOOT_LIVE: u64 = 1;
 
 /// Base of the Higher Half Direct Map. Every byte of usable physical memory is
 /// mapped at `phys + HHDM_OFFSET` by the bootloader, so the kernel can reach any
@@ -117,6 +120,18 @@ pub struct BootInfo {
     /// Physical address of the SMBIOS entry point (3.0 preferred), or 0.
     /// Added in revision 2.
     pub smbios_addr: u64,
+    /// [`BOOT_LIVE`] and friends. Added in revision 3.
+    pub boot_flags: u64,
+    /// Physical address and length of the loader's own `BOOTX64.EFI` file
+    /// (read from the boot volume), so the installer can copy it to a disk.
+    pub loader_image: u64,
+    pub loader_image_len: u64,
+    /// Physical address of the UEFI runtime services table (still callable
+    /// in physical mode: the loader never calls SetVirtualAddressMap).
+    pub efi_runtime: u64,
+    /// Unique GUID of the GPT partition the loader was started from (zero
+    /// if unknown), in on-disk byte order.
+    pub boot_part_guid: [u8; 16],
 }
 
 impl BootInfo {

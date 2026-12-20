@@ -375,6 +375,19 @@ fn handle(nr: u64, a: [u64; 6]) -> Result<u64, Error> {
             Ok(0)
         }
         nr::KILL => process::kill(sched::current_pid(), a[0]).map(|_| 0),
+        nr::DISK_REPORT | nr::INSTALL_STATUS => {
+            let text = if nr == nr::DISK_REPORT { crate::install::report() } else { crate::install::status() };
+            let b = text.as_bytes();
+            let n = (a[1] as usize).min(b.len());
+            if n > 0 {
+                copy_out(a[0], &b[..n])?;
+            }
+            Ok(b.len() as u64)
+        }
+        nr::INSTALL => crate::install::start(a[0] as u32, a[1], a[2], a[3] as u32).map(|_| 0).map_err(|m| {
+            crate::serial_println!("install: refused: {m}");
+            Error::InvalidArgument
+        }),
         nr::HW_INFO => {
             let text = crate::hwinfo::report();
             let b = text.as_bytes();

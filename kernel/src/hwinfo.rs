@@ -39,9 +39,10 @@ pub fn report() -> String {
     for d in crate::ahci::disks() {
         s.push_str(&format!("disk={}|{}|{}|SATA\n", d.name, d.model, d.sectors * 512));
     }
-    for d in crate::pci::find(0x01, 0x08, 0x02) {
-        s.push_str(&format!("disk=nvme {:02x}:{:02x}.{}|NVMe SSD ({}) - no driver yet|0|NVMe\n", d.bus, d.dev, d.func, crate::pci::vendor_name(d.vendor)));
+    for d in crate::nvme::disks() {
+        s.push_str(&format!("disk={}|{}|{}|NVMe\n", d.name, d.model, d.sectors * d.block as u64));
     }
+    s.push_str(&format!("live={}\n", crate::install::live() as u8));
     // drivers
     s.push_str(&format!("audio={}\n", if crate::hda::present() { crate::hda::name() } else { String::from("none") }));
     for l in crate::hda::diag().lines() {

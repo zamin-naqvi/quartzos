@@ -119,3 +119,9 @@ name = "music"
 path = "src/bin/music.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "installer"
+path = "src/bin/installer.rs"
+test = false
+bench = false

@@ -19,7 +19,7 @@ const WALL_H: u32 = 1200;
 const FONT_SIZES: &[u32] = &[12, 13, 14, 16, 18, 22, 28, 40, 64];
 /// Clock display face (Urbanist) sizes: widgets and the lock screen.
 const CLOCK_SIZES: &[u32] = &[48, 72, 104, 150, 200];
-const CLOCK_CHARS: &str = "0123456789: APM";
+const CLOCK_CHARS: &str = "0123456789: APMQuartzOS"; // + the onboarding wordmark
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();

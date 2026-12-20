@@ -118,6 +118,30 @@ pub fn restart() -> Result<()> {
     sys::check(unsafe { sys::syscall1(nr::POWER, quartz_abi::POWER_RESTART) }).map(|_| ())
 }
 
+fn text_call(num: u64) -> alloc::string::String {
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let n = unsafe { sys::syscall2(num, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    let n = sys::check(n).unwrap_or(0) as usize;
+    buf.truncate(n.min(buf.len()));
+    alloc::string::String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Disks and partitions for the installer (`DISK_REPORT`).
+pub fn disk_report() -> alloc::string::String {
+    text_call(nr::DISK_REPORT)
+}
+
+/// Progress of a running install (`INSTALL_STATUS`).
+pub fn install_status() -> alloc::string::String {
+    text_call(nr::INSTALL_STATUS)
+}
+
+/// Start installing QuartzOS (`INSTALL`).
+pub fn install(disk: u32, first: u64, sectors: u64, flags: u32) -> Result<()> {
+    let r = unsafe { sys::syscall4(nr::INSTALL, disk as u64, first, sectors, flags as u64) };
+    sys::check(r).map(|_| ())
+}
+
 /// The kernel's hardware report (`HW_INFO`): `key=value` lines.
 pub fn hw_info() -> alloc::string::String {
     let mut buf = alloc::vec![0u8; 16 * 1024];

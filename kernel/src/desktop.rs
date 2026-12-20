@@ -53,67 +53,25 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 13;
+const NAPPS: usize = 14;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 360;
-const CC_W: i32 = 360;
-const CC_H: i32 = 410;
 const CAL_W: i32 = 316;
 const CAL_H: i32 = 410;
 
 /// A rectangle (x, y, w, h).
 type R = (i32, i32, i32, i32);
 
-/// Where everything in the Control Centre sits (drawing and clicks share it).
-struct CcLayout {
-    /// Wi-Fi, Bluetooth, Airplane Mode, Do Not Disturb, Night Light, Mute.
-    tiles: [R; 6],
-    card: R,
-    /// Slider tracks (hit boxes are the full row height).
-    bright: R,
-    vol: R,
-    mute: R,
-    settings: R,
-    lock: R,
-    restart: R,
-    power: R,
-}
-
-fn cc_layout(x: i32, y: i32) -> CcLayout {
-    let (pad, gap) = (14, 10);
-    let tw = (CC_W - pad * 2 - gap) / 2;
-    let th = 58;
-    let t = |c: i32, r: i32| (x + pad + c * (tw + gap), y + pad + r * (th + gap), tw, th);
-    let cy = y + pad + 3 * th + 2 * gap + 12;
-    let card = (x + pad, cy, CC_W - pad * 2, 124);
-    let tx = x + pad + 52;
-    let tw2 = CC_W - pad * 2 - 52 - 18;
-    let fy = cy + card.3 + 12;
-    let power = (x + CC_W - pad - 40, fy, 40, 40);
-    let restart = (power.0 - 8 - 40, fy, 40, 40);
-    let lock = (restart.0 - 8 - 40, fy, 40, 40);
-    CcLayout {
-        tiles: [t(0, 0), t(1, 0), t(0, 1), t(1, 1), t(0, 2), t(1, 2)],
-        card,
-        bright: (tx, cy + 30, tw2, 28),
-        vol: (tx, cy + 84, tw2, 28),
-        mute: (x + pad + 10, cy + 84, 30, 28),
-        settings: (x + pad, fy, lock.0 - 8 - (x + pad), 40),
-        lock,
-        restart,
-        power,
-    }
-}
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 11] = [
+const PROGRAMS: [(usize, &str); 12] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
@@ -125,6 +83,7 @@ const PROGRAMS: [(usize, &str); 11] = [
     (10, "bin/camera"),
     (11, "bin/photos"),
     (12, "bin/music"),
+    (13, "bin/installer"),
 ];
 
 /// Names of the settings in `desktop.conf`.
@@ -319,6 +278,7 @@ fn menu_icon(a: MenuAct) -> Icon {
         MenuAct::Launch(3) => Icon::Gear,
         MenuAct::Launch(4) => Icon::InfoLine,
         MenuAct::Launch(7) => Icon::NotePen,
+        MenuAct::Launch(13) => Icon::Drives,
         MenuAct::Launch(_) => Icon::Eye,
         MenuAct::Minimize(_) => Icon::Minus,
         MenuAct::Maximize(_) => Icon::CornersOut,
@@ -416,6 +376,23 @@ impl Win {
     }
 }
 
+/// Marks that the first-start welcome was finished.
+const ONBOARDED: &str = "home/.config/onboarded";
+/// The name the user gave (the shell prompt uses it too).
+const USER_NAME: &str = "home/.config/user.name";
+
+/// The first-start welcome: 0 the wordmark, 1 your name, 2 a colour,
+/// 3 all set.
+struct Onboard {
+    step: u8,
+    /// when this step began
+    t0: u64,
+    /// when the welcome began
+    start: u64,
+    name: String,
+    last_frame: u64,
+}
+
 struct Notif {
     title: String,
     body: String,
@@ -478,8 +455,8 @@ struct Shell {
     /// Preferences as last written to `home/.config/desktop.conf`.
     prefs_saved: Option<(win::Settings, bool)>,
     cc_pos: f32,
-    /// Control Centre slider being dragged: 1 brightness, 2 volume.
-    cc_drag: u8,
+    /// The Control Centre's controls (editable layout).
+    cc: crate::ctlcenter::Cc,
     /// A notification banner is on screen (to repaint when it goes).
     toast_shown: bool,
     lib_open: bool,
@@ -555,6 +532,8 @@ struct Shell {
     restores_seen: u64,
     /// Last idle-animation frame of the lock screen.
     lock_frame: u64,
+    /// First-start welcome on an installed system.
+    onboard: Option<Onboard>,
     /// Dock icon whose windows are being previewed.
     preview_app: Option<usize>,
     /// 0 built-in wallpaper, 1 the custom picture file.
@@ -606,8 +585,15 @@ pub fn run(fb: &Framebuffer, cores: usize, total_mib: u64) -> ! {
     }
     shell.load_prefs();
     shell.widgets.load();
+    shell.cc.load();
+    if !crate::install::live() && crate::memfs::read(ONBOARDED).is_none() {
+        shell.start_onboarding();
+    }
     shell.build_cursor();
     shell.notify("Welcome to QuartzOS", "your desktop is ready");
+    if crate::install::live() {
+        shell.notify_from(Some(13), "Install QuartzOS", "Put QuartzOS on this computer's disk");
+    }
     shell.notify("System", &format!("{cores} cores - {total_mib} MiB"));
 
     // Damage-driven loop: only recomposite the UI when something actually
@@ -680,6 +666,7 @@ impl Shell {
             Win::new(cx - 210, 120, 420, 420), // Camera: program only
             Win::new(cx - 210, 120, 420, 420), // Photos: program only
             Win::new(cx - 210, 120, 420, 420), // Music: program only
+            Win::new(cx - 210, 120, 420, 420), // Installer: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),
@@ -740,7 +727,7 @@ impl Shell {
             power_go: None,
             prefs_saved: None,
             cc_pos: 0.0,
-            cc_drag: 0,
+            cc: crate::ctlcenter::Cc::new(),
             toast_shown: false,
             lib_open: false,
             lib_pos: 0.0,
@@ -801,6 +788,7 @@ impl Shell {
             fx_moving: false,
             restores_seen: 0,
             lock_frame: 0,
+            onboard: None,
             preview_app: None,
             wallpaper: 0,
             last_input: 0,
@@ -1101,6 +1089,7 @@ impl Shell {
             win::S_LOCK_NOTIFS => self.lock_notifs = v != 0,
             win::S_BAR_DATE => self.bar_date = v != 0,
             win::S_LOCK_NOW => self.lock_screen(),
+            win::S_ONBOARD => self.start_onboarding(),
             win::S_EDIT_WIDGETS => {
                 self.widgets.editing = true;
                 self.cc_open = false;
@@ -1795,7 +1784,12 @@ impl Shell {
             return;
         }
         let any_open = (0..self.wins.len()).any(|i| self.wins[i].open && !self.wins[i].min);
-        let mut items = vec![
+        let mut items = Vec::new();
+        if crate::install::live() {
+            items.push((String::from("Install QuartzOS..."), Some(MenuAct::Launch(13))));
+            items.push((String::new(), None));
+        }
+        items.extend([
             (String::from("Change Wallpaper..."), Some(MenuAct::SettingsPage("appearance"))),
             (String::from("Edit Widgets"), Some(MenuAct::EditWidgets)),
             (String::from("Display Settings..."), Some(MenuAct::SettingsPage("display"))),
@@ -1805,7 +1799,7 @@ impl Shell {
             (String::from("Open Terminal"), Some(MenuAct::Launch(0))),
             (String::from("Task Manager"), Some(MenuAct::Launch(2))),
             (String::new(), None),
-        ];
+        ]);
         if any_open {
             items.push((String::from("Show Desktop"), Some(MenuAct::ShowDesktop)));
         }
@@ -1931,6 +1925,7 @@ impl Shell {
             self.restores_seen = rs;
             self.load_prefs();
             self.widgets.load();
+            self.cc.load();
             self.dirty = true;
         }
         if self.blur_due.is_some_and(|t| now >= t) {
@@ -2004,6 +1999,10 @@ impl Shell {
             self.cursor_force = true;
         }
 
+        if self.onboard.is_some() {
+            self.onboard_update(now, click);
+            return;
+        }
         if self.locked {
             let key = kbd::pop_char().is_some();
             while kbd::pop_char().is_some() {}
@@ -2221,13 +2220,19 @@ impl Shell {
             }
         }
 
-        // Control Centre slider drag
-        if self.cc_drag != 0 {
+        // Control Centre: sliders, moving and resizing controls
+        if self.cc.dragging() {
             if down && self.cc_open {
-                self.cc_drag_to(mx);
+                let (cx, cy) = self.cc_origin();
+                let (clock, date) = (self.clock.clone(), self.date.clone());
+                let ctx = self.cc_ctx(&clock, &date);
+                if let Some(a) = self.cc.drag_to(mx - cx, my - cy, &ctx) {
+                    self.cc_act(a);
+                }
             } else {
-                self.cc_drag = 0;
+                self.cc.release();
             }
+            self.dirty = true;
         }
         // notification banner: slide in, then repaint once when it goes
         let tv = self.toast_visible(now);
@@ -2346,9 +2351,7 @@ impl Shell {
         let on = |r: R| inside(self.mx, self.my, r.0, r.1, r.2, r.3);
         if self.cc_open {
             let (cx, cy) = self.cc_origin();
-            let l = cc_layout(cx, cy);
-            let rs = [l.tiles[0], l.tiles[1], l.tiles[2], l.tiles[3], l.tiles[4], l.tiles[5], l.mute, l.settings, l.lock, l.restart, l.power];
-            s = s.wrapping_mul(131) ^ (0xD000 + rs.iter().position(|&r| on(r)).map_or(99, |k| k as u64));
+            s = s.wrapping_mul(131) ^ (0xD000 + self.cc.hover_key(self.mx - cx, self.my - cy));
         }
         if self.cal_open {
             let (_, prev, next, open) = self.cal_layout();
@@ -2374,6 +2377,10 @@ impl Shell {
             let k = cards.iter().position(|(_, r)| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(9, |k| k as u64);
             let b = cards.iter().flat_map(|(_, r)| preview_buttons(*r)).position(|r| inside(self.mx, self.my, r.0, r.1, r.2, r.3)).map_or(31, |k| k as u64);
             s = s.wrapping_mul(131) ^ (0xF000 + k + self.preview_app.unwrap_or(0) as u64 * 16) ^ (b << 24);
+        }
+        if crate::install::live() {
+            let c = self.install_card();
+            s = s.wrapping_mul(131) ^ (0x4000 + inside(self.mx, self.my, c.0, c.1, c.2, c.3) as u64);
         }
         if self.widgets.editing {
             let (tiles, done, _) = self.widgets.gallery_layout(self.w, self.dock_top());
@@ -2458,6 +2465,10 @@ impl Shell {
                 *cur = t;
             }
             moving |= *cur != t;
+        }
+        let kc = ease_keep(dt, 0.6);
+        if (self.cc_open || self.cc_pos > 0.0) && self.cc.tick(kc, anim) {
+            moving = true;
         }
         self.fx_moving = moving;
     }
@@ -2626,11 +2637,16 @@ impl Shell {
 
         if self.cc_open {
             let (cx, cy) = self.cc_origin();
-            if inside(mx, my, cx, cy, CC_W, CC_H) {
+            let (cw, ch) = self.cc.size();
+            if inside(mx, my, cx, cy, cw, ch) {
                 self.cc_click(cx, cy, mx, my);
                 return;
             }
             self.cc_open = false;
+            if self.cc.editing {
+                self.cc.editing = false;
+                self.cc.release();
+            }
             return;
         }
 
@@ -2845,6 +2861,13 @@ impl Shell {
                 self.open_app(app, Some((ix, iy, s, s)));
             }
             return;
+        }
+        if crate::install::live() {
+            let c = self.install_card();
+            if inside(mx, my, c.0, c.1, c.2, c.3) {
+                self.launch(13, Some(c));
+                return;
+            }
         }
         // a widget: open its app (in edit mode: pick it up)
         if let Some(i) = self.widgets.hit(mx, my) {
@@ -3071,82 +3094,76 @@ impl Shell {
 
     /// Top-left of the Control Centre panel (it slides in from the right).
     fn cc_origin(&self) -> (i32, i32) {
-        let full = self.w - CC_W - 12;
-        (full + ((1.0 - self.cc_pos) * (CC_W + 24) as f32) as i32, top() - 2)
+        let (cw, _) = self.cc.size();
+        (self.w - cw - 12 + ((1.0 - self.cc_pos) * (cw + 24) as f32) as i32, top() - 2)
+    }
+
+    fn cc_ctx<'a>(&self, clock: &'a str, date: &'a str) -> crate::ctlcenter::Ctx<'a> {
+        let (wifi, bt) = self.net_status();
+        let now = apic::now_ms();
+        crate::ctlcenter::Ctx {
+            accent: self.accent,
+            wifi,
+            bt,
+            airplane: self.airplane,
+            dnd: self.dnd,
+            night: self.night,
+            mute: self.mute,
+            bright: self.brightness_frac(),
+            vol: self.volume,
+            armed: self.power_arm.filter(|&(_, t)| now.wrapping_sub(t) < 4000).map(|(a, _)| a),
+            clock,
+            date,
+            now,
+        }
     }
 
     fn cc_click(&mut self, cx: i32, cy: i32, mx: i32, my: i32) {
-        let l = cc_layout(cx, cy);
-        let hit = |r: R| inside(mx, my, r.0, r.1, r.2, r.3);
-        for (i, t) in l.tiles.iter().enumerate() {
-            if hit(*t) {
-                match i {
-                    0 => self.notify("Wi-Fi", "QuartzOS has no driver for this wireless card yet"),
-                    1 => self.notify("Bluetooth", "QuartzOS has no Bluetooth driver yet"),
-                    2 => self.airplane = !self.airplane,
-                    3 => self.dnd = !self.dnd,
-                    4 => self.night = !self.night,
-                    _ => self.mute = !self.mute,
+        let (clock, date) = (self.clock.clone(), self.date.clone());
+        let ctx = self.cc_ctx(&clock, &date);
+        if let Some(a) = self.cc.press(mx - cx, my - cy, &ctx) {
+            self.cc_act(a);
+        }
+    }
+
+    /// Do what a Control Centre control asks for.
+    fn cc_act(&mut self, a: crate::ctlcenter::Act) {
+        use crate::ctlcenter::Act;
+        match a {
+            Act::Wifi => self.notify("Wi-Fi", "QuartzOS has no driver for this wireless card yet"),
+            Act::Bluetooth => self.notify("Bluetooth", "QuartzOS has no Bluetooth driver yet"),
+            Act::Airplane => self.airplane = !self.airplane,
+            Act::Dnd => self.dnd = !self.dnd,
+            Act::Night => self.night = !self.night,
+            Act::Mute => self.mute = !self.mute,
+            Act::Bright(f) => self.brightness = f * 0.7 + 0.3,
+            Act::Vol(f) => {
+                self.volume = f;
+                if f > 0.0 {
+                    self.mute = false;
                 }
-                return;
             }
-        }
-        if hit(l.lock) {
-            self.cc_open = false;
-            self.apply_setting(win::S_LOCK_NOW, 1);
-            return;
-        }
-        if hit(l.mute) {
-            self.mute = !self.mute;
-            return;
-        }
-        if hit(l.bright) {
-            self.cc_drag = 1;
-            self.cc_drag_to(mx);
-            return;
-        }
-        if hit(l.vol) {
-            self.cc_drag = 2;
-            self.cc_drag_to(mx);
-            return;
-        }
-        if hit(l.settings) && self.power_arm.is_none() {
-            self.cc_open = false;
-            self.launch(3, None);
-            return;
-        }
-        // power: press once to arm, again to confirm
-        for (r, action) in [(l.restart, 2u8), (l.power, 1u8)] {
-            if hit(r) {
+            Act::Lock => {
+                self.cc_open = false;
+                self.apply_setting(win::S_LOCK_NOW, 1);
+            }
+            Act::Restart | Act::Power => {
+                // press once to arm, again to confirm
+                let action = if a == Act::Restart { 2u8 } else { 1u8 };
                 let now = apic::now_ms();
                 match self.power_arm {
-                    Some((a, t)) if a == action && now.wrapping_sub(t) < 4000 => {
+                    Some((x, t)) if x == action && now.wrapping_sub(t) < 4000 => {
                         self.power_arm = None;
                         self.power_go = Some((action, now));
                         self.cc_open = false;
                     }
                     _ => self.power_arm = Some((action, now)),
                 }
-                return;
             }
-        }
-    }
-
-    /// Move the Control Centre slider being dragged to pointer x `mx`.
-    fn cc_drag_to(&mut self, mx: i32) {
-        let (cx, cy) = self.cc_origin();
-        let l = cc_layout(cx, cy);
-        let r = if self.cc_drag == 1 { l.bright } else { l.vol };
-        let f = ((mx - r.0) as f32 / r.2.max(1) as f32).clamp(0.0, 1.0);
-        match self.cc_drag {
-            1 => self.brightness = f * 0.7 + 0.3,
-            2 => {
-                self.volume = f;
-                if f > 0.0 {
-                    self.mute = false;
-                }
+            Act::Launch(app) => {
+                self.cc_open = false;
+                self.launch_or_focus(app);
             }
-            _ => {}
         }
         self.dirty = true;
     }
@@ -3164,6 +3181,287 @@ impl Shell {
         self.glass(cv, x, y, w, h, r, (244, 245, 248), 200);
         cv.stroke_round(x, y, w, h, r, (0, 0, 0), 34, 1.0);
         cv.stroke_round(x + 1, y + 1, w - 2, h - 2, r - 1, WHITE, 120, 1.0);
+    }
+
+    fn start_onboarding(&mut self) {
+        let now = apic::now_ms();
+        let name = crate::memfs::read(USER_NAME).map(|b| String::from(String::from_utf8_lossy(&b).trim())).unwrap_or_default();
+        self.onboard = Some(Onboard { step: 0, t0: now, start: now, name, last_frame: 0 });
+        self.locked = true;
+        self.cc_open = false;
+        self.notif_open = false;
+        self.menu = None;
+        self.dirty = true;
+    }
+
+    /// The welcome's buttons: (primary, back).
+    fn onboard_buttons(&self) -> (R, R) {
+        let (cw, ch) = (520, 360);
+        let (cx, cy) = ((self.w - cw) / 2, (self.h - ch) / 2 + 30);
+        if self.onboard.as_ref().is_some_and(|o| o.step == 0) {
+            let bw = 200;
+            ((self.w / 2 - bw / 2, self.h * 72 / 100, bw, 48), (0, 0, 0, 0))
+        } else {
+            ((cx + cw - 32 - 160, cy + ch - 32 - 44, 160, 44), (cx + 32, cy + ch - 32 - 44, 100, 44))
+        }
+    }
+
+    fn onboard_swatches(&self) -> Vec<(Rgb, R)> {
+        let (cw, ch) = (520, 360);
+        let (cx, cy) = ((self.w - cw) / 2, (self.h - ch) / 2 + 30);
+        let cols: [Rgb; 8] = [(10, 132, 255), (94, 92, 230), (175, 82, 222), (255, 55, 95), (255, 69, 58), (255, 149, 10), (48, 199, 136), (90, 96, 104)];
+        cols.iter().enumerate().map(|(k, &c)| (c, (cx + 44 + k as i32 * 56, cy + 150, 40, 40))).collect()
+    }
+
+    fn onboard_next(&mut self, now: u64) {
+        let Some(o) = self.onboard.as_mut() else { return };
+        if o.step >= 3 {
+            // done: remember, and lift into the desktop
+            let name = o.name.clone();
+            self.onboard = None;
+            let _ = crate::memfs::mkdir("home/.config");
+            let _ = crate::memfs::write(ONBOARDED, b"1\n", false);
+            if !name.is_empty() {
+                let _ = crate::memfs::write(USER_NAME, name.as_bytes(), false);
+            }
+            self.locked = false;
+            self.lock_anim = self.animations.then_some((false, now));
+            self.last_input = now;
+        } else {
+            o.step += 1;
+            o.t0 = now;
+        }
+        self.dirty = true;
+    }
+
+    fn onboard_update(&mut self, now: u64, click: bool) {
+        // ~60 frames a second while it plays
+        if let Some(o) = self.onboard.as_mut() {
+            if now.wrapping_sub(o.last_frame) >= 16 {
+                o.last_frame = now;
+                self.dirty = true;
+            }
+        }
+        while let Some(c) = kbd::pop_char() {
+            let Some(o) = self.onboard.as_mut() else { break };
+            match c {
+                b'\n' | b'\r' => {
+                    if o.step != 0 || now.wrapping_sub(o.start) > 2400 {
+                        self.onboard_next(now);
+                    }
+                }
+                0x08 if o.step == 1 => {
+                    o.name.pop();
+                }
+                0x1b if o.step > 0 => {
+                    o.step -= 1;
+                    o.t0 = now;
+                }
+                c if o.step == 1 && (0x20..0x7f).contains(&c) && o.name.len() < 24 => o.name.push(c as char),
+                _ => {}
+            }
+            self.dirty = true;
+        }
+        if !click {
+            return;
+        }
+        let (mx, my) = (self.mx, self.my);
+        let (next, back) = self.onboard_buttons();
+        let step = self.onboard.as_ref().map_or(0, |o| o.step);
+        if inside(mx, my, next.0, next.1, next.2, next.3) {
+            self.onboard_next(now);
+        } else if step > 0 && inside(mx, my, back.0, back.1, back.2, back.3) {
+            if let Some(o) = self.onboard.as_mut() {
+                o.step -= 1;
+                o.t0 = now;
+            }
+        } else if step == 2 {
+            if let Some(&(c, _)) = self.onboard_swatches().iter().find(|(_, r)| inside(mx, my, r.0, r.1, r.2, r.3)) {
+                let v = (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32;
+                self.apply_setting(win::S_ACCENT, v);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// "QuartzOS", one letter at a time: each drops in, stretched while it
+    /// falls, lands with a jelly squash and wobbles still.
+    fn draw_wordmark(&self, cv: &mut Canvas, t: f32, cy: i32, size: i32, alpha: u8) {
+        let word = "QuartzOS";
+        let total = font::measure_clock(word, size, false);
+        let top = font::clock_digit_top(size, false);
+        let mut pen = (self.w - total) / 2;
+        let y = cy - top;
+        for (i, ch) in word.chars().enumerate() {
+            let d = 0.25 + i as f32 * 0.16; // when this letter starts falling (s)
+            let fall = 0.46;
+            let u = t - d;
+            let adv = font::measure_clock(ch.encode_utf8(&mut [0; 4]), size, false);
+            if u > 0.0 {
+                let (dy, sx, sy) = if u < fall {
+                    let p = u / fall;
+                    let h = (cy + size) as f32;
+                    (-(1.0 - p * p) * h, 1.0 - 0.14 * p, 1.0 + 0.3 * p)
+                } else {
+                    // landed: a damped wobble around 1
+                    let v = u - fall;
+                    let env = decay(v * 5.0);
+                    let wob = 0.34 * env * cos(v * TAU * 3.0);
+                    (0.0, 1.0 + wob * 0.75, 1.0 - wob)
+                };
+                let col = if i >= 6 { self.accent } else { WHITE };
+                font::draw_clock_char_scaled(cv, ch, pen, y + dy as i32, size, false, sx, sy, col, alpha);
+            }
+            pen += adv;
+        }
+    }
+
+    fn draw_onboarding(&self, cv: &mut Canvas, now: u64) {
+        let Some(o) = &self.onboard else { return };
+        let (w, h) = (self.w, self.h);
+        cv.blit_cached(if self.lock_bg.is_empty() { &self.blur } else { &self.lock_bg });
+        cv.fill_rect_blend(0, 0, w as usize, h as usize, (6, 8, 14), 120);
+        let st = now.wrapping_sub(o.t0) as f32 / 1000.0;
+        let ease = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            1.0 - (1.0 - v) * (1.0 - v) * (1.0 - v)
+        };
+        if o.step == 0 {
+            let t = now.wrapping_sub(o.start) as f32 / 1000.0;
+            let size = if h >= 1000 { 200 } else { 150 };
+            self.draw_wordmark(cv, t, h * 42 / 100, size, 255);
+            let a = (ease((t - 1.9) / 0.6) * 255.0) as u8;
+            if a > 0 {
+                let sub = "Welcome to your new computer";
+                let sw = font::measure(sub, F_BIG, false);
+                font::draw(cv, sub, (w - sw) / 2, h * 42 / 100 + size / 2 + 10, (230, 232, 240), F_BIG, false);
+            }
+            let b = ease((t - 2.4) / 0.5);
+            if b > 0.0 {
+                let (r, _) = self.onboard_buttons();
+                let lift = ((1.0 - b) * 16.0) as i32;
+                let hov = inside(self.mx, self.my, r.0, r.1, r.2, r.3);
+                cv.fill_round(r.0, r.1 + lift, r.2, r.3, r.3 / 2, WHITE, (b * if hov { 255.0 } else { 235.0 }) as u8);
+                font::draw_centered(cv, "Get started", r.0, r.1 + lift + 15, r.2, INK, F_HEAD, true);
+            }
+            return;
+        }
+        // the card slides in from the right as each step begins
+        let p = ease(st / 0.45);
+        let (cw, ch) = (520, 360);
+        let cx = (w - cw) / 2 + ((1.0 - p) * 60.0) as i32;
+        let cy = (h - ch) / 2 + 30;
+        // the wordmark stays, smaller, above the card
+        let small = 72;
+        let top = font::clock_digit_top(small, false);
+        let ww = font::measure_clock("QuartzOS", small, false);
+        font::draw_clock(cv, "Quartz", (w - ww) / 2, cy - 104 - top, WHITE, small, false);
+        let qw = font::measure_clock("Quartz", small, false);
+        font::draw_clock(cv, "OS", (w - ww) / 2 + qw, cy - 104 - top, self.accent, small, false);
+        soft_shadow(cv, cx, cy, cw, ch, 26);
+        self.glass(cv, cx, cy, cw, ch, 26, (248, 248, 251), 236);
+        cv.stroke_round(cx, cy, cw, ch, 26, WHITE, 150, 1.0);
+        // step dots
+        for k in 0..3 {
+            let on = k + 1 == o.step as i32;
+            cv.fill_round(cx + 32 + k * 18, cy + 30, if on { 22 } else { 8 }, 8, 4, if on { self.accent } else { (200, 202, 210) }, 255);
+        }
+        let (title, sub) = match o.step {
+            1 => ("What should we call you?", "Your name appears in the Terminal and on this computer."),
+            2 => ("Pick a colour", "Buttons, highlights and the pointer use it. Change it any time in Settings."),
+            _ => ("You're all set", "Right-click the desktop for wallpapers and widgets; Win key opens your apps."),
+        };
+        let title = if o.step == 3 && !o.name.is_empty() { format!("You're all set, {}", o.name) } else { String::from(title) };
+        font::draw(cv, &title, cx + 32, cy + 58, INK, F_BIG + 4, true);
+        font::draw(cv, &ellipsize(sub, F_MENU, false, cw - 64), cx + 32, cy + 98, SUBINK, F_MENU, false);
+        match o.step {
+            1 => {
+                let r = (cx + 32, cy + 150, cw - 64, 48);
+                cv.fill_round(r.0, r.1, r.2, r.3, 12, WHITE, 255);
+                cv.stroke_round(r.0, r.1, r.2, r.3, 12, self.accent, 255, 2.0);
+                let shown = if o.name.is_empty() { "Your name" } else { o.name.as_str() };
+                let end = font::draw(cv, shown, r.0 + 16, r.1 + 14, if o.name.is_empty() { DIM } else { INK }, F_HEAD, false);
+                if (now / 500) % 2 == 0 {
+                    let x = if o.name.is_empty() { r.0 + 16 } else { end + 1 };
+                    cv.fill_rect(x as usize, (r.1 + 12) as usize, 2, 24, self.accent);
+                }
+            }
+            2 => {
+                for (k, (c, r)) in self.onboard_swatches().iter().enumerate() {
+                    // the swatches pop in one after another
+                    let a = ease((st - 0.1 - k as f32 * 0.05) / 0.3);
+                    let s = (r.2 as f32 * (0.6 + 0.4 * a)) as i32;
+                    let (mx, my) = (r.0 + r.2 / 2, r.1 + r.3 / 2);
+                    if *c == self.accent {
+                        cv.fill_round(mx - s / 2 - 5, my - s / 2 - 5, s + 10, s + 10, (s + 10) / 2, *c, (a * 255.0) as u8);
+                        cv.fill_round(mx - s / 2 - 2, my - s / 2 - 2, s + 4, s + 4, (s + 4) / 2, WHITE, (a * 255.0) as u8);
+                    }
+                    cv.fill_round(mx - s / 2, my - s / 2, s, s, s / 2, *c, (a * 255.0) as u8);
+                }
+            }
+            _ => {
+                // a little celebration: the wordmark drops in again inside the card
+                self.draw_wordmark_in(cv, st, cx, cy + 150, cw);
+            }
+        }
+        let (next, back) = self.onboard_buttons();
+        let label = match o.step {
+            3 => "Start",
+            _ => "Continue",
+        };
+        let hov = inside(self.mx, self.my, next.0, next.1, next.2, next.3);
+        cv.fill_round(next.0, next.1, next.2, next.3, 14, self.accent, if hov { 230 } else { 255 });
+        font::draw_centered(cv, label, next.0, next.1 + 13, next.2, WHITE, F_MENU, true);
+        let hb = inside(self.mx, self.my, back.0, back.1, back.2, back.3);
+        cv.fill_round(back.0, back.1, back.2, back.3, 14, (0, 0, 0), if hb { 26 } else { 12 });
+        font::draw_centered(cv, "Back", back.0, back.1 + 13, back.2, INK, F_MENU, true);
+    }
+
+    /// The wordmark's letter drop, small, inside the last card.
+    fn draw_wordmark_in(&self, cv: &mut Canvas, t: f32, cx: i32, y: i32, cw: i32) {
+        let size = 72;
+        let total = font::measure_clock("QuartzOS", size, false);
+        let top = font::clock_digit_top(size, false);
+        let mut pen = cx + (cw - total) / 2;
+        for (i, ch) in "QuartzOS".chars().enumerate() {
+            let u = t - 0.15 - i as f32 * 0.07;
+            let adv = font::measure_clock(ch.encode_utf8(&mut [0; 4]), size, false);
+            if u > 0.0 {
+                let (dy, sx, sy) = if u < 0.3 {
+                    let p = u / 0.3;
+                    (-(1.0 - p * p) * 70.0, 1.0, 1.0 + 0.2 * p)
+                } else {
+                    let v = u - 0.3;
+                    let env = (1.0 - v / 0.7).max(0.0);
+                    let wob = 0.3 * env * env * cos(v * TAU * 3.0);
+                    (0.0, 1.0 + wob * 0.7, 1.0 - wob)
+                };
+                let col = if i >= 6 { self.accent } else { INK };
+                let a = ((u / 0.15).min(1.0) * 255.0) as u8;
+                font::draw_clock_char_scaled(cv, ch, pen, y - top + dy as i32, size, false, sx, sy, col, a);
+            }
+            pen += adv;
+        }
+    }
+
+    /// The "Install QuartzOS" card in the corner of a live session.
+    fn install_card(&self) -> R {
+        let (x, y, _, h) = self.work_area();
+        (x + 12, y + h - 84, 312, 70)
+    }
+
+    fn draw_install_card(&self, cv: &mut Canvas) {
+        let (x, y, w, h) = self.install_card();
+        let hov = inside(self.mx, self.my, x, y, w, h) && self.top_at(self.mx, self.my).is_none();
+        soft_shadow(cv, x, y, w, h, 18);
+        self.glass(cv, x, y, w, h, 18, FROST, if hov { 238 } else { 214 });
+        cv.stroke_round(x, y, w, h, 18, (0, 0, 0), 30, 1.0);
+        cv.stroke_round(x + 1, y + 1, w - 2, h - 2, 17, WHITE, 130, 1.0);
+        self.draw_app_tile(cv, 13, x + 14, y + 13, 44);
+        font::draw(cv, "Install QuartzOS", x + 72, y + 16, INK, F_MENU, true);
+        font::draw(cv, "Running from the USB stick", x + 72, y + 38, SUBINK, F_SMALL, false);
+        let ax = x + w - 34 + if hov { 3 } else { 0 };
+        icon::draw(cv, Icon::CaretRight, ax, y + 23, 22, if hov { self.accent } else { DIM });
     }
 
     /// The calendar panel under the clock: (panel, previous month, next
@@ -3309,6 +3607,11 @@ impl Shell {
                 cover = (1.0 - lift / self.h as f32).clamp(0.0, 1.0);
             }
         }
+        if self.onboard.is_some() {
+            self.draw_onboarding(cv, now);
+            self.dim_brightness(cv);
+            return;
+        }
         if self.locked && cover >= 0.999 {
             self.draw_lock(cv, 0);
             self.dim_brightness(cv);
@@ -3317,6 +3620,9 @@ impl Shell {
 
         cv.pump_cursor();
         self.widgets.draw(cv, &self.blur, self.accent, now, self.mx, self.my);
+        if crate::install::live() {
+            self.draw_install_card(cv);
+        }
         cv.pump_cursor();
         for &app in &self.z {
             self.draw_window(cv, app, self.z.last() == Some(&app), now);
@@ -3619,94 +3925,10 @@ impl Shell {
 
     fn draw_cc(&self, cv: &mut Canvas) {
         let (x, y) = self.cc_origin();
-        self.panel(cv, x, y, CC_W, CC_H, 18);
-        let l = cc_layout(x, y);
-        let hov = |r: R| inside(self.mx, self.my, r.0, r.1, r.2, r.3);
-
-        // quick toggles; Wi-Fi and Bluetooth say plainly that there is no driver
-        let (wifi, bt) = self.net_status();
-        let tiles: [(&str, Icon, Option<bool>, &str); 6] = [
-            ("Wi-Fi", if wifi { Icon::Wifi } else { Icon::WifiSlash }, None, if wifi { "Connected" } else { "No driver yet" }),
-            ("Bluetooth", if bt { Icon::Bluetooth } else { Icon::BluetoothSlash }, None, if bt { "On" } else { "No driver yet" }),
-            ("Airplane Mode", Icon::Airplane, Some(self.airplane), ""),
-            ("Do Not Disturb", if self.dnd { Icon::BellSlash } else { Icon::Bell }, Some(self.dnd), ""),
-            ("Night Light", Icon::MoonStars, Some(self.night), ""),
-            ("Mute", if self.mute { Icon::SpeakerSlash } else { Icon::Speaker }, Some(self.mute), ""),
-        ];
-        for (i, (label, ic, state, note)) in tiles.iter().enumerate() {
-            let (tx, ty, tw, th) = l.tiles[i];
-            let on = state.unwrap_or(false);
-            let off_line = state.is_none();
-            if on {
-                cv.fill_round(tx, ty, tw, th, 14, self.accent, 255);
-            } else {
-                cv.fill_round(tx, ty, tw, th, 14, WHITE, if hov(l.tiles[i]) { 235 } else { 175 });
-                cv.stroke_round(tx, ty, tw, th, 14, (0, 0, 0), 20, 1.0);
-            }
-            let (dx, dy) = (tx + 10, ty + (th - 34) / 2);
-            cv.fill_round(dx, dy, 34, 34, 17, if on { WHITE } else { (0, 0, 0) }, if on { 60 } else { 14 });
-            icon::draw(cv, *ic, dx + 6, dy + 6, 22, if on { WHITE } else if off_line { DIM } else { INK });
-            let lw = tw - 56;
-            let fg = if on { WHITE } else if off_line { SUBINK } else { INK };
-            font::draw(cv, &ellipsize(label, F_SMALL, true, lw), tx + 52, ty + 12, fg, F_SMALL, true);
-            let sub = if !note.is_empty() {
-                *note
-            } else if on {
-                "On"
-            } else {
-                "Off"
-            };
-            font::draw(cv, &ellipsize(sub, 12, false, lw), tx + 52, ty + 31, if on { (226, 236, 255) } else { DIM }, 12, false);
-        }
-
-        // display and sound
-        let (kx, ky, kw, kh) = l.card;
-        cv.fill_round(kx, ky, kw, kh, 14, WHITE, 175);
-        cv.stroke_round(kx, ky, kw, kh, 14, (0, 0, 0), 20, 1.0);
-        let pct = |f: f32| format!("{}%", (f.clamp(0.0, 1.0) * 100.0 + 0.5) as i32);
-        let bf = self.brightness_frac();
-        font::draw(cv, "Display", l.bright.0, ky + 12, INK, F_SMALL, true);
-        let p = pct(bf);
-        font::draw(cv, &p, l.bright.0 + l.bright.2 - font::measure(&p, F_SMALL, false), ky + 12, DIM, F_SMALL, false);
-        icon::draw(cv, Icon::Sun, kx + 14, l.bright.1 + 2, 24, SUBINK);
-        self.slider(cv, l.bright, bf, true);
-
-        font::draw(cv, "Sound", l.vol.0, ky + 66, INK, F_SMALL, true);
-        let p = if self.mute { "Muted".to_string() } else { pct(self.volume) };
-        font::draw(cv, &p, l.vol.0 + l.vol.2 - font::measure(&p, F_SMALL, false), ky + 66, DIM, F_SMALL, false);
-        if hov(l.mute) {
-            cv.fill_round(l.mute.0, l.mute.1, l.mute.2, l.mute.3, 8, (0, 0, 0), 16);
-        }
-        let sic = if self.mute { Icon::SpeakerSlash } else { Icon::Speaker };
-        icon::draw(cv, sic, kx + 14, l.vol.1 + 2, 24, SUBINK);
-        self.slider(cv, l.vol, self.volume, !self.mute);
-
-        // footer: Settings, then Lock, Restart and Shut Down
-        let now = apic::now_ms();
-        let armed = self.power_arm.filter(|&(_, t)| now.wrapping_sub(t) < 4000).map(|(a, _)| a);
-        match armed {
-            Some(a) => {
-                let msg = if a == 2 { "Click again to restart" } else { "Click again to shut down" };
-                font::draw(cv, &ellipsize(msg, F_SMALL, true, l.settings.2), l.settings.0 + 4, l.settings.1 + 12, (210, 58, 50), F_SMALL, true);
-            }
-            None => {
-                let (sx, sy, sw, sh) = l.settings;
-                cv.fill_round(sx, sy, sw, sh, 12, WHITE, if hov(l.settings) { 235 } else { 175 });
-                cv.stroke_round(sx, sy, sw, sh, 12, (0, 0, 0), 20, 1.0);
-                icon::draw(cv, Icon::Gear, sx + 12, sy + 11, 18, SUBINK);
-                font::draw(cv, "Settings", sx + 38, sy + 12, INK, F_SMALL, true);
-            }
-        }
-        for (r, action, ic) in [(l.lock, 0u8, Icon::LockLine), (l.restart, 2u8, Icon::Restart), (l.power, 1u8, Icon::Power)] {
-            let on = action != 0 && armed == Some(action);
-            if on {
-                cv.fill_round(r.0, r.1, r.2, r.3, 12, (226, 64, 56), 255);
-            } else {
-                cv.fill_round(r.0, r.1, r.2, r.3, 12, WHITE, if hov(r) { 235 } else { 175 });
-                cv.stroke_round(r.0, r.1, r.2, r.3, 12, (0, 0, 0), 20, 1.0);
-            }
-            icon::draw(cv, ic, r.0 + 10, r.1 + 10, 20, if on { WHITE } else { SUBINK });
-        }
+        let (w, h) = self.cc.size();
+        self.panel(cv, x, y, w, h, 24);
+        let ctx = self.cc_ctx(&self.clock, &self.date);
+        self.cc.draw(cv, x, y, &ctx, self.mx, self.my);
     }
 
     fn brightness_frac(&self) -> f32 {
@@ -4562,6 +4784,13 @@ impl Shell {
         (0..self.wins.len()).filter(|&i| self.wins[i].open && !self.wins[i].closing && (i < NAPPS || self.ext[i].is_some())).collect()
     }
     fn draw_app_tile(&self, cv: &mut Canvas, app: usize, x: i32, y: i32, s: i32) {
+        if app == 13 {
+            // the installer: the crystal on a dark tile
+            cv.fill_round(x, y, s, s, s * 23 / 100, (30, 32, 42), 255);
+            cv.fill_round(x, y, s, s / 2, s * 23 / 100, (255, 255, 255), 14);
+            draw_mark(cv, x + s / 5, y + s / 5, s * 3 / 5, WHITE, 255);
+            return;
+        }
         let (w, h, rgba) = match app_icon(app) {
             Some(fi) => assets::APP_ICONS[fi],
             None => (assets::LOGO_W, assets::LOGO_H, assets::LOGO_RGBA),
@@ -4781,6 +5010,20 @@ fn ease_keep(dt: u64, keep16: f32) -> f32 {
     }
     keep *= 1.0 - (1.0 - keep16) * (steps - whole as f32);
     (1.0 - keep).clamp(0.02, 0.97)
+}
+
+/// e^-x for x >= 0 (no libm in the kernel).
+fn decay(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let mut e = 1.0f32;
+    let mut k = x;
+    while k > 1.0 {
+        e *= 0.367_879_4;
+        k -= 1.0;
+    }
+    e / (1.0 + k + k * k / 2.0 + k * k * k / 6.0 + k * k * k * k / 24.0)
 }
 
 /// Cube root (Newton's method; no libm in the kernel).

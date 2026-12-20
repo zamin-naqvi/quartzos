@@ -59,6 +59,11 @@ mod text;
 mod touch;
 mod usbhid;
 mod usbstore;
+mod blk;
+mod ctlcenter;
+mod efirt;
+mod install;
+mod nvme;
 mod uvc;
 mod vmm;
 mod widgets;
@@ -226,7 +231,12 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     // Phase 8 (first part): PCI, SATA disks, and home/ kept on a data disk.
     let npci = pci::init();
     let ndisks = ahci::init();
-    serial_println!("pci : {npci} functions; {ndisks} SATA disk(s)");
+    let nnvme = nvme::init();
+    if boot_info.revision >= 3 {
+        install::init(boot_info.boot_flags, boot_info.loader_image, boot_info.loader_image_len, boot_info.boot_part_guid);
+        efirt::init(boot_info.efi_runtime);
+    }
+    serial_println!("pci : {npci} functions; {ndisks} SATA disk(s), {nnvme} NVMe disk(s)");
     smbios::init(boot_info.smbios_addr, boot_info.hhdm_offset);
     homestore::init();
     hda::init();

@@ -1,0 +1,7 @@
+{wait:6}
+{enter}
+{wait:3}
+{shot:k-card}
+{click:150,650}
+{wait:10}
+{shot:k-app}

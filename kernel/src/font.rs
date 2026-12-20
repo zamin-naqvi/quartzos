@@ -178,6 +178,49 @@ pub fn clock_digit_height(size: i32, light: bool) -> i32 {
     f.glyph('0').map_or(size, |g| g.h as i32)
 }
 
+/// One clock-face character drawn squashed or stretched about the middle
+/// of its baseline: `sx`, `sy` scale it (1.0 = normal), `alpha` fades it.
+/// (`x`, `y`) is the pen position and top, as for [`draw_clock`]. Returns
+/// the unscaled advance.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clock_char_scaled(cv: &mut Canvas, ch: char, x: i32, y: i32, size: i32, light: bool, sx: f32, sy: f32, color: Rgb, alpha: u8) -> i32 {
+    let f = clock_face(size, light);
+    let Some(g) = f.glyph(ch) else { return 0 };
+    if g.w == 0 || g.h == 0 || alpha == 0 {
+        return g.adv;
+    }
+    let (gw, gh) = (g.w as f32, g.h as f32);
+    let bx = (x + g.xmin) as f32 + gw / 2.0;
+    let by = (y + g.top) as f32 + gh;
+    let (dw, dh) = (gw * sx.max(0.05), gh * sy.max(0.05));
+    let (x0, y0) = (bx - dw / 2.0, by - dh);
+    let cov = |cx: i32, cy: i32| -> u32 {
+        if cx < 0 || cy < 0 || cx >= g.w as i32 || cy >= g.h as i32 {
+            0
+        } else {
+            f.atlas.get(g.off + cy as usize * g.w + cx as usize).copied().unwrap_or(0) as u32
+        }
+    };
+    let (ix0, iy0) = (x0 as i32, y0 as i32);
+    let (ix1, iy1) = ((x0 + dw) as i32 + 1, (y0 + dh) as i32 + 1);
+    for py in iy0.max(0)..iy1 {
+        // source position in 1/256 px
+        let v = ((py as f32 + 0.5 - y0) / dh * gh - 0.5) * 256.0;
+        let (sy0, fy) = ((v as i32) >> 8, (v as i32 & 255) as u32);
+        for px in ix0.max(0)..ix1 {
+            let u = ((px as f32 + 0.5 - x0) / dw * gw - 0.5) * 256.0;
+            let (sx0, fx) = ((u as i32) >> 8, (u as i32 & 255) as u32);
+            let top = cov(sx0, sy0) * (256 - fx) + cov(sx0 + 1, sy0) * fx;
+            let bot = cov(sx0, sy0 + 1) * (256 - fx) + cov(sx0 + 1, sy0 + 1) * fx;
+            let c = (top * (256 - fy) + bot * fy) >> 16;
+            if c > 0 {
+                cv.blend(px as usize, py as usize, color, (c * alpha as u32 / 255) as u8);
+            }
+        }
+    }
+    g.adv
+}
+
 /// Offset from the draw y to the top of a digit in the clock face.
 pub fn clock_digit_top(size: i32, light: bool) -> i32 {
     let f = clock_face(size, light);

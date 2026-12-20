@@ -13,7 +13,7 @@ CARGO_FLAGS=()
 echo "[build] user programs (user/)"
 ( cd user && cargo build --release )
 USER_BIN="user/target/x86_64-unknown-none/release"
-USER_PROGRAMS=(shell hello selftest fault spin echod ping files settings notes calculator clock monitor calendar paint camera photos music)
+USER_PROGRAMS=(shell hello selftest fault spin echod ping files settings notes calculator clock monitor calendar paint camera photos music installer)
 
 # Boot image: bin/<program> plus the files in rootfs/, as a POSIX ustar
 # archive. The kernel embeds it (kernel/build.rs) and serves it read-only.
@@ -50,6 +50,8 @@ rm -rf "$ESP"
 mkdir -p "$ESP/EFI/BOOT"
 cp "$BOOT_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_BIN" "$ESP/kernel.elf"
+# marks a live (installer) medium; an installed disk never has it
+echo "QuartzOS live medium" > "$ESP/QUARTZOS.LIVE"
 
 # Build a real GPT disk image with an EFI System Partition. OVMF boots this far
 # more reliably than QEMU's VVFAT directory emulation.
@@ -62,6 +64,7 @@ mformat -i "$IMG@@1M" -F ::
 mmd -i "$IMG@@1M" ::/EFI ::/EFI/BOOT
 mcopy -i "$IMG@@1M" "$ESP/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
 mcopy -i "$IMG@@1M" "$ESP/kernel.elf" ::/
+mcopy -i "$IMG@@1M" "$ESP/QUARTZOS.LIVE" ::/
 
 # Build a UEFI-bootable ISO (for VirtualBox / real optical media). The kernel is
 # embedded in BOOTX64.EFI, so the ESP only needs the bootloader.
@@ -74,6 +77,7 @@ dd if=/dev/zero of="$ESP_IMG" bs=1M count=64 status=none
 mformat -i "$ESP_IMG" -F ::
 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP_IMG" "$BOOT_EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$ESP_IMG" "$ESP/QUARTZOS.LIVE" ::/
 rm -rf build/iso && mkdir -p build/iso
 cp "$ESP_IMG" build/iso/esp.img
 # El Torito EFI entry + an actual EFI partition (GPT) built from the same image,

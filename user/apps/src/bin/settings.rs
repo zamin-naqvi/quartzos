@@ -1284,6 +1284,13 @@ fn page_lock(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings, acts: &mu
     let r = lay.group(c, &[56])[0];
     switch_row(st, c, r, "Show notifications", Some("The newest three appear under the clock"), s, win::S_LOCK_NOTIFS, true, acts);
 
+    lay.heading(c, "Welcome");
+    let r = lay.group(c, &[56])[0];
+    label(c, r, "First-start welcome", Some("Your name, a colour, and the QuartzOS letters"));
+    if small_button(&mut st.ui, c, r.x + r.w - 16, r.y + 13, "Show again") {
+        acts.push(Act::Set(win::S_ONBOARD, 1));
+    }
+
     lay.heading(c, "Now");
     let r = lay.group(c, &[56])[0];
     label(c, r, "Lock the screen", Some("Your apps keep running"));

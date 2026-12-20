@@ -40,6 +40,10 @@ fi
 if [ -n "${STICK:-}" ]; then
   USB_ARGS+=(-device qemu-xhci,id=xhcis -drive "if=none,id=stick,format=raw,file=$STICK" -device usb-storage,bus=xhcis.0,drive=stick)
 fi
+# NVME=file adds an NVMe SSD (an install target).
+if [ -n "${NVME:-}" ]; then
+  USB_ARGS+=(-drive "if=none,id=nv,format=raw,file=$NVME" -device nvme,serial=qtest,drive=nv)
+fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 
@@ -47,7 +51,7 @@ qemu-system-x86_64 -machine $MACHINE $ACCEL -cpu max -m 1024M -smp 4 \
   -drive if=pflash,format=raw,unit=0,file=$CODE,readonly=on \
   -drive if=pflash,format=raw,unit=1,file=/tmp/qtest_vars.fd \
   -device ahci,id=ahci \
-  -drive if=none,id=disk,format=raw,file=build/disk.img \
+  -drive if=none,id=disk,format=raw,file=${BOOTDISK:-build/disk.img} \
   -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
   "${HOME_ARGS[@]}" "${USB_ARGS[@]}" \
   -audiodev none,id=snd -device intel-hda -device hda-duplex,audiodev=snd \

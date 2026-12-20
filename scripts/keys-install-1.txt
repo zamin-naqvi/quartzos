@@ -1,0 +1,12 @@
+{wait:6}
+{enter}
+{wait:3}
+disks
+{enter}
+{wait:2}
+install 200 erase
+{enter}
+{wait:60}
+install 101 free 0
+{enter}
+{wait:60}

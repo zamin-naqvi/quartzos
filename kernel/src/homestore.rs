@@ -35,6 +35,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::blk::{self, Disk};
 use crate::{ahci, memfs, sched, serial_println, usbstore};
 
 const SB_MAGIC: &[u8; 8] = b"QUARTZHS";
@@ -51,43 +52,30 @@ const MIN_SECTORS: u64 = 4096; // 2 MiB
 /// 51A27205-3D0A-4F2E-9C62-0E5B7A1D4C33, in its on-disk byte order.
 pub const HOME_TYPE: [u8; 16] = [0x05, 0x72, 0xa2, 0x51, 0x0a, 0x3d, 0x2e, 0x4f, 0x9c, 0x62, 0x0e, 0x5b, 0x7a, 0x1d, 0x4c, 0x33];
 
-/// Where the snapshots live.
+/// Where the snapshots live: `sectors` sectors of `disk` from `base` on.
 #[derive(Clone, Copy)]
-enum Dev {
-    Ahci(usize),
-    /// USB disk `id`, partition starting at `base`, `sectors` long.
-    Usb { id: u32, base: u64, sectors: u64 },
+struct Dev {
+    disk: Disk,
+    base: u64,
+    sectors: u64,
 }
 
 fn dev_read(d: Dev, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
-    match d {
-        Dev::Ahci(i) => ahci::read(i, lba, buf),
-        Dev::Usb { id, base, sectors } => {
-            if lba + (buf.len() / SECTOR) as u64 > sectors {
-                return Err("outside the home partition");
-            }
-            usbstore::read(id, base + lba, buf)
-        }
+    if lba + (buf.len() / SECTOR) as u64 > d.sectors {
+        return Err("outside the home partition");
     }
+    blk::read(d.disk, d.base + lba, buf)
 }
 
 fn dev_write(d: Dev, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
-    match d {
-        Dev::Ahci(i) => ahci::write(i, lba, buf),
-        Dev::Usb { id, base, sectors } => {
-            if lba + (buf.len() / SECTOR) as u64 > sectors {
-                return Err("outside the home partition");
-            }
-            usbstore::write(id, base + lba, buf)
-        }
+    if lba + (buf.len() / SECTOR) as u64 > d.sectors {
+        return Err("outside the home partition");
     }
+    blk::write(d.disk, d.base + lba, buf)
 }
 
 fn dev_flush(d: Dev) -> Result<(), &'static str> {
-    match d {
-        Dev::Ahci(i) => ahci::flush(i),
-        Dev::Usb { id, .. } => usbstore::flush(id),
-    }
+    blk::flush(d.disk)
 }
 
 struct Store {
@@ -236,8 +224,86 @@ fn open(dev: Dev, slot_sectors: u64, fresh: bool, name: &str) {
     }
 }
 
-/// Find or prepare a SATA data disk and load the newest snapshot (boot).
+/// The QuartzOS home partitions of internal disks: (disk, first, sectors,
+/// is it on the disk we booted from).
+fn internal_home_partitions() -> Vec<(Disk, u64, u64, bool)> {
+    let boot = crate::install::boot_guid();
+    let mut out = Vec::new();
+    for d in blk::list() {
+        if matches!(d.disk, Disk::Usb(_)) || d.block != SECTOR as u32 {
+            continue;
+        }
+        let Ok(Some(g)) = blk::read_gpt(d.disk) else { continue };
+        let ours = boot != [0; 16] && g.parts.iter().any(|p| p.uniq == boot);
+        for p in g.parts.iter().filter(|p| p.ty == HOME_TYPE) {
+            out.push((d.disk, p.first, p.last - p.first + 1, ours));
+        }
+    }
+    out.sort_by_key(|x| !x.3);
+    out
+}
+
+/// Open (formatting if needed) a home partition; false if unusable.
+fn use_partition(dev: Dev, name: &str) -> bool {
+    let mut sb = vec![0u8; SECTOR * 8];
+    if dev.sectors < MIN_SECTORS || dev_read(dev, 0, &mut sb).is_err() {
+        return false;
+    }
+    let (slot, fresh) = match superblock(&sb, dev.sectors) {
+        Some(slot) => (slot, false),
+        None => match format(dev, dev.sectors) {
+            Ok(s) => {
+                serial_println!("home: {name}: formatted ({} MiB per snapshot slot)", s * SECTOR as u64 / (1024 * 1024));
+                (s, true)
+            }
+            Err(e) => {
+                serial_println!("home: {name}: could not format: {e}");
+                return false;
+            }
+        },
+    };
+    open(dev, slot, fresh, name);
+    true
+}
+
+/// Prepare a new home partition for an installed system: format it and,
+/// if `with_files`, put the current home/ in it as the first snapshot.
+pub fn prepare(disk: Disk, base: u64, sectors: u64, with_files: bool) -> Result<(), &'static str> {
+    let dev = Dev { disk, base, sectors };
+    let slot = format(dev, sectors)?;
+    if !with_files {
+        return Ok(());
+    }
+    let (payload, _) = memfs::snapshot();
+    if payload.len() as u64 > (slot - 1) * SECTOR as u64 {
+        return Err("home/ does not fit the new partition");
+    }
+    let mut body = payload.clone();
+    body.resize(payload.len().div_ceil(SECTOR) * SECTOR, 0);
+    let mut h = vec![0u8; SECTOR];
+    h[..8].copy_from_slice(SNAP_MAGIC);
+    h[8..16].copy_from_slice(&1u64.to_le_bytes());
+    h[16..24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    h[24..28].copy_from_slice(&crc32(&payload).to_le_bytes());
+    seal(&mut h);
+    if !body.is_empty() {
+        dev_write(dev, SLOT0 + 1, &body)?;
+    }
+    dev_write(dev, SLOT0, &h)?;
+    dev_flush(dev)
+}
+
+/// Find or prepare a data disk and load the newest snapshot (boot).
 pub fn init() {
+    // an installed system: the home partition on the disk we booted from
+    if !crate::install::live() {
+        for (disk, base, sectors, _) in internal_home_partitions() {
+            let name = alloc::format!("{} ({} home partition)", blk::info(disk).map(|i| i.name).unwrap_or_default(), disk.kind());
+            if use_partition(Dev { disk, base, sectors }, &name) {
+                return;
+            }
+        }
+    }
     let disks = ahci::disks();
     let mut chosen: Option<(usize, u64, bool)> = None; // disk, slot sectors, fresh
     for d in &disks {
@@ -269,8 +335,9 @@ pub fn init() {
     };
     let d = disks.iter().find(|d| d.index == disk).unwrap();
     let name = d.name.clone();
+    let dev = Dev { disk: Disk::Ahci(disk), base: 0, sectors: d.sectors };
     if fresh {
-        match format(Dev::Ahci(disk), d.sectors) {
+        match format(dev, d.sectors) {
             Ok(s) => {
                 slot_sectors = s;
                 serial_println!("home: {name}: formatted ({} MiB per snapshot slot)", s * SECTOR as u64 / (1024 * 1024));
@@ -281,7 +348,7 @@ pub fn init() {
             }
         }
     }
-    open(Dev::Ahci(disk), slot_sectors, fresh, &name);
+    open(dev, slot_sectors, fresh, &name);
 }
 
 /// The QuartzOS home partition of USB disk `id`: (first LBA, sectors).
@@ -333,7 +400,7 @@ pub fn usb_main() {
         if sectors < MIN_SECTORS {
             continue;
         }
-        let dev = Dev::Usb { id: d.id, base, sectors };
+        let dev = Dev { disk: Disk::Usb(d.id), base, sectors };
         let name = alloc::format!("{} (USB, {} MiB partition)", d.name, sectors * SECTOR as u64 / (1024 * 1024));
         let mut sb = vec![0u8; SECTOR * 8];
         if dev_read(dev, 0, &mut sb).is_err() {

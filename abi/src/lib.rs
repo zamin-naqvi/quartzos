@@ -86,6 +86,14 @@ pub mod nr {
     /// (computer, CPU and per-core load, memory modules, GPU, disks, PCI,
     /// drivers). Returns the full length; copies at most `len` bytes.
     pub const HW_INFO: u64 = 20;
+    /// `(buf, len) -> total` - disks and partitions for the installer, as
+    /// `key=value` lines (see kernel/src/install.rs).
+    pub const DISK_REPORT: u64 = 60;
+    /// `(disk, first_lba, sectors, flags) -> 0` - start installing QuartzOS
+    /// (flags: 1 erase the disk, 2 make it the default, 4 copy home/).
+    pub const INSTALL: u64 = 61;
+    /// `(buf, len) -> total` - the install's progress as `key=value` lines.
+    pub const INSTALL_STATUS: u64 = 62;
     /// `(ptr, count) -> taken` — queue `count` interleaved stereo `i16`
     /// samples (48 kHz) for playback; takes fewer when 0.5 s is already
     /// queued for this process. (v3)
@@ -304,6 +312,8 @@ pub mod win {
     pub const S_LOCK_NOW: u32 = 100;
     /// Not a setting: open the desktop's widget editor.
     pub const S_EDIT_WIDGETS: u32 = 101;
+    /// Not a setting: show the first-start welcome again.
+    pub const S_ONBOARD: u32 = 102;
 
     /// Custom wallpaper written by the Settings app: `b"QWP1"`, `w: u32`,
     /// `h: u32` (little-endian), then `w*h` RGB bytes.

@@ -257,6 +257,14 @@ including graphical apps.
 
 ## 🚧 Phase 9 — Storage and filesystem
 
+- ✅ Installer: the Installer app (and `install` in the shell) puts QuartzOS on
+  a SATA, NVMe or USB disk, in unallocated space next to another system or
+  over the whole disk: a 256 MiB FAT32 boot partition with the loader, a
+  home partition (optionally with the live session's files), the GPT
+  written last, and a "QuartzOS" firmware boot entry through UEFI runtime
+  services. Tested in QEMU (NVMe and SATA, next to a Windows-style layout);
+  not yet on a real laptop.
+- ✅ NVMe driver (polled, one I/O queue).
 - ✅ `home/` persists on a data disk (crash-safe snapshots, two slots,
   CRC32-checked, flushed before power-off): a SATA disk, or the QuartzOS
   home partition (GPT type 51A27205-3D0A-4F2E-9C62-0E5B7A1D4C33) that

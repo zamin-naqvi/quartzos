@@ -64,6 +64,17 @@ fn main(_args: Args) -> i32 {
     }
 }
 
+/// The name given in the first-start welcome (lower case, no spaces).
+fn user_name() -> String {
+    let n = fs::read("home/.config/user.name").map(|b| String::from_utf8_lossy(&b).trim().to_lowercase()).unwrap_or_default();
+    let n: String = n.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(16).collect();
+    if n.is_empty() {
+        String::from("you")
+    } else {
+        n
+    }
+}
+
 fn split_args(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -163,7 +174,7 @@ impl Shell {
             ("Audio", if audio.is_empty() { String::from("none") } else { audio }),
             ("Uptime", format!("{}h {:02}m {:02}s", up / 3600, (up / 60) % 60, up % 60)),
         ];
-        self.out("  \x1b[1mzamin\x1b[0m\x1b[2m@\x1b[0m\x1b[1;36mquartz\x1b[0m\n  \x1b[2m-------------\x1b[0m\n");
+        self.out(&format!("  \x1b[1m{}\x1b[0m\x1b[2m@\x1b[0m\x1b[1;36mquartz\x1b[0m\n  \x1b[2m-------------\x1b[0m\n", user_name()));
         for (k, v) in rows {
             self.out(&format!("  \x1b[1;36m{k:<8}\x1b[0m {v}\n"));
         }
@@ -178,7 +189,7 @@ impl Shell {
 
     fn prompt(&self) {
         let mark = if self.last_status == 0 { "\x1b[32m" } else { "\x1b[31m" };
-        self.out(&format!("\x1b[1;36mzamin\x1b[0m\x1b[2m@\x1b[0m\x1b[1;35mquartz\x1b[0m \x1b[1;34m~\x1b[0m {mark}>\x1b[0m "));
+        self.out(&format!("\x1b[1;36m{}\x1b[0m\x1b[2m@\x1b[0m\x1b[1;35mquartz\x1b[0m \x1b[1;34m~\x1b[0m {mark}>\x1b[0m ", user_name()));
     }
 
     /// Line editor: printable input, Backspace, Ctrl-C (cancel), Ctrl-L
@@ -283,6 +294,24 @@ impl Shell {
                 self.fetch();
             }
             "logo" => self.logo(),
+            "disks" => {
+                for l in process::disk_report().lines() {
+                    if let Some(v) = l.strip_prefix("disk=") {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() >= 6 {
+                            let gb = f[3].parse::<u64>().unwrap_or(0) * 512 / (1 << 20);
+                            self.out(&format!("\x1b[1m{:>4}\x1b[0m  {:<5} {:<28} {:>8} MiB  {}\n", f[0], f[1], f[2], gb, f[5]));
+                        }
+                    } else if let Some(v) = l.strip_prefix("part=") {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() >= 6 {
+                            let mib = (f[3].parse::<u64>().unwrap_or(0) + 1).saturating_sub(f[2].parse::<u64>().unwrap_or(0)) * 512 / (1 << 20);
+                            self.out(&format!("\x1b[2m        #{} {:<20} {:>8} MiB  {}\x1b[0m\n", f[1], f[4], mib, f[5]));
+                        }
+                    }
+                }
+            }
+            "install" => self.install_cmd(&rest),
             "mem" => self.mem(),
             "cpu" => self.cpu(),
             "uptime" => {
@@ -322,6 +351,56 @@ impl Shell {
         None
     }
 
+    /// `install <disk> erase|free <n>`: the Installer app without the app.
+    fn install_cmd(&mut self, rest: &[&str]) {
+        let usage = "usage: install <disk id> erase       (erases the whole disk)\n       install <disk id> free <n>    (into free space n, see disks)\nthe Installer app does the same with a guide\n";
+        let Some(id) = rest.first().and_then(|s| s.parse::<u32>().ok()) else {
+            return self.out(usage);
+        };
+        let (first, sectors, flags) = match rest.get(1).copied() {
+            Some("erase") => (0, 0, 1 | 2 | 4),
+            Some("free") => {
+                let n: usize = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let report = process::disk_report();
+                let frees: Vec<(u64, u64)> = report
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("free="))
+                    .filter_map(|v| {
+                        let f: Vec<&str> = v.split('|').collect();
+                        (f.first().and_then(|x| x.parse::<u32>().ok()) == Some(id)).then(|| (f[1].parse().unwrap_or(0), f[2].parse().unwrap_or(0)))
+                    })
+                    .collect();
+                match frees.get(n) {
+                    Some(&(a, s)) => (a, s, 2 | 4),
+                    None => return self.out("no such free space on that disk\n"),
+                }
+            }
+            _ => return self.out(usage),
+        };
+        if let Err(e) = process::install(id, first, sectors, flags) {
+            return self.out(&format!("install: {}\n", e.name()));
+        }
+        let mut last = String::new();
+        loop {
+            process::sleep_ms(250);
+            let st = process::install_status();
+            let get = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").to_string();
+            let line = format!("{}% {}", get("pct="), get("step="));
+            if line != last {
+                self.out(&format!("{line}\n"));
+                last = line;
+            }
+            match get("state=").as_str() {
+                "done" => return self.out(&format!("\x1b[32m{}\x1b[0m\n", get("msg="))),
+                "failed" => {
+                    self.last_status = 1;
+                    return self.out(&format!("\x1b[31minstall failed: {}\x1b[0m\n", get("msg=")));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn help(&self) {
         self.out(
             "\x1b[1mbuilt-in commands\x1b[0m\n\
@@ -330,6 +409,8 @@ impl Shell {
              \x20 echo <text>       print text\n\
              \x20 ver | about       version and ABI\n\
              \x20 fetch             this computer at a glance (also neofetch)\n\
+             \x20 disks             disks and partitions\n\
+             \x20 install           install QuartzOS on a disk (see the Installer app)\n\
              \x20 mem               physical memory and kernel heap\n\
              \x20 cpu               processor information\n\
              \x20 uptime            time since boot\n\

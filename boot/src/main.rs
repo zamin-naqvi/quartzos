@@ -116,6 +116,10 @@ fn main() -> Status {
 
     let rsdp = find_rsdp();
     let smbios = find_smbios();
+    let (live, part_guid) = boot_source();
+    let (img_phys, img_len) = read_own_image();
+    let efi_runtime = uefi::table::system_table_raw().map_or(0, |st| unsafe { st.as_ref().runtime_services as u64 });
+    bprintln!("live={live} image={img_len} bytes runtime={efi_runtime:#x}");
     bprintln!("rsdp at {rsdp:#018x}; stack_top {stack_top:#x}; exiting boot services");
     say("QuartzOS loader: starting the kernel");
 
@@ -153,6 +157,11 @@ fn main() -> Status {
         kernel_phys_base: prep.kernel_phys_base,
         kernel_virt_base: prep.kernel_virt_base,
         smbios_addr: smbios,
+        boot_flags: if live { boot_protocol::BOOT_LIVE } else { 0 },
+        loader_image: img_phys,
+        loader_image_len: img_len,
+        efi_runtime,
+        boot_part_guid: part_guid,
     };
 
     // The kernel reads BootInfo through the HHDM window.
@@ -244,6 +253,71 @@ fn alloc_zeroed_pages(count: usize) -> u64 {
     let addr = ptr.as_ptr() as u64;
     unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * 4096) };
     addr
+}
+
+/// Where we were started from: (live USB stick?, GPT partition GUID).
+/// Live = the boot volume has a `\QUARTZOS.LIVE` marker (written by
+/// make-usb.ps1 and the build) or the device path goes through USB.
+fn boot_source() -> (bool, [u8; 16]) {
+    use uefi::proto::device_path::LoadedImageDevicePath;
+    let mut usb = false;
+    let mut guid = [0u8; 16];
+    if let Ok(dp) = boot::open_protocol_exclusive::<LoadedImageDevicePath>(boot::image_handle()) {
+        let dp: &uefi::proto::device_path::DevicePath = &dp;
+        let mut p = dp as *const uefi::proto::device_path::DevicePath as *const u8;
+        for _ in 0..64 {
+            let (ty, sub) = unsafe { (*p, *p.add(1)) };
+            let len = unsafe { u16::from_le_bytes([*p.add(2), *p.add(3)]) } as usize;
+            if ty == 0x7f || len < 4 {
+                break;
+            }
+            if ty == 3 && (sub == 5 || sub == 0x0f || sub == 0x10) {
+                usb = true;
+            }
+            if ty == 4 && sub == 1 && len >= 42 && unsafe { *p.add(41) } == 2 {
+                unsafe { core::ptr::copy_nonoverlapping(p.add(24), guid.as_mut_ptr(), 16) };
+            }
+            p = unsafe { p.add(len) };
+        }
+    }
+    let marker = (|| {
+        use uefi::proto::media::file::{File, FileAttribute, FileMode};
+        let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+        let mut root = fs.open_volume().ok()?;
+        root.open(uefi::cstr16!("\\QUARTZOS.LIVE"), FileMode::Read, FileAttribute::empty()).ok()
+    })()
+    .is_some();
+    (usb || marker, guid)
+}
+
+/// Read our own `\EFI\BOOT\BOOTX64.EFI` into memory (for the installer).
+fn read_own_image() -> (u64, u64) {
+    use uefi::proto::media::file::{File, FileAttribute, FileMode};
+    let r = (|| {
+        let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+        let mut root = fs.open_volume().ok()?;
+        let f = root.open(uefi::cstr16!("\\EFI\\BOOT\\BOOTX64.EFI"), FileMode::Read, FileAttribute::empty()).ok()?;
+        let mut f = f.into_regular_file()?;
+        f.set_position(u64::MAX).ok()?;
+        let len = f.get_position().ok()? as usize;
+        f.set_position(0).ok()?;
+        if len == 0 || len > 256 * 1024 * 1024 {
+            return None;
+        }
+        let pages = len.div_ceil(4096);
+        let phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).ok()?.as_ptr() as u64;
+        let buf = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, len) };
+        let mut got = 0;
+        while got < len {
+            let n = f.read(&mut buf[got..]).ok()?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        (got == len).then_some((phys, len as u64))
+    })();
+    r.unwrap_or((0, 0))
 }
 
 /// Locate the ACPI 2.0 RSDP (fall back to 1.0) in the UEFI configuration table.

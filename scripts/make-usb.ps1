@@ -49,6 +49,7 @@ try {
     New-Item -ItemType Directory -Force "${letter}:\EFI\BOOT" | Out-Null
     Copy-Item "$src\EFI\BOOT\BOOTX64.EFI" "${letter}:\EFI\BOOT\BOOTX64.EFI" -Force
     Copy-Item "$src\kernel.elf" "${letter}:\kernel.elf" -Force
+    Set-Content -Path "${letter}:\QUARTZOS.LIVE" -Value "QuartzOS live medium"
     foreach ($f in @('EFI\BOOT\BOOTX64.EFI', 'kernel.elf')) {
         $a = (Get-FileHash "$src\$f").Hash; $b = (Get-FileHash "${letter}:\$f").Hash
         if ($a -ne $b) { throw "verify failed for $f" }
