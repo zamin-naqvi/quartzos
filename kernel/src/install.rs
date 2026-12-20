@@ -527,7 +527,7 @@ fn run(j: Job) -> Result<String, String> {
     blk::write(j.disk, le64(&bh, 24), &bh).map_err(e)?;
     blk::flush(j.disk).map_err(e)?;
     match blk::read_gpt(j.disk) {
-        Ok(Some(g)) if g.parts.iter().any(|p| p.uniq == esp_guid) => {}
+        Ok(Some(g)) if g.parts.iter().any(|p| p.uniq == esp_guid) && g.parts.iter().any(|p| p.uniq == home_guid) => {}
         _ => return Err(e("the new partition table did not read back correctly")),
     }
     let t = sectors * 512 * 10 / (1024 * 1024 * 1024);

@@ -335,11 +335,30 @@ impl core::fmt::Write for Fmt<'_> {
 /// Read `\QUARTZOS\APPS.TAR` (big programs, e.g. Chrome) if the volume has it.
 fn read_apps() -> (u64, u64) {
     use uefi::proto::media::file::{File, FileAttribute, FileMode};
-    let r = (|| {
-        let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    use uefi::proto::media::fs::SimpleFileSystem;
+    use uefi::Identify;
+    let open_in = |mut fs: boot::ScopedProtocol<SimpleFileSystem>| -> Option<uefi::proto::media::file::RegularFile> {
         let mut root = fs.open_volume().ok()?;
         let f = root.open(uefi::cstr16!("\\QUARTZOS\\APPS.TAR"), FileMode::Read, FileAttribute::empty()).ok()?;
-        let mut f = f.into_regular_file()?;
+        f.into_regular_file()
+    };
+    let r = (|| {
+        // our own boot volume first, then any other FAT volume (an installed
+        // system keeps the apps on its second QuartzOS boot partition)
+        let mut found = boot::get_image_file_system(boot::image_handle()).ok().and_then(|fs| open_in(fs));
+        if found.is_none() {
+            if let Ok(hs) = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&SimpleFileSystem::GUID)) {
+                for h in hs.iter() {
+                    if let Ok(fs) = boot::open_protocol_exclusive::<SimpleFileSystem>(*h) {
+                        found = open_in(fs);
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut f = found?;
         f.set_position(u64::MAX).ok()?;
         let len = f.get_position().ok()? as usize;
         f.set_position(0).ok()?;
