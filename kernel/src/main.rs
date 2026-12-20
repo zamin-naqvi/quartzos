@@ -67,6 +67,7 @@ mod install;
 mod nvme;
 mod net;
 mod e1000;
+mod linux;
 mod uvc;
 mod vmm;
 mod widgets;

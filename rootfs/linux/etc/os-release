@@ -1,0 +1,4 @@
+NAME="QuartzOS"
+PRETTY_NAME="QuartzOS (Linux compatibility)"
+ID=quartzos
+ID_LIKE=linux

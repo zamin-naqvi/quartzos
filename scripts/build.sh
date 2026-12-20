@@ -29,6 +29,7 @@ for p in sdk/c/out/bin/*; do
     [ -f "$p" ] && cp "$p" "build/initrd/bin/$(basename "$p")"
 done
 cp -r rootfs/. build/initrd/
+bash scripts/fetch-linux.sh build/initrd
 ( cd build/initrd && tar --format=ustar --owner=0 --group=0 --sort=name -cf ../initrd.tar . )
 tar -tvf build/initrd.tar | awk '{print "        " $3 "\t" $6}'
 

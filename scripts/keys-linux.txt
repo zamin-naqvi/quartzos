@@ -1,0 +1,39 @@
+{wait:8}
+{enter}
+{wait:3}
+uname -a
+{enter}
+{wait:3}
+seq 1 3
+{enter}
+{wait:3}
+linux
+{enter}
+{wait:4}
+cd /home && echo one two three > t.txt && cat t.txt | wc -w
+{enter}
+{wait:4}
+ls /home | head -3
+{enter}
+{wait:3}
+printf 'b\na\nc\n' | sort | tr a-z A-Z
+{enter}
+{wait:3}
+echo 'x=1; echo script $x $0' > /tmp/s.sh && sh /tmp/s.sh
+{enter}
+{wait:3}
+hello-dyn
+{enter}
+{wait:5}
+mkdir -p /home/lx/a && echo hi > /home/lx/a/f && find /home/lx && rm -r /home/lx && echo removed
+{enter}
+{wait:4}
+echo abc | sed s/b/X/ && echo 3 4 | awk '{print $1*$2}'
+{enter}
+{wait:3}
+exit
+{enter}
+{wait:3}
+cat home/t.txt
+{enter}
+{wait:2}

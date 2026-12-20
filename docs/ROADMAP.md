@@ -292,10 +292,21 @@ including graphical apps.
 
 **Deliverable:** internet connectivity.
 
-## ⬜ Phase 11 — Userspace ecosystem
+## 🚧 Phase 11 — Userspace ecosystem
 
 - C/Rust ABI compatibility, standard library, dynamic linker.
 - Shell, process utilities, package management, application runtime.
+- ✅ Linux compatibility (`kernel/src/linux.rs`): unmodified x86-64 Linux
+  programs run, statically or dynamically linked (glibc's loader, libc and
+  libm ship in the boot image). About 150 Linux system calls: files over
+  QuartzOS storage (`/home`, `/tmp`, `/etc`, `/dev/null`, `/dev/tty` ...),
+  a terminal line discipline, pipes, `fork`/`execve`/`wait4`, `#!` scripts,
+  threads (`clone`, futexes, TLS), `mmap`/`brk`/`mprotect`, `poll`/`select`.
+  BusyBox provides the Linux tools and shell (`linux` in the Terminal, or a
+  tool name such as `grep`). Programs in `home/` without the QuartzOS marker
+  run as Linux programs.
+- ⬜ Linux: signal handlers, sockets, `/proc`, shared file mappings,
+  more libraries (X11/Wayland, GTK); then Wine on top for Windows programs.
 
 **Deliverable:** native applications can run.
 

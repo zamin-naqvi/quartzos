@@ -309,6 +309,23 @@ impl Terminal {
                 }
             }
             b'J' if p.first() == Some(&2) => self.clear(),
+            b'J' => {
+                // erase to the end of the screen
+                let col = self.col;
+                self.rows[self.row].truncate(col);
+                self.rows.truncate(self.row + 1);
+            }
+            b'C' => self.col += p.first().copied().unwrap_or(1).max(1) as usize,
+            b'D' => self.col = self.col.saturating_sub(p.first().copied().unwrap_or(1).max(1) as usize),
+            b'A' => self.row = self.row.saturating_sub(p.first().copied().unwrap_or(1).max(1) as usize),
+            b'B' => {
+                let n = p.first().copied().unwrap_or(1).max(1) as usize;
+                self.row += n;
+                while self.rows.len() <= self.row {
+                    self.rows.push(Vec::new());
+                }
+            }
+            b'G' => self.col = p.first().copied().unwrap_or(1).max(1) as usize - 1,
             b'H' => {
                 self.row = 0;
                 self.col = 0;
@@ -368,6 +385,7 @@ impl Terminal {
     pub fn render(&self, cv: &mut Canvas, x: usize, y: usize, w: usize, h: usize, now_ms: u64, accent: Rgb) {
         let cw = cv.text_width("M", FONT, Weight::Regular).max(1);
         self.cols.set((w / cw).max(10));
+        crate::linux::TERM_COLS.store((w / cw).max(10), core::sync::atomic::Ordering::Relaxed);
         let rows = (h / LINE_H).max(1);
         let last = self.rows.len().max(self.row + 1);
         let start = last.saturating_sub(rows);

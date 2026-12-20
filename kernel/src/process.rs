@@ -197,10 +197,205 @@ fn build_stack(aspace: &mut AddressSpace, argv: &[&[u8]]) -> Result<(u64, u64), 
     Ok((sp, argv_ptr))
 }
 
-/// Start `path` from the boot image as a child of `parent` (0 = kernel).
+/// Marker every native QuartzOS program carries (libquartz and the C SDK
+/// runtime); an ELF from `home/` without it is run as a Linux program.
+pub const NATIVE_MARK: &[u8] = b"QuartzOS-native-ABI";
+
+fn is_native(file: &[u8]) -> bool {
+    file.windows(NATIVE_MARK.len()).any(|w| w == NATIVE_MARK)
+}
+
+/// Start `path` as a child of `parent` (0 = kernel): a program from the boot
+/// image (`bin/` is native, `linux/` holds Linux programs) or an executable
+/// in `home/` (native if it carries [`NATIVE_MARK`], else Linux).
 /// `bootstrap` is moved into the child's handle table.
 pub fn spawn(path: &str, args: &[&[u8]], bootstrap: Option<Object>, parent: u64) -> Result<u64, Error> {
-    let (full, file) = bootfs::find_program(path).ok_or(Error::NotFound)?;
+    if let Some((full, file)) = bootfs::find_program(path) {
+        if full.starts_with("linux/") {
+            return crate::linux::spawn(full, file, args, bootstrap, parent);
+        }
+        return spawn_native(full, file, args, bootstrap, parent);
+    }
+    let p = path.trim_start_matches("./").trim_start_matches('/');
+    let data = crate::memfs::read(p).ok_or(Error::NotFound)?;
+    if data.len() < 64 || &data[..4] != b"\x7fELF" {
+        return Err(Error::NotExecutable);
+    }
+    if is_native(&data) {
+        let full: &'static str = alloc::boxed::Box::leak(String::from(p).into_boxed_str());
+        spawn_native(full, &data, args, bootstrap, parent)
+    } else {
+        crate::linux::spawn(p, &data, args, bootstrap, parent)
+    }
+}
+
+fn live_limit() -> Result<(), Error> {
+    let t = TABLE.lock();
+    let live = t.procs.values().filter(|p| p.exit.is_none()).count();
+    if live >= MAX_PROCESSES {
+        return Err(Error::LimitReached);
+    }
+    Ok(())
+}
+
+/// Add a process with no threads yet (Linux programs; the caller starts its
+/// threads with [`start_linux_thread`]).
+pub fn register(parent: u64, name: &str, aspace: AddressSpace, handles: Vec<Option<Object>>) -> Result<u64, Error> {
+    live_limit()?;
+    let mut t = TABLE.lock();
+    let pid = t.next_pid;
+    t.next_pid += 1;
+    t.procs.insert(
+        pid,
+        Process {
+            ppid: parent,
+            name: String::from(name.rsplit('/').next().unwrap_or(name)),
+            tid: 0,
+            threads: Vec::new(),
+            pending_exit: None,
+            dead_ticks: 0,
+            aspace: Some(aspace),
+            handles: HandleTable { slots: handles },
+            exit: None,
+            waiters: Vec::new(),
+            mmap_next: layout::MMAP_BASE,
+            auto_reap: false,
+        },
+    );
+    Ok(pid)
+}
+
+/// Throw away a process that never got a thread.
+pub fn unregister(pid: u64) {
+    let p = TABLE.lock().procs.remove(&pid);
+    drop(p);
+}
+
+/// Start a thread of Linux process `pid` with the given registers.
+pub fn start_linux_thread(pid: u64, regs: [u64; 16], fs_base: u64) -> Result<u64, Error> {
+    let cr3 = with_proc(pid, |p| {
+        if p.pending_exit.is_some() {
+            return Err(Error::NoSuchProcess);
+        }
+        if p.threads.len() >= quartz_abi::MAX_THREADS {
+            return Err(Error::LimitReached);
+        }
+        Ok(p.aspace.as_ref().ok_or(Error::NoSuchProcess)?.pml4())
+    })?;
+    let tid = sched::spawn_linux(pid, cr3, regs, fs_base).ok_or(Error::NoMemory)?;
+    let mut t = TABLE.lock();
+    match t.procs.get_mut(&pid) {
+        Some(p) if p.pending_exit.is_none() => {
+            if p.tid == 0 {
+                p.tid = tid;
+            }
+            p.threads.push(tid);
+            Ok(tid)
+        }
+        _ => {
+            drop(t);
+            sched::request_kill(tid);
+            Err(Error::NoSuchProcess)
+        }
+    }
+}
+
+/// Copy process `pid` (Linux `fork`): its memory, its handles, its name.
+/// Returns the new pid; no thread runs in it yet. `set_tid` is an address in
+/// the copy that receives the new pid (CLONE_CHILD_SETTID).
+pub fn fork(pid: u64, set_tid: Option<u64>) -> Result<u64, Error> {
+    live_limit()?;
+    let (aspace, slots, name) = with_proc(pid, |p| {
+        let a = p.aspace.as_ref().ok_or(Error::NoSuchProcess)?.duplicate()?;
+        Ok((a, p.handles.slots.clone(), p.name.clone()))
+    })?;
+    let child = register(pid, &name, aspace, slots)?;
+    if let Some(addr) = set_tid {
+        let _ = with_aspace(child, |a, _| a.write_bytes(addr, &(child as u32).to_le_bytes()));
+    }
+    Ok(child)
+}
+
+/// Run `f` on the address space of `pid` (with its mmap bump pointer).
+pub fn with_aspace<R>(pid: u64, f: impl FnOnce(&mut AddressSpace, &mut u64) -> Result<R, Error>) -> Result<R, Error> {
+    with_proc(pid, |p| {
+        let a = p.aspace.as_mut().ok_or(Error::NoSuchProcess)?;
+        f(a, &mut p.mmap_next)
+    })
+}
+
+/// Swap in a new address space for the calling process (Linux `execve`) and
+/// switch to it. The old one is freed.
+pub fn replace_aspace(new: AddressSpace, name: &str) -> Result<(), Error> {
+    let pid = sched::current_pid();
+    let pml4 = new.pml4();
+    let old = with_proc(pid, |p| {
+        p.name = String::from(name.rsplit('/').next().unwrap_or(name));
+        p.mmap_next = layout::MMAP_BASE;
+        Ok(p.aspace.replace(new))
+    })?;
+    crate::sync::without_interrupts(|| {
+        unsafe { aspace::switch_to(pml4) };
+        sched::set_current_cr3(pml4);
+    });
+    drop(old);
+    Ok(())
+}
+
+/// First thread of `pid` (its Linux thread id is the pid).
+pub fn main_tid(pid: u64) -> u64 {
+    TABLE.lock().procs.get(&pid).map_or(0, |p| p.tid)
+}
+
+pub fn ppid(pid: u64) -> u64 {
+    TABLE.lock().procs.get(&pid).map_or(0, |p| p.ppid)
+}
+
+/// Wait for any child of `caller` (Linux `wait4(-1)`): (pid, status).
+pub fn wait_any(caller: u64, blocking: bool) -> Result<(u64, ExitStatus), Error> {
+    let me = sched::current_tid();
+    loop {
+        {
+            let mut t = TABLE.lock();
+            let mut any = false;
+            let mut done = None;
+            for (&cpid, c) in t.procs.iter() {
+                if c.ppid == caller {
+                    any = true;
+                    if c.exit.is_some() {
+                        done = Some(cpid);
+                        break;
+                    }
+                }
+            }
+            if let Some(cpid) = done {
+                for c in t.procs.values_mut() {
+                    c.waiters.retain(|&w| w != me);
+                }
+                let st = t.procs.remove(&cpid).and_then(|p| p.exit).unwrap();
+                return Ok((cpid, st));
+            }
+            if !any {
+                return Err(Error::NoSuchProcess);
+            }
+            if !blocking {
+                return Err(Error::WouldBlock);
+            }
+            if sched::kill_pending() {
+                return Err(Error::Interrupted);
+            }
+            for c in t.procs.values_mut() {
+                if c.ppid == caller && !c.waiters.contains(&me) {
+                    c.waiters.push(me);
+                }
+            }
+            sched::prepare_block();
+        }
+        sched::block();
+    }
+}
+
+fn spawn_native(full: &'static str, file: &[u8], args: &[&[u8]], bootstrap: Option<Object>, parent: u64) -> Result<u64, Error> {
     let img = elf::parse(file)?;
 
     {
@@ -431,6 +626,7 @@ pub fn exit_current(how: Exit) -> ! {
     };
 
     crate::futex::forget_process(pid);
+    crate::linux::forget(pid);
 
     // Leave the process's address space before freeing it.
     unsafe { aspace::switch_to(vmm::kernel_pml4()) };

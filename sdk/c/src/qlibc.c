@@ -14,8 +14,12 @@ typedef void (*ctor_fn)(void);
 extern ctor_fn __init_array_start[] __attribute__((weak));
 extern ctor_fn __init_array_end[] __attribute__((weak));
 
+/* Tells the kernel this is a native QuartzOS program (see process.rs). */
+__attribute__((used)) const char q_native_mark[] = "QuartzOS-native-ABI";
+
 __attribute__((noreturn)) void __qc_start(int argc, char **argv, u64 boot) {
     g_bootstrap = boot;
+    __asm__ volatile("" : : "r"(q_native_mark));
     /* C++ global constructors */
     if (__init_array_start && __init_array_end)
         for (ctor_fn *f = __init_array_start; f < __init_array_end; f++) (*f)();

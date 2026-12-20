@@ -43,6 +43,11 @@ pub fn detect() -> Features {
     }
 }
 
+/// RDRAND instruction available.
+pub fn has_rdrand() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) != 0
+}
+
 impl Features {
     /// Vendor string as `&str` (ASCII).
     pub fn vendor_str(&self) -> &str {

@@ -91,7 +91,13 @@ pub fn bootstrap_raw() -> u64 {
 }
 
 #[doc(hidden)]
+/// Tells the kernel this is a native QuartzOS program (an executable in
+/// `home/` without it is started as a Linux program).
+#[used]
+pub static NATIVE_MARK: [u8; 19] = *b"QuartzOS-native-ABI";
+
 pub fn _init(argc: u64, argv: u64, boot: u64) -> Args {
+    core::hint::black_box(&NATIVE_MARK);
     mem::init_heap();
     BOOTSTRAP.store(boot, core::sync::atomic::Ordering::Relaxed);
     io::set_console(boot);

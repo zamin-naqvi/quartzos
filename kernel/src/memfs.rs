@@ -55,7 +55,7 @@ pub fn restores() -> u64 {
 /// The custom wallpaper's pixels (wallpaper.qwp, ~7 MB) are rebuilt from
 /// the chosen photo at boot, so they stay out of the saved snapshot too.
 fn volatile(p: &str) -> bool {
-    p.ends_with(".log") || p.ends_with(".qwp")
+    p.ends_with(".log") || p.ends_with(".qwp") || p.trim_start_matches('/').starts_with("home/.tmp/")
 }
 
 /// (change counter, uptime ms of the last change)

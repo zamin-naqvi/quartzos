@@ -103,7 +103,7 @@ pub mod nr {
     /// `HW_INFO(buf, len)`: hardware report as UTF-8 `key=value` lines
     /// (computer, CPU and per-core load, memory modules, GPU, disks, PCI,
     /// drivers). Returns the full length; copies at most `len` bytes.
-    pub const HW_INFO: u64 = 20;
+    pub const HW_INFO: u64 = 57;
     /// `(buf, len) -> total` - disks and partitions for the installer, as
     /// `key=value` lines (see kernel/src/install.rs).
     pub const DISK_REPORT: u64 = 60;

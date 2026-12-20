@@ -359,6 +359,24 @@ impl Shell {
                 self.run("selftest", &args, false);
             }
             "exit" => return Some(rest.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
+            "linux" | "busybox" | "sh" | "bash" => {
+                // Linux tools (BusyBox): `linux` alone opens a Linux shell
+                let mut args: Vec<&str> = Vec::new();
+                if cmd == "busybox" {
+                    args.extend(rest.iter().copied());
+                } else if rest.is_empty() || cmd != "linux" {
+                    args.push("sh");
+                    args.extend(rest.iter().copied());
+                } else {
+                    args.extend(rest.iter().copied());
+                }
+                self.run("linux/busybox", &args, background);
+            }
+            _ if !cmd.contains('/') && fs::size(&format!("bin/{cmd}")).is_err() && linux_applet(cmd) => {
+                let mut args: Vec<&str> = vec![cmd];
+                args.extend(rest.iter().copied());
+                self.run("linux/busybox", &args, background);
+            }
             _ => self.run(cmd, &rest, background),
         }
         None
@@ -510,6 +528,9 @@ impl Shell {
              \x20 ping <host>       check a connection\n\
              \x20 host <name>       look up a name (DNS)\n\
              \x20 get <url> [file]  download (http://) to home/Downloads\n\
+             \x20 linux             Linux shell (BusyBox: ls, grep, sed, awk, vi, tar ...)\n\
+             \x20 <linux tool>      run a BusyBox tool directly, e.g. grep, wc, sort\n\
+             \x20 home/...          run a Linux program you downloaded\n\
              \x20 install           install QuartzOS on a disk (see the Installer app)\n\
              \x20 mem               physical memory and kernel heap\n\
              \x20 cpu               processor information\n\
@@ -729,6 +750,10 @@ impl Shell {
 
         let mut obuf = vec![0u8; MAX_MESSAGE];
         let mut ibuf = [0u8; 256];
+        // Linux programs get Ctrl-C as input (their terminal turns it into
+        // SIGINT, or a shell handles it); a second Ctrl-C ends them.
+        let linux = cmd.starts_with("linux/") || cmd.starts_with("home/");
+        let mut interrupts = 0;
         // Type-ahead belongs to the program now, like a TTY's input queue.
         let ahead: Vec<u8> = self.pending.drain(..).collect();
         if ahead.contains(&0x03) {
@@ -744,10 +769,14 @@ impl Shell {
             }
             if let Ok(n) = self.con.try_read(&mut ibuf) {
                 idle = false;
-                if ibuf[..n].contains(&0x03) {
+                if ibuf[..n].contains(&0x03) && linux && interrupts == 0 {
+                    interrupts += 1;
+                    let _ = mine.send(&ibuf[..n]);
+                } else if ibuf[..n].contains(&0x03) {
                     self.out("^C\n");
                     let _ = process::kill(pid);
                 } else {
+                    interrupts = 0;
                     let _ = mine.send(&ibuf[..n]);
                 }
             }
@@ -794,6 +823,7 @@ impl Shell {
     }
 
     fn spawn_error(&mut self, cmd: &str, e: Error) {
+        let cmd = cmd.strip_prefix("linux/").unwrap_or(cmd);
         self.last_status = 127;
         match e {
             Error::NotFound => self.out(&format!("{cmd}: command not found (try 'help' or 'ls bin')\n")),
@@ -801,4 +831,14 @@ impl Shell {
             e => self.out(&format!("{cmd}: cannot start: {}\n", e.name())),
         }
     }
+}
+
+/// Is `name` a Linux tool shipped with BusyBox (`linux/applets`)?
+fn linux_applet(name: &str) -> bool {
+    static LIST: libquartz::sync::Mutex<Option<Vec<String>>> = libquartz::sync::Mutex::new(None);
+    let mut l = LIST.lock();
+    let list = l.get_or_insert_with(|| {
+        fs::read("linux/applets").map(|d| String::from_utf8_lossy(&d).lines().map(|s| s.trim().to_string()).collect()).unwrap_or_default()
+    });
+    list.iter().any(|a| a == name)
 }

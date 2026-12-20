@@ -40,6 +40,15 @@ static SYSCALL_KSTACK: [AtomicU64; MAX_CPUS] = [Z; MAX_CPUS];
 #[no_mangle]
 static SYSCALL_USER_RSP: [AtomicU64; MAX_CPUS] = [Z; MAX_CPUS];
 
+/// Per CPU: the running thread is a Linux program (set on every switch).
+#[allow(clippy::declare_interior_mutable_const)]
+const F: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static LINUX_CPU: [core::sync::atomic::AtomicBool; MAX_CPUS] = [F; MAX_CPUS];
+
+pub fn set_linux_cpu(cpu: usize, on: bool) {
+    LINUX_CPU[cpu].store(on, Ordering::Relaxed);
+}
+
 /// Called by the scheduler on every switch, on CPU `cpu` (interrupts
 /// disabled).
 pub fn set_kernel_stack(cpu: usize, top: u64) {
@@ -215,7 +224,7 @@ pub(crate) fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn copy_in(ptr: u64, len: u64, limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn copy_in(ptr: u64, len: u64, limit: usize) -> Result<Vec<u8>, Error> {
     if len as usize > limit {
         return Err(Error::TooLarge);
     }
@@ -230,7 +239,7 @@ fn copy_in(ptr: u64, len: u64, limit: usize) -> Result<Vec<u8>, Error> {
     Ok(v)
 }
 
-fn copy_out(ptr: u64, data: &[u8]) -> Result<(), Error> {
+pub(crate) fn copy_out(ptr: u64, data: &[u8]) -> Result<(), Error> {
     crate::sync::without_interrupts(|| {
         check_user(ptr, data.len() as u64, true)?;
         if !data.is_empty() {
@@ -240,7 +249,7 @@ fn copy_out(ptr: u64, data: &[u8]) -> Result<(), Error> {
     })
 }
 
-fn copy_out_struct<T: Copy>(ptr: u64, v: &T) -> Result<(), Error> {
+pub(crate) fn copy_out_struct<T: Copy>(ptr: u64, v: &T) -> Result<(), Error> {
     let bytes = unsafe { core::slice::from_raw_parts(v as *const T as *const u8, core::mem::size_of::<T>()) };
     copy_out(ptr, bytes)
 }
@@ -321,11 +330,15 @@ extern "C" fn dispatch(f: &mut Frame) {
         process::exit_current(process::Exit::Fault { vector: 13, addr: f.rcx });
     }
 
-    let r = handle(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
-    f.rax = match r {
-        Ok(v) => v,
-        Err(e) => e.as_raw(),
-    };
+    if LINUX_CPU[crate::percpu::this_cpu()].load(Ordering::Relaxed) {
+        crate::linux::syscall(f);
+    } else {
+        let r = handle(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+        f.rax = match r {
+            Ok(v) => v,
+            Err(e) => e.as_raw(),
+        };
+    }
 
     if sched::kill_pending() {
         process::exit_current(process::Exit::Killed);

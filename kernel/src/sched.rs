@@ -53,11 +53,13 @@ pub enum State {
 }
 
 /// What a thread does the first time it runs.
-#[derive(Clone, Copy)]
 enum Start {
     None,
     Kernel(fn()),
     User { rip: u64, rsp: u64, a0: u64, a1: u64, a2: u64 },
+    /// Every general register (Linux processes: exec, fork children,
+    /// clone threads), in `syscall::Frame` order.
+    UserFull(Box<[u64; 16]>),
 }
 
 struct Thread {
@@ -78,6 +80,10 @@ struct Thread {
     start: Start,
     /// The CPU this thread runs on (never changes).
     cpu: usize,
+    /// Runs a Linux program (Linux system-call numbers).
+    linux: bool,
+    /// FS segment base (thread-local storage of Linux programs).
+    fs_base: u64,
 }
 
 impl Thread {
@@ -202,6 +208,42 @@ unsafe extern "C" fn enter_user(rip: u64, rsp: u64, a0: u64, a1: u64, a2: u64) -
     );
 }
 
+/// Drop to ring 3 with every register from `regs` (`syscall::Frame` order:
+/// rax rdi rsi rdx r10 r8 r9 r15 r14 r13 r12 rbx rbp r11 rcx rsp; rcx is the
+/// entry point, r11 the RFLAGS).
+#[unsafe(naked)]
+unsafe extern "C" fn enter_user_full(regs: *const u64) -> ! {
+    core::arch::naked_asm!(
+        "mov rax, rdi",
+        "push {ss}",
+        "push qword ptr [rax + 120]",
+        "mov rcx, [rax + 104]",
+        "and rcx, 0xcd5", // arithmetic flags and DF only
+        "or rcx, 0x202",  // IF on
+        "push rcx",
+        "push {cs}",
+        "push qword ptr [rax + 112]",
+        "mov rdi, [rax + 8]",
+        "mov rsi, [rax + 16]",
+        "mov rdx, [rax + 24]",
+        "mov r10, [rax + 32]",
+        "mov r8, [rax + 40]",
+        "mov r9, [rax + 48]",
+        "mov r15, [rax + 56]",
+        "mov r14, [rax + 64]",
+        "mov r13, [rax + 72]",
+        "mov r12, [rax + 80]",
+        "mov rbx, [rax + 88]",
+        "mov rbp, [rax + 96]",
+        "mov r11, [rax + 104]",
+        "mov rcx, [rax + 112]",
+        "mov rax, [rax]",
+        "iretq",
+        ss = const gdt::USER_SS as u64,
+        cs = const gdt::USER_CS as u64,
+    );
+}
+
 /// First code every new thread runs (entered with interrupts disabled).
 extern "C" fn thread_start() -> ! {
     let start = with(|s| {
@@ -216,6 +258,11 @@ extern "C" fn thread_start() -> ! {
             exit_current();
         }
         Start::User { rip, rsp, a0, a1, a2 } => unsafe { enter_user(rip, rsp, a0, a1, a2) },
+        Start::UserFull(regs) => {
+            let r: [u64; 16] = *regs;
+            drop(regs);
+            unsafe { enter_user_full(r.as_ptr()) }
+        }
         Start::None => panic!("thread started twice"),
     }
 }
@@ -249,6 +296,8 @@ pub fn init() {
             kill: false,
             start: Start::None,
             cpu: 0,
+            linux: false,
+            fs_base: 0,
         }),
     );
     let mut current = [0; MAX_CPUS];
@@ -300,6 +349,8 @@ pub fn init_ap(cpu: usize) {
                 kill: false,
                 start: Start::None,
                 cpu,
+                linux: false,
+                fs_base: 0,
             }),
         );
         s.current[cpu] = tid;
@@ -319,6 +370,10 @@ pub fn online_cpus() -> usize {
 }
 
 fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Tid> {
+    new_thread_ex(pid, name, cr3, start, false, 0)
+}
+
+fn new_thread_ex(pid: u64, name: &'static str, cr3: u64, start: Start, linux: bool, fs_base: u64) -> Option<Tid> {
     let kstack = KernelStack::new()?;
     let top = kstack.top();
     // Initial frame popped by context_switch: rflags, r15..rbp, return address.
@@ -356,6 +411,8 @@ fn new_thread(pid: u64, name: &'static str, cr3: u64, start: Start) -> Option<Ti
                 kill: false,
                 start,
                 cpu,
+                linux,
+                fs_base,
             }),
         );
         s.runq[cpu].push_back(tid);
@@ -381,6 +438,36 @@ pub fn spawn_kernel(name: &'static str, f: fn()) -> Option<Tid> {
 /// Create the first thread of a user process.
 pub fn spawn_user(pid: u64, cr3: u64, rip: u64, rsp: u64, args: [u64; 3]) -> Option<Tid> {
     new_thread(pid, "user", cr3, Start::User { rip, rsp, a0: args[0], a1: args[1], a2: args[2] })
+}
+
+/// Start a thread of a Linux process with every register given (`regs` in
+/// `syscall::Frame` order; rcx = entry point, rsp = stack, r11 = RFLAGS).
+pub fn spawn_linux(pid: u64, cr3: u64, regs: [u64; 16], fs_base: u64) -> Option<Tid> {
+    new_thread_ex(pid, "linux", cr3, Start::UserFull(Box::new(regs)), true, fs_base)
+}
+
+/// Set the running thread's FS base (Linux `arch_prctl(ARCH_SET_FS)`).
+pub fn set_fs_base(v: u64) {
+    crate::sync::without_interrupts(|| {
+        with(|s| {
+            let cur = s.cur();
+            s.threads.get_mut(&cur).unwrap().fs_base = v;
+        });
+        crate::hwguard::wrmsr(0xC000_0100, v);
+    });
+}
+
+pub fn fs_base() -> u64 {
+    with(|s| s.threads.get(&s.cur()).map_or(0, |t| t.fs_base))
+}
+
+/// Mark the running thread as native or Linux (exec between the two).
+pub fn set_linux(on: bool) {
+    with(|s| {
+        let cur = s.cur();
+        s.threads.get_mut(&cur).unwrap().linux = on;
+    });
+    crate::syscall::set_linux_cpu(percpu::this_cpu(), on);
 }
 
 /// Enable preemptive scheduling.
@@ -445,6 +532,10 @@ fn schedule() {
             }
             let load = n.rsp;
             let cr3 = n.cr3;
+            syscall::set_linux_cpu(cpu, n.linux);
+            if n.linux || n.fs_base != 0 {
+                crate::hwguard::wrmsr(0xC000_0100, n.fs_base);
+            }
             let fpu_next: *const FpuState = &*n.fpu;
             let p = s.threads.get_mut(&cur).unwrap();
             let save: *mut u64 = &mut p.rsp;

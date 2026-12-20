@@ -238,6 +238,90 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// A private copy of every user page (Linux `fork`). Shared-memory pages
+    /// are not copied.
+    pub fn duplicate(&self) -> Result<AddressSpace, Error> {
+        let mut out = AddressSpace::new()?;
+        let l4 = table(self.pml4);
+        for i4 in 0..256u64 {
+            let e4 = unsafe { l4.add(i4 as usize).read() };
+            if e4 & P == 0 {
+                continue;
+            }
+            let l3 = table(e4 & ADDR);
+            for i3 in 0..512u64 {
+                let e3 = unsafe { l3.add(i3 as usize).read() };
+                if e3 & P == 0 {
+                    continue;
+                }
+                let l2 = table(e3 & ADDR);
+                for i2 in 0..512u64 {
+                    let e2 = unsafe { l2.add(i2 as usize).read() };
+                    if e2 & P == 0 {
+                        continue;
+                    }
+                    let l1 = table(e2 & ADDR);
+                    for i1 in 0..512u64 {
+                        let e1 = unsafe { l1.add(i1 as usize).read() };
+                        if e1 & P == 0 || e1 & SHARED != 0 {
+                            continue;
+                        }
+                        let va = i4 << 39 | i3 << 30 | i2 << 21 | i1 << 12;
+                        let f = pmm::alloc_frame().ok_or(Error::NoMemory)?;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(table(e1 & ADDR) as *const u8, table(f) as *mut u8, 4096);
+                        }
+                        let slot = out.leaf_slot(va)?;
+                        unsafe { slot.write((e1 & !ADDR) | f) };
+                        out.pages += 1;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Change the permissions of mapped pages in `[va, va+len)` (W^X: a
+    /// writable page loses exec). Unmapped pages are skipped.
+    pub fn protect(&mut self, va: u64, len: u64, writable: bool, exec: bool) {
+        let cur = self.is_current();
+        let mut a = va & !0xfff;
+        while a < va.saturating_add(len) {
+            if let Some(slot) = self.existing_leaf(a) {
+                let e = unsafe { slot.read() };
+                if e & P != 0 {
+                    let mut n = e & !(RW | NX);
+                    if writable {
+                        n |= RW;
+                    }
+                    if !exec || writable {
+                        n |= NX;
+                    }
+                    unsafe { slot.write(n) };
+                    if cur {
+                        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(a));
+                    }
+                }
+            }
+            a += 4096;
+        }
+    }
+
+    /// Copy user memory out through the HHDM (pages must be mapped).
+    pub fn read_bytes(&self, va: u64, out: &mut [u8]) -> Result<(), Error> {
+        let mut done = 0usize;
+        while done < out.len() {
+            let a = va + done as u64;
+            let (e, _, _) = walk(self.pml4, a).ok_or(Error::BadAddress)?;
+            let off = (a & 0xfff) as usize;
+            let n = (4096 - off).min(out.len() - done);
+            let src = (vmm::phys_to_virt(e & ADDR) + off as u64) as *const u8;
+            unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(done), n) };
+            done += n;
+        }
+        Ok(())
+    }
+
     /// Map every page of `obj` at `va` (whole object, writable, never exec).
     pub fn map_shm(&mut self, va: u64, obj: Arc<Shm>) -> Result<(), Error> {
         let frames = obj.frames();

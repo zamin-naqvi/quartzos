@@ -82,12 +82,16 @@ fn halt() -> ! {
 fn fault(kind: &str, vector: u8, frame: &InterruptStackFrame, addr: Option<u64>) {
     if from_user(frame) {
         let a = addr.unwrap_or(frame.instruction_pointer.as_u64());
+        let sp = frame.stack_pointer.as_u64();
+        let top = crate::syscall::copy_in(sp, 8, 8).ok().map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()));
         serial_println!(
-            "proc: pid {} {} at rip {:#x} (addr {:#x})",
+            "proc: pid {} {} at rip {:#x} (addr {:#x}, rsp {:#x}, [rsp] {:#x?})",
             sched::current_pid(),
             kind,
             frame.instruction_pointer.as_u64(),
-            a
+            a,
+            sp,
+            top
         );
         process::exit_current(Exit::Fault { vector, addr: a });
     }
