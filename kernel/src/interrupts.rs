@@ -93,6 +93,7 @@ fn fault(kind: &str, vector: u8, frame: &InterruptStackFrame, addr: Option<u64>)
             sp,
             top
         );
+        crate::linux::dump_trace(sched::current_pid());
         process::exit_current(Exit::Fault { vector, addr: a });
     }
     report(kind, frame);
@@ -148,6 +149,9 @@ extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u
 }
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     let addr = x86_64::registers::control::Cr2::read_raw();
+    if from_user(&frame) && crate::linux::page_fault(addr, code.bits()) {
+        return; // first touch of a Linux program's memory area
+    }
     if !from_user(&frame) {
         serial_println!("  #PF code: {:?}", code);
     }

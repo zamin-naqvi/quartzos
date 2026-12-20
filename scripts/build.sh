@@ -13,7 +13,7 @@ CARGO_FLAGS=()
 echo "[build] user programs (user/)"
 ( cd user && cargo build --release )
 USER_BIN="user/target/x86_64-unknown-none/release"
-USER_PROGRAMS=(shell hello selftest fault spin echod ping files settings notes calculator clock monitor calendar paint camera photos music installer store)
+USER_PROGRAMS=(shell hello selftest fault spin echod ping files settings notes calculator clock monitor calendar paint camera photos music installer store videos downloads)
 
 # Boot image: bin/<program> plus the files in rootfs/, as a POSIX ustar
 # archive. The kernel embeds it (kernel/build.rs) and serves it read-only.
@@ -59,7 +59,7 @@ echo "QuartzOS live medium" > "$ESP/QUARTZOS.LIVE"
 IMG="build/disk.img"
 echo "[build] building GPT disk image ${IMG}"
 rm -f "$IMG"
-dd if=/dev/zero of="$IMG" bs=1M count=64 status=none
+dd if=/dev/zero of="$IMG" bs=1M count=160 status=none
 sgdisk --clear --new=1:2048:0 --typecode=1:ef00 --change-name=1:"EFI System" "$IMG" >/dev/null
 mformat -i "$IMG@@1M" -F ::
 mmd -i "$IMG@@1M" ::/EFI ::/EFI/BOOT

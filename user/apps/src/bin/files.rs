@@ -256,6 +256,7 @@ fn kind_of(e: &DirEntry) -> &'static str {
         "txt" | "md" | "log" | "conf" | "cfg" | "ini" | "csv" | "json" | "toml" | "rs" | "c" | "h" | "cpp" | "py" | "sh" | "html" | "css" | "js" => "Text",
         "jpg" | "jpeg" | "bmp" | "png" | "gif" | "webp" => "Picture",
         "wav" | "mp3" | "flac" | "ogg" => "Audio",
+        "mp4" | "m4v" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "mpg" | "mpeg" | "ts" | "3gp" | "ogv" => "Video",
         "qpaint" => "Drawing",
         "pdf" => "PDF document",
         "zip" | "tar" | "gz" | "7z" => "Archive",
@@ -272,6 +273,7 @@ fn icon_of(e: &DirEntry) -> (Icon, Rgb) {
         "Text" => (Icon::FileText, rgb(96, 110, 130)),
         "Picture" => (Icon::Image, rgb(46, 166, 124)),
         "Audio" => (Icon::MusicNotes, rgb(232, 78, 96)),
+        "Video" => (Icon::Play, rgb(255, 69, 58)),
         "Drawing" => (Icon::Brush, rgb(255, 149, 10)),
         "Archive" => (Icon::Archive, rgb(150, 120, 90)),
         _ => (Icon::File, rgb(120, 126, 140)),
@@ -545,6 +547,7 @@ impl St {
                 "Text" => self.to_open = Some(format!("notes {}", e.path)),
                 "Picture" => self.to_open = Some(format!("photos {}", e.path)),
                 "Audio" => self.to_open = Some(format!("music {}", e.path)),
+                "Video" => self.to_open = Some(format!("videos {}", e.path)),
                 "Drawing" => self.to_open = Some(format!("paint {}", e.path)),
                 _ => self.view(&e.path.clone()),
             }

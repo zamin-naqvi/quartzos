@@ -225,7 +225,8 @@ pub fn spawn(path: &str, args: &[&[u8]], bootstrap: Option<Object>, parent: u64)
         let full: &'static str = alloc::boxed::Box::leak(String::from(p).into_boxed_str());
         spawn_native(full, &data, args, bootstrap, parent)
     } else {
-        crate::linux::spawn(p, &data, args, bootstrap, parent)
+        let data: &'static [u8] = alloc::boxed::Box::leak(data.into_boxed_slice());
+        crate::linux::spawn(p, data, args, bootstrap, parent)
     }
 }
 
@@ -626,6 +627,9 @@ pub fn exit_current(how: Exit) -> ! {
     };
 
     crate::futex::forget_process(pid);
+    if matches!(how, Exit::Fault { .. }) {
+        crate::linux::dump_trace(pid);
+    }
     crate::linux::forget(pid);
 
     // Leave the process's address space before freeing it.

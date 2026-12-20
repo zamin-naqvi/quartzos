@@ -53,7 +53,7 @@ const F_HEAD: i32 = 18;
 const F_BIG: i32 = 22;
 const F_CLOCK: i32 = 64;
 
-const NAPPS: usize = 15;
+const NAPPS: usize = 17;
 const TITLE_H: i32 = 38;
 const NOTIF_W: i32 = 360;
 const CAL_W: i32 = 316;
@@ -65,13 +65,13 @@ type R = (i32, i32, i32, i32);
 /// Desktop preferences file (kept on the data disk with the rest of home/).
 const PREFS: &str = "home/.config/desktop.conf";
 
-const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS", "App Store"];
+const APP_NAMES: [&str; NAPPS] = ["Terminal", "Files", "Task Manager", "Settings", "About", "Calculator", "Clock", "Notes", "Calendar", "Paint", "Camera", "Photos", "Music", "Install QuartzOS", "App Store", "Videos", "Downloads"];
 
 /// Apps that are separate user-space programs. Launching one spawns the
 /// program, which opens its own window over the window protocol. The built-in
 /// window with the same id (if any) is only a fallback if the program can't
 /// start.
-const PROGRAMS: [(usize, &str); 13] = [
+const PROGRAMS: [(usize, &str); 15] = [
     (1, "bin/files"),
     (2, "bin/monitor"),
     (3, "bin/settings"),
@@ -85,6 +85,8 @@ const PROGRAMS: [(usize, &str); 13] = [
     (12, "bin/music"),
     (13, "bin/installer"),
     (14, "bin/store"),
+    (15, "bin/videos"),
+    (16, "bin/downloads"),
 ];
 
 /// Names of the settings in `desktop.conf`.
@@ -215,12 +217,14 @@ fn app_icon(app: usize) -> Option<usize> {
         10 => Some(9),
         11 => Some(10),
         12 => Some(11),
+        15 => Some(12),
+        16 => Some(13),
         _ => None,
     }
 }
 
 // which apps sit in the dock, left-to-right
-const DOCK: [usize; 13] = [0, 1, 11, 10, 12, 7, 8, 9, 5, 6, 2, 14, 3];
+const DOCK: [usize; 15] = [0, 1, 11, 15, 12, 16, 10, 7, 8, 9, 5, 6, 2, 14, 3];
 
 /// Apps removed with the App Store (bit per app id).
 static REMOVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -697,6 +701,8 @@ impl Shell {
             Win::new(cx - 210, 120, 420, 420), // Music: program only
             Win::new(cx - 210, 120, 420, 420), // Installer: program only
             Win::new(cx - 210, 120, 420, 420), // App Store: program only
+            Win::new(cx - 210, 120, 420, 420), // Videos: program only
+            Win::new(cx - 210, 120, 420, 420), // Downloads: program only
         ];
         let port = match Port::create(win::PORT) {
             Ok(p) => Some(p),

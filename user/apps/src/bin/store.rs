@@ -36,7 +36,9 @@ struct AppInfo {
     c2: Rgb,
 }
 
-const CATALOG: [AppInfo; 14] = [
+const CATALOG: [AppInfo; 16] = [
+    AppInfo { id: 15, name: "Videos", bin: "bin/videos", cat: "Create", tagline: "Every video, beautifully", about: "Plays MP4, MKV, WebM, AVI, MOV and more (H.264, H.265, VP9, AV1) from Downloads, Movies and Videos.", features: ["All common formats", "Seek and resize", "Sound in sync"], icon: Icon::Play, c1: rgb(40, 40, 46), c2: rgb(255, 69, 58) },
+    AppInfo { id: 16, name: "Downloads", bin: "bin/downloads", cat: "Utilities", tagline: "Save anything from the web", about: "A download manager: HTTP and HTTPS, several at once, progress, speed and time left.", features: ["HTTPS", "Parallel downloads", "Open in the right app"], icon: Icon::Download, c1: rgb(48, 199, 136), c2: rgb(24, 156, 186) },
     AppInfo { id: 11, name: "Photos", bin: "bin/photos", cat: "Create", tagline: "Your pictures, beautifully", about: "Browse the pictures in home/ and the wallpapers, open them full screen, rotate and edit.", features: ["Grid and full-screen views", "Edit and save copies", "JPEG and BMP"], icon: Icon::Image, c1: rgb(255, 149, 10), c2: rgb(255, 69, 120) },
     AppInfo { id: 10, name: "Camera", bin: "bin/camera", cat: "Create", tagline: "Photos from your webcam", about: "Take pictures with a USB webcam, with live filters. Pictures go to home/Pictures.", features: ["Live preview", "Filters", "Saves JPEG"], icon: Icon::Camera, c1: rgb(90, 96, 110), c2: rgb(40, 44, 54) },
     AppInfo { id: 9, name: "Paint", bin: "bin/paint", cat: "Create", tagline: "Sketch, fill and shape", about: "Brush, eraser, lines, rectangles, ellipses and fill, with undo. Saves BMP pictures.", features: ["Six tools", "Twelve colours", "Undo"], icon: Icon::Brush, c1: rgb(175, 82, 222), c2: rgb(255, 55, 95) },

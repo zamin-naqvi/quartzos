@@ -215,6 +215,16 @@ enum Dev {
 }
 
 enum Open {
+    Sock(SockEnd),
+    Tcp(TcpSock),
+    /// a Unix socket with nothing behind it (D-Bus, sound servers)
+    Unbound,
+    Dns(VecDeque<Vec<u8>>),
+    Event(Arc<EventObj>, bool),
+    /// shared memory, read position, read-only
+    Mem(Arc<MemObj>, usize, bool),
+    Epoll(EpollSet),
+    Inotify,
     Tty(Option<Arc<Endpoint>>),
     Dev(Dev),
     File(FileOpen),
@@ -243,6 +253,19 @@ struct Lx {
 }
 
 static PROCS: Mutex<BTreeMap<u64, Arc<Mutex<Lx>>>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone)]
+pub struct VmState {
+    vmas: Vmas,
+    mmap_next: u64,
+}
+
+static VMS: crate::sync::IrqMutex<BTreeMap<u64, Arc<crate::sync::IrqMutex<VmState>>>> = crate::sync::IrqMutex::new(BTreeMap::new());
+
+fn my_vm() -> Arc<crate::sync::IrqMutex<VmState>> {
+    let pid = sched::current_pid();
+    VMS.lock().entry(pid).or_insert_with(|| Arc::new(crate::sync::IrqMutex::new(VmState { vmas: BTreeMap::new(), mmap_next: MMAP_START }))).clone()
+}
 /// CLONE_CHILD_CLEARTID / set_tid_address: thread -> address to clear on exit.
 static CLEAR_TID: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
@@ -258,6 +281,8 @@ fn me() -> Arc<Mutex<Lx>> {
 /// The process ended: drop its descriptors (saving written files, closing
 /// pipes) and release the terminal's foreground group if it held it.
 pub fn forget(pid: u64) {
+    let vm = VMS.lock().remove(&pid);
+    drop(vm);
     let lx = PROCS.lock().remove(&pid);
     if let Some(lx) = lx {
         let (fds, console, pgid) = {
@@ -278,7 +303,7 @@ pub fn forget(pid: u64) {
 fn get_fd(fd: u64) -> Result<Desc, i64> {
     let lx = me();
     let l = lx.lock();
-    l.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.d.clone()).ok_or(EBADF)
+    l.fds.get(fd as u32 as usize).and_then(|f| f.as_ref()).map(|f| f.d.clone()).ok_or(EBADF)
 }
 
 fn add_fd(l: &mut Lx, d: Desc, cloexec: bool, min: usize) -> R {
@@ -299,10 +324,12 @@ fn add_fd(l: &mut Lx, d: Desc, cloexec: bool, min: usize) -> R {
 // ------------------------------------------------------------ user memory
 
 fn rd(ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
+    fault_in(ptr, len as u64, false);
     copy_in(ptr, len as u64, 1 << 26).map_err(|_| EFAULT)
 }
 
 fn wr(ptr: u64, data: &[u8]) -> Result<(), i64> {
+    fault_in(ptr, data.len() as u64, true);
     copy_out(ptr, data).map_err(|_| EFAULT)
 }
 
@@ -537,6 +564,14 @@ fn map_path(lp: &str, exe: &str) -> Node {
     if lp == "/etc" {
         return Node::Dir("linux/etc".into());
     }
+    for (pre, to) in [("/opt", "linux/opt"), ("/usr/share", "linux/share"), ("/usr/local/share", "linux/share")] {
+        if lp == pre {
+            return Node::Dir(to.into());
+        }
+        if let Some(t) = lp.strip_prefix(pre).and_then(|t| t.strip_prefix('/')) {
+            return node_for(format!("{to}/{t}"));
+        }
+    }
     if let Some(t) = lp.strip_prefix("/etc/") {
         return node_for(format!("linux/etc/{t}"));
     }
@@ -745,6 +780,9 @@ fn stat_open(o: &Open) -> [u8; 144] {
         }
         Open::Dir { path, .. } => stat_bytes(0o040755, 4096, ino(path), 0),
         Open::Pipe(_) => stat_bytes(0o010600, 0, 77, 0),
+        Open::Mem(m, _, _) => stat_bytes(0o100600, m.size.load(Ordering::SeqCst) as u64, Arc::as_ptr(m) as u64, 0),
+        Open::Sock(_) | Open::Tcp(_) | Open::Unbound | Open::Dns(_) => stat_bytes(0o140777, 0, 78, 0),
+        _ => stat_bytes(0o000600, 0, 79, 0),
     }
 }
 
@@ -800,8 +838,49 @@ fn open_node(n: Node, flags: u32, console: &Option<Arc<Endpoint>>) -> Result<Ope
 
 fn sys_open(dirfd: u64, path: u64, flags: u64) -> R {
     let path = cstr(path)?;
-    let (_, n) = resolve_at(dirfd, &path)?;
+    let (abs, n) = resolve_at(dirfd, &path)?;
     let lx = me();
+    let cloexec = flags as u32 & O_CLOEXEC != 0;
+    let special = {
+        let l = lx.lock();
+        let p = abs.replace(&format!("/proc/{}/", sched::current_pid()), "/proc/self/");
+        proc_file(&p, &l)
+    };
+    if let Some(data) = special {
+        let o = Open::File(FileOpen { path: String::new(), stat: None, data, pos: 0, flags: 0, dirty: false });
+        let mut l = lx.lock();
+        return add_fd(&mut l, Arc::new(Mutex::new(o)), cloexec, 0);
+    }
+    let selffd = abs.strip_prefix("/proc/self/fd/").or_else(|| abs.strip_prefix(&format!("/proc/{}/fd/", sched::current_pid())).map(|s| s));
+    if let Some(n) = selffd.and_then(|s| s.parse::<u32>().ok()) {
+        let d = get_fd(n as u64)?;
+        let o = match &*d.lock() {
+            Open::Mem(m, _, _) => Some(Open::Mem(m.clone(), 0, flags as u32 & O_ACCMODE == 0)),
+            _ => None,
+        };
+        let d = match o {
+            Some(o) => Arc::new(Mutex::new(o)),
+            None => d,
+        };
+        let mut l = lx.lock();
+        return add_fd(&mut l, d, cloexec, 0);
+    }
+    if let Some(name) = abs.strip_prefix("/dev/shm/") {
+        let m = {
+            let mut s = SHM_NAMES.lock();
+            match s.get(name) {
+                Some(m) => m.clone(),
+                None if flags as u32 & O_CREAT != 0 => {
+                    let m = MemObj::new();
+                    s.insert(name.into(), m.clone());
+                    m
+                }
+                None => return Err(ENOENT),
+            }
+        };
+        let mut l = lx.lock();
+        return add_fd(&mut l, Arc::new(Mutex::new(Open::Mem(m, 0, false))), cloexec, 0);
+    }
     let console = lx.lock().console.clone();
     let o = open_node(n, flags as u32, &console)?;
     let mut l = lx.lock();
@@ -942,6 +1021,50 @@ fn tty_readable(ep: &Option<Arc<Endpoint>>) -> bool {
 // -------------------------------------------------------------- read/write
 
 fn do_read(d: &Desc, cap: usize) -> Result<Vec<u8>, i64> {
+    let kind = match &*d.lock() {
+        Open::Sock(_) | Open::Tcp(_) | Open::Unbound => 1,
+        Open::Event(..) => 2,
+        Open::Mem(..) => 3,
+        Open::Dns(_) => 4,
+        Open::Epoll(_) | Open::Inotify => 5,
+        _ => 0,
+    };
+    match kind {
+        1 => return sock_read(d, cap, false, false).map(|r| r.0),
+        2 => loop {
+            {
+                let o = d.lock();
+                let Open::Event(e, nb) = &*o else { unreachable!() };
+                let mut c = e.count.lock();
+                if *c > 0 {
+                    let v = if e.sema { 1 } else { *c };
+                    *c -= v;
+                    return Ok(v.to_le_bytes().to_vec());
+                }
+                if *nb {
+                    return Err(EAGAIN);
+                }
+            }
+            if sched::kill_pending() {
+                return Err(EINTR);
+            }
+            sched::sleep_ms(1);
+        },
+        3 => {
+            let mut o = d.lock();
+            let Open::Mem(m, pos, _) = &mut *o else { unreachable!() };
+            let v = m.read(*pos, cap);
+            *pos += v.len();
+            return Ok(v);
+        }
+        4 => {
+            let mut o = d.lock();
+            let Open::Dns(q) = &mut *o else { unreachable!() };
+            return q.pop_front().ok_or(EAGAIN);
+        }
+        5 => return Err(EAGAIN),
+        _ => {}
+    }
     // Terminal and pipe reads block: do not hold the descriptor lock then.
     let (tty, pipe) = {
         let o = d.lock();
@@ -994,6 +1117,34 @@ fn do_read(d: &Desc, cap: usize) -> Result<Vec<u8>, i64> {
 }
 
 fn do_write(d: &Desc, data: &[u8]) -> R {
+    {
+        let mut o = d.lock();
+        match &mut *o {
+            Open::Sock(_) | Open::Tcp(_) | Open::Unbound => {
+                drop(o);
+                return sock_write(d, data.to_vec(), Vec::new());
+            }
+            Open::Event(e, _) => {
+                if data.len() < 8 {
+                    return Err(EINVAL);
+                }
+                *e.count.lock() += u64::from_le_bytes(data[..8].try_into().unwrap());
+                return Ok(8);
+            }
+            Open::Mem(m, pos, _) => {
+                m.write(*pos, data).ok_or(ENOMEM)?;
+                *pos += data.len();
+                return Ok(data.len() as u64);
+            }
+            Open::Dns(q) => {
+                if let Some(r) = dns_answer(data) {
+                    q.push_back(r);
+                }
+                return Ok(data.len() as u64);
+            }
+            _ => {}
+        }
+    }
     let (tty, pipe) = {
         let o = d.lock();
         match &*o {
@@ -1072,6 +1223,11 @@ fn ready(d: &Desc) -> (bool, bool) {
                 (n > 0 || p.p.writers.load(Ordering::SeqCst) == 0, false)
             }
         }
+        Open::Sock(s) => (s.readable(), s.peer_open() || true),
+        Open::Tcp(t) => (!t.rx.is_empty() || t.eof || t.k.is_some_and(|k| crate::net::tcp_readable(t.owner, k)), t.k.is_some()),
+        Open::Event(e, _) => (*e.count.lock() > 0, true),
+        Open::Dns(q) => (!q.is_empty(), true),
+        Open::Epoll(_) | Open::Inotify | Open::Unbound => (false, true),
         _ => (true, true),
     }
 }
@@ -1254,6 +1410,8 @@ fn read_linux_file(lp: &str, exe: &str) -> Result<(String, Vec<u8>), i64> {
 /// New address space with `file` loaded: (aspace, entry, stack, brk base).
 fn build_image(file: &[u8], argv: &[String], envp: &[String], execfn: &str) -> Result<(AddressSpace, u64, u64, u64), i64> {
     let mut a = AddressSpace::new().map_err(errno)?;
+    a.limit = LINUX_PAGES;
+    a.allow_wx = true;
     let main = load_elf(&mut a, file, PIE_BASE)?;
     let (entry, base) = match &main.interp {
         Some(ip) => {
@@ -1302,6 +1460,9 @@ fn linux_name(p: &str) -> String {
     if p == "linux/busybox" {
         return "/bin/busybox".into();
     }
+    if let Some(n) = p.strip_prefix("linux/opt/") {
+        return format!("/opt/{n}");
+    }
     if let Some(n) = p.strip_prefix("linux/bin/") {
         return format!("/bin/{n}");
     }
@@ -1330,6 +1491,7 @@ pub fn spawn(path: &str, file: &[u8], args: &[&[u8]], bootstrap: Option<Object>,
     // at / so its paths mean the same as QuartzOS paths (home/Downloads/...).
     let interactive = args.is_empty() || args.first().is_some_and(|a| *a == b"sh" || *a == b"ash");
     let cwd = if interactive { "/home" } else { "/" };
+    VMS.lock().insert(pid, Arc::new(crate::sync::IrqMutex::new(VmState { vmas: BTreeMap::new(), mmap_next: MMAP_START })));
     let lx = Lx { fds, cwd: cwd.into(), brk_base: brk, brk, console, exe: exe.clone(), pgid: pid, umask: 0o022 };
     PROCS.lock().insert(pid, Arc::new(Mutex::new(lx)));
     match process::start_linux_thread(pid, start_regs(entry, sp), 0) {
@@ -1347,10 +1509,24 @@ pub fn spawn(path: &str, file: &[u8], args: &[&[u8]], bootstrap: Option<Object>,
 
 // ------------------------------------------------------------- dispatch
 
+/// The last system calls of each Linux process (printed when it crashes).
+static TRACE: crate::sync::IrqMutex<BTreeMap<u64, VecDeque<(u64, u64, u64, u64, u64, u64, i64)>>> = crate::sync::IrqMutex::new(BTreeMap::new());
+
+/// Print the last system calls of `pid` (after a crash).
+pub fn dump_trace(pid: u64) {
+    let t = TRACE.lock().remove(&pid);
+    if let Some(t) = t {
+        for (nr, a0, a1, a2, a3, a4, r) in t {
+            serial_println!("linux: trace {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) = {r}");
+        }
+    }
+}
+
 /// Entry from `syscall::dispatch` for threads of Linux processes.
 pub fn syscall(f: &mut Frame) {
     let nr = f.rax;
     let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
+    let pid = sched::current_pid();
     let r = match nr {
         59 => sys_execve(f, a[0], a[1], a[2]),
         322 => match cstr(a[1]) {
@@ -1366,6 +1542,12 @@ pub fn syscall(f: &mut Frame) {
         Ok(v) => v,
         Err(e) => (-e) as u64,
     };
+    let mut t = TRACE.lock();
+    let q = t.entry(pid).or_default();
+    if q.len() >= 40 {
+        q.pop_front();
+    }
+    q.push_back((nr, a[0], a[1], a[2], a[3], a[4], f.rax as i64));
 }
 
 fn unsupported(nr: u64) -> R {
@@ -1390,11 +1572,12 @@ fn call(nr: u64, a: [u64; 6]) -> R {
             do_write(&d, &data)
         }
         2 => sys_open(-100i64 as u64, a[0], a[1]),
+        85 => sys_open(-100i64 as u64, a[0], (O_CREAT | O_TRUNC | 1) as u64), // creat
         257 => sys_open(a[0], a[1], a[2]),
         3 => {
             let lx = me();
             let mut l = lx.lock();
-            match l.fds.get_mut(a[0] as usize) {
+            match l.fds.get_mut(a[0] as u32 as usize) {
                 Some(s @ Some(_)) => {
                     let old = s.take();
                     drop(l);
@@ -1430,17 +1613,65 @@ fn call(nr: u64, a: [u64; 6]) -> R {
         }
         8 => sys_lseek(a[0], a[1] as i64, a[2]),
         9 => sys_mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
-        10 => {
-            let pid = sched::current_pid();
-            let (w, x) = (a[2] & 2 != 0, a[2] & 4 != 0);
-            process::with_aspace(pid, |sp, _| {
-                sp.protect(a[0], a[1], w, x);
-                Ok(())
-            })
-            .map_err(errno)?;
+        10 => sys_mprotect(a[0], a[1], a[2]),
+        11 => sys_munmap(a[0], a[1]),
+        28 => sys_madvise(a[0], a[1], a[2]),
+        41 => sys_socket(a[0], a[1], a[2]),
+        42 => sys_connect(a[0], a[1], a[2]),
+        43 | 288 => Err(EAGAIN), // accept: nothing listens
+        44 => {
+            let d = get_fd(a[0])?;
+            let data = rd(a[1], (a[2] as usize).min(1 << 22))?;
+            sock_write(&d, data, Vec::new())
+        }
+        45 => {
+            let d = get_fd(a[0])?;
+            let (v, _) = sock_read(&d, (a[2] as usize).min(1 << 22), a[3] & 0x40 != 0, a[3] & 2 != 0)?;
+            wr(a[1], &v)?;
+            if a[4] != 0 && a[5] != 0 {
+                wr(a[5], &0u32.to_le_bytes())?;
+            }
+            Ok(v.len() as u64)
+        }
+        46 => sys_sendmsg(a[0], a[1], a[2]),
+        47 => sys_recvmsg(a[0], a[1], a[2]),
+        48 | 49 | 50 | 54 => Ok(0), // shutdown, bind, listen, setsockopt
+        51 | 52 => {
+            if a[1] != 0 {
+                let mut b = [0u8; 16];
+                b[0] = 2;
+                wr(a[1], &b)?;
+                wr(a[2], &16u32.to_le_bytes())?;
+            }
             Ok(0)
         }
-        11 => sys_munmap(a[0], a[1]),
+        53 => sys_socketpair(a[0], a[1], a[2], a[3]),
+        55 => {
+            if a[3] != 0 {
+                wr(a[3], &0u32.to_le_bytes())?;
+                wr(a[4], &4u32.to_le_bytes())?;
+            }
+            Ok(0)
+        }
+        213 | 291 => sys_epoll_create(if nr == 291 { a[0] } else { 0 }),
+        233 => sys_epoll_ctl(a[0], a[1], a[2], a[3]),
+        232 | 281 => sys_epoll_wait(a[0], a[1], a[2], a[3] as i32 as i64),
+        441 => sys_epoll_wait(a[0], a[1], a[2], if a[3] == 0 { -1 } else { timespec_ms(a[3])? as i64 }),
+        284 | 290 => sys_eventfd(a[0], if nr == 290 { a[1] } else { 0 }),
+        319 => {
+            if a[1] & !(0x1f | 0x3f << 26) != 0 {
+                return Err(EINVAL); // unknown flags (Chrome probes with ~0)
+            }
+            sys_memfd(a[1])
+        }
+        253 | 294 => {
+            let lx = me();
+            let mut l = lx.lock();
+            add_fd(&mut l, Arc::new(Mutex::new(Open::Inotify)), nr == 294 && a[0] & 0x8_0000 != 0, 0)
+        }
+        254 => Ok(1),
+        255 => Ok(0),
+        203 | 141 | 140 | 160 | 285 | 221 | 26 | 325 | 149 | 150 => Ok(0),
         12 => sys_brk(a[0]),
         13 => {
             if a[2] != 0 {
@@ -1469,7 +1700,7 @@ fn call(nr: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         25 => Err(ENOMEM),
-        26 | 27 | 28 | 149 | 150 | 151 | 152 => Ok(0),
+        27 | 151 | 152 => Ok(0),
         32 => sys_dup(a[0], None, 0),
         33 => sys_dup(a[0], Some(a[1]), 0),
         292 => {
@@ -1508,7 +1739,6 @@ fn call(nr: u64, a: [u64; 6]) -> R {
         110 => Ok(process::ppid(sched::current_pid())),
         186 => Ok(linux_tid()),
         40 => sys_sendfile(a[0], a[1], a[2], a[3]),
-        41 => Err(EAFNOSUPPORT),
         60 => sys_exit_thread(a[0] as i32),
         231 => process::exit_current(process::Exit::Code(a[0] as i32 & 0xff)),
         61 => sys_wait4(a[0] as i64, a[1], a[2], a[3]),
@@ -1521,6 +1751,8 @@ fn call(nr: u64, a: [u64; 6]) -> R {
                 return Ok(0);
             }
             if target == me_pid || target == linux_tid() {
+                serial_println!("linux: pid {me_pid} ended itself with signal {sig}");
+                dump_trace(me_pid);
                 process::exit_current(process::Exit::Killed);
             }
             Ok(0)
@@ -1555,6 +1787,7 @@ fn call(nr: u64, a: [u64; 6]) -> R {
             let d = get_fd(a[0])?;
             let mut g = d.lock();
             let r = match &mut *g {
+                Open::Mem(m, _, _) => m.truncate(a[1] as usize).map(|_| 0).ok_or(ENOMEM),
                 Open::File(f) if f.flags & O_ACCMODE != 0 => {
                     f.data.resize((a[1] as usize).min(quartz_abi::MAX_FILE), 0);
                     f.dirty = true;
@@ -1966,8 +2199,10 @@ fn sys_pipe(fds: u64, flags: u64) -> R {
 fn sys_dup(fd: u64, to: Option<u64>, flags: u64) -> R {
     let lx = me();
     let mut l = lx.lock();
+    let fd = fd as u32 as u64;
     let d = l.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.d.clone()).ok_or(EBADF)?;
     let cloexec = flags & O_CLOEXEC as u64 != 0;
+    let to = to.map(|t| t as u32 as u64);
     match to {
         None => add_fd(&mut l, d, false, 0),
         Some(t) => {
@@ -1991,7 +2226,7 @@ fn sys_dup(fd: u64, to: Option<u64>, flags: u64) -> R {
 fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     let lx = me();
     let mut l = lx.lock();
-    let ent = l.fds.get_mut(fd as usize).and_then(|f| f.as_mut()).ok_or(EBADF)?;
+    let ent = l.fds.get_mut(fd as u32 as usize).and_then(|f| f.as_mut()).ok_or(EBADF)?;
     match cmd {
         0 | 1030 => {
             let d = ent.d.clone();
@@ -2008,6 +2243,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             let fl = match &*d.lock() {
                 Open::File(f) => f.flags as u64 & !(O_CLOEXEC as u64),
                 Open::Pipe(p) => p.write as u64,
+                Open::Mem(_, _, ro) => if *ro { 0 } else { 2 },
                 Open::Dir { .. } => 0,
                 _ => 2,
             };
@@ -2015,6 +2251,22 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         }
         4 | 5 | 6 | 7 | 8 | 9 => Ok(0),
         1031 | 1032 => Ok(PIPE_CAP as u64),
+        1033 | 1034 => {
+            let d = ent.d.clone();
+            drop(l);
+            let o = d.lock();
+            match &*o {
+                Open::Mem(m, _, _) => {
+                    if cmd == 1033 {
+                        m.seals.fetch_or(arg as u32, Ordering::SeqCst);
+                        Ok(0)
+                    } else {
+                        Ok(m.seals.load(Ordering::SeqCst) as u64)
+                    }
+                }
+                _ => Err(EINVAL),
+            }
+        }
         _ => Err(EINVAL),
     }
 }
@@ -2317,102 +2569,6 @@ fn sys_select(n: u64, rfds: u64, wfds: u64, efds: u64, timeout: Option<u64>) -> 
 
 // --------------------------------------------------------------- memory
 
-fn find_free(a: &AddressSpace, next: &mut u64, len: u64) -> Result<u64, i64> {
-    let mut va = (*next).max(layout::MMAP_BASE);
-    for _ in 0..4096 {
-        if va + len > layout::MMAP_MAX {
-            va = layout::MMAP_BASE;
-        }
-        if a.range_free(va, len) {
-            *next = va + len;
-            return Ok(va);
-        }
-        va += len.max(0x10_000);
-    }
-    Err(ENOMEM)
-}
-
-fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> R {
-    if len == 0 || off & 0xfff != 0 {
-        return Err(EINVAL);
-    }
-    let len = (len + 0xfff) & !0xfff;
-    if len > 1 << 30 {
-        return Err(ENOMEM);
-    }
-    let anon = flags & 0x20 != 0;
-    let fixed = flags & 0x10 != 0 || flags & 0x10_0000 != 0;
-    let data: Option<Vec<u8>> = if anon {
-        None
-    } else {
-        let d = get_fd(fd)?;
-        let o = d.lock();
-        match &*o {
-            Open::File(f) => {
-                let b = f.bytes();
-                let s = (off as usize).min(b.len());
-                Some(b[s..(s + len as usize).min(b.len())].to_vec())
-            }
-            Open::Dev(Dev::Zero) => None,
-            _ => return Err(ENODEV),
-        }
-    };
-    let (w, x) = (prot & 2 != 0, prot & 4 != 0);
-    let pid = sched::current_pid();
-    process::with_aspace(pid, |a, next| {
-        let va = if fixed {
-            if addr & 0xfff != 0 || addr < 0x1000 || addr + len > layout::USER_TOP {
-                return Err(Error::InvalidArgument);
-            }
-            let mut p = addr;
-            while p < addr + len {
-                a.unmap(p);
-                p += 4096;
-            }
-            addr
-        } else if addr != 0 && addr & 0xfff == 0 && addr >= 0x10_000 && addr + len < layout::STACK_TOP - STACK_BYTES && a.range_free(addr, len) {
-            addr
-        } else {
-            find_free(a, next, len).map_err(|_| Error::NoMemory)?
-        };
-        let mut p = 0;
-        while p < len {
-            if let Err(e) = a.map_new(va + p, w, x && !w) {
-                let mut q = 0;
-                while q < p {
-                    a.unmap(va + q);
-                    q += 4096;
-                }
-                return Err(e);
-            }
-            p += 4096;
-        }
-        if let Some(d) = &data {
-            a.write_bytes(va, d)?;
-        }
-        Ok(va)
-    })
-    .map_err(errno)
-}
-
-const ENODEV: i64 = 19;
-
-fn sys_munmap(addr: u64, len: u64) -> R {
-    if addr & 0xfff != 0 || len == 0 {
-        return Err(EINVAL);
-    }
-    let pid = sched::current_pid();
-    process::with_aspace(pid, |a, _| {
-        let mut p = addr;
-        while p < addr.saturating_add(len) {
-            a.unmap(p);
-            p += 4096;
-        }
-        Ok(0)
-    })
-    .map_err(errno)
-}
-
 fn sys_brk(want: u64) -> R {
     let lx = me();
     let mut l = lx.lock();
@@ -2464,6 +2620,7 @@ fn linux_tid() -> u64 {
 
 fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, _addr2: u64) -> R {
     let pid = sched::current_pid();
+    fault_in(addr, 4, false);
     if addr & 3 != 0 {
         return Err(EINVAL);
     }
@@ -2609,6 +2766,7 @@ fn sys_execve_path(f: &mut Frame, path: String, argv: u64, envp: u64) -> R {
     let (aspace, entry, sp, brk) = build_image(&data, &args, &env, &exe)?;
     let name = args.first().cloned().unwrap_or_else(|| exe.clone());
     process::replace_aspace(aspace, &name).map_err(errno)?;
+    VMS.lock().insert(sched::current_pid(), Arc::new(crate::sync::IrqMutex::new(VmState { vmas: BTreeMap::new(), mmap_next: MMAP_START })));
     {
         let lx = me();
         let mut l = lx.lock();
@@ -2673,6 +2831,8 @@ fn sys_clone(f: &mut Frame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u
     let child = process::fork(pid, if flags & CLONE_CHILD_SETTID != 0 { Some(ctid) } else { None }).map_err(errno)?;
     let lx = me().lock().clone();
     PROCS.lock().insert(child, Arc::new(Mutex::new(lx)));
+    let vs = my_vm().lock().clone();
+    VMS.lock().insert(child, Arc::new(crate::sync::IrqMutex::new(vs)));
     match process::start_linux_thread(child, regs, fs) {
         Ok(tid) => {
             if flags & CLONE_CHILD_CLEARTID != 0 {
@@ -2689,4 +2849,869 @@ fn sys_clone(f: &mut Frame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u
             Err(errno(e))
         }
     }
+}
+
+// ------------------------------------------- memory on demand (VMAs)
+//
+// Linux programs reserve far more address space than they touch (Chrome
+// reserves over a terabyte). Anonymous and file mappings are recorded as
+// areas; a page is allocated (and filled from the file) on its first touch,
+// in the page-fault handler or when a system call reads or writes it.
+
+const PR: u8 = 1;
+const PW: u8 = 2;
+const PX: u8 = 4;
+const MMAP_START: u64 = 0x0000_2000_0000_0000;
+const MMAP_END: u64 = 0x0000_7000_0000_0000;
+/// Pages a Linux process may have (4 GiB).
+const LINUX_PAGES: usize = 1 << 20;
+
+/// File bytes behind part of an area: address `va0` shows `data[off..off+len]`.
+#[derive(Clone)]
+struct FileMap {
+    data: &'static [u8],
+    va0: u64,
+    off: u64,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct Vma {
+    end: u64,
+    prot: u8,
+    file: Option<FileMap>,
+    shm: Option<Arc<MemObj>>,
+}
+
+type Vmas = BTreeMap<u64, Vma>;
+
+/// Remove `[s, e)` from the areas (splitting them); returns the removed pieces.
+fn vma_cut(v: &mut Vmas, s: u64, e: u64) -> Vec<(u64, Vma)> {
+    let keys: Vec<u64> = v.range(..e).filter(|(_, a)| a.end > s).map(|(k, _)| *k).collect();
+    let mut out = Vec::new();
+    for k in keys {
+        let a = v.remove(&k).unwrap();
+        if k < s {
+            v.insert(k, Vma { end: s, ..a.clone() });
+        }
+        if a.end > e {
+            v.insert(e, a.clone());
+        }
+        out.push((k.max(s), Vma { end: a.end.min(e), ..a }));
+    }
+    out
+}
+
+fn vma_find(v: &Vmas, addr: u64) -> Option<(u64, Vma)> {
+    v.range(..=addr).next_back().filter(|(_, a)| addr < a.end).map(|(k, a)| (*k, a.clone()))
+}
+
+fn populate(a: &mut AddressSpace, page: u64, v: &Vma) -> Result<(), Error> {
+    let w = v.prot & PW != 0;
+    let x = v.prot & PX != 0 && (!w || a.allow_wx);
+    let f = a.map_new(page, w, x)?;
+    if let Some(fm) = &v.file {
+        let (s, e) = (page.max(fm.va0), (page + 4096).min(fm.va0 + fm.len));
+        if s < e {
+            let src = &fm.data[(fm.off + s - fm.va0) as usize..(fm.off + e - fm.va0) as usize];
+            let dst = crate::vmm::phys_to_virt(f) + (s - page);
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len()) };
+        }
+    }
+    Ok(())
+}
+
+/// A user page fault in a Linux process: true if it was a first touch of
+/// an area page (now mapped), false if it is a real fault.
+pub fn page_fault(addr: u64, err: u64) -> bool {
+    let pid = sched::current_pid();
+    let Some(vm) = VMS.lock().get(&pid).cloned() else { return false };
+    let found = vma_find(&vm.lock().vmas, addr);
+    let Some((_, v)) = found else { return false };
+    let (write, fetch) = (err & 2 != 0, err & 16 != 0);
+    if err & 1 != 0 || v.prot == 0 || (write && v.prot & PW == 0) || (fetch && v.prot & PX == 0) {
+        return false;
+    }
+    let page = addr & !0xfff;
+    process::with_aspace(pid, |a, _| if a.is_mapped(page) { Ok(()) } else { populate(a, page, &v) }).is_ok()
+}
+
+/// Make sure the pages of `[ptr, ptr+len)` exist before the kernel copies.
+fn fault_in(ptr: u64, len: u64, write: bool) {
+    if len == 0 || ptr >= layout::USER_TOP {
+        return;
+    }
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let mut p = ptr & !0xfff;
+    let end = ptr.saturating_add(len).min(layout::USER_TOP);
+    while p < end {
+        let ok = matches!(crate::aspace::walk(cr3, p), Some((_, true, w)) if w || !write);
+        if !ok && !page_fault(p, if write { 2 } else { 0 }) {
+            return;
+        }
+        p += 4096;
+    }
+}
+
+fn prot_of(prot: u64) -> u8 {
+    let mut p = (prot & 7) as u8;
+    if p & (PW | PX) != 0 {
+        p |= PR;
+    }
+    p
+}
+
+enum Back {
+    Anon,
+    Static(&'static [u8]),
+    Copy(Vec<u8>),
+    Shm(Arc<MemObj>),
+}
+
+fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> R {
+    if len == 0 || off & 0xfff != 0 {
+        return Err(EINVAL);
+    }
+    let len = len.checked_add(0xfff).ok_or(ENOMEM)? & !0xfff;
+    if len > 1 << 44 {
+        return Err(ENOMEM);
+    }
+    let fixed = flags & 0x10 != 0;
+    let noreplace = flags & 0x10_0000 != 0;
+    let shared = flags & 3 == 1;
+    let back = if flags & 0x20 != 0 {
+        Back::Anon
+    } else {
+        let d = get_fd(fd)?;
+        let o = d.lock();
+        match &*o {
+            Open::File(f) => match f.stat {
+                Some(s) => Back::Static(s),
+                None => {
+                    let b = &f.data;
+                    let s = (off as usize).min(b.len());
+                    Back::Copy(b[s..(s + len as usize).min(b.len())].to_vec())
+                }
+            },
+            Open::Mem(m, _, ro) => {
+                if shared && *ro && prot & 2 != 0 {
+                    return Err(EACCES);
+                }
+                if shared {
+                    Back::Shm(m.clone())
+                } else {
+                    Back::Copy(m.read(off as usize, len as usize))
+                }
+            }
+            Open::Dev(Dev::Zero) => Back::Anon,
+            _ => return Err(ENODEV),
+        }
+    };
+    let p = prot_of(prot);
+    let vm = my_vm();
+    let mut l = vm.lock();
+    let va = if fixed || noreplace {
+        if addr & 0xfff != 0 || addr < 0x10000 || addr.checked_add(len).is_none_or(|e| e > layout::USER_TOP) {
+            return Err(EINVAL);
+        }
+        if noreplace && l.vmas.range(..addr + len).any(|(_, a)| a.end > addr) {
+            return Err(EEXIST);
+        }
+        addr
+    } else {
+        let a = (l.mmap_next.max(MMAP_START) + 0xffff) & !0xffff;
+        if a + len > MMAP_END {
+            return Err(ENOMEM);
+        }
+        l.mmap_next = a + len + 0x1_0000;
+        a
+    };
+    vma_cut(&mut l.vmas, va, va + len);
+    let pid = sched::current_pid();
+    let mut vma = Vma { end: va + len, prot: p, file: None, shm: None };
+    let r = process::with_aspace(pid, |a, _| {
+        for pg in a.present_pages(va, len) {
+            a.unmap(pg);
+        }
+        match &back {
+            Back::Anon => {}
+            Back::Static(d) => {
+                let o = (off as usize).min(d.len()) as u64;
+                vma.file = Some(FileMap { data: d, va0: va, off: o, len: (d.len() as u64 - o).min(len) });
+            }
+            Back::Copy(v) => {
+                let mut q = 0;
+                while q < v.len() as u64 {
+                    populate(a, va + q, &vma)?;
+                    q += 4096;
+                }
+                a.write_bytes(va, v)?;
+            }
+            Back::Shm(m) => {
+                let frames = m.frames_for(off as usize + len as usize).ok_or(Error::NoMemory)?;
+                let (w, x) = (p & PW != 0, p & PX != 0 && (p & PW == 0 || a.allow_wx));
+                for i in 0..(len / 4096) as usize {
+                    a.map(va + i as u64 * 4096, frames[off as usize / 4096 + i], w, x, true)?;
+                }
+                vma.shm = Some(m.clone());
+            }
+        }
+        Ok(())
+    });
+    r.map_err(errno)?;
+    l.vmas.insert(va, vma);
+    Ok(va)
+}
+
+fn sys_munmap(addr: u64, len: u64) -> R {
+    if addr & 0xfff != 0 || len == 0 {
+        return Err(EINVAL);
+    }
+    let len = (len + 0xfff) & !0xfff;
+    let vm = my_vm();
+    let mut l = vm.lock();
+    let removed = vma_cut(&mut l.vmas, addr, addr.saturating_add(len));
+    let pid = sched::current_pid();
+    process::with_aspace(pid, |a, _| {
+        for pg in a.present_pages(addr, len) {
+            a.unmap(pg);
+        }
+        Ok(())
+    })
+    .map_err(errno)?;
+    drop(l);
+    drop(removed);
+    Ok(0)
+}
+
+fn sys_mprotect(addr: u64, len: u64, prot: u64) -> R {
+    if addr & 0xfff != 0 {
+        return Err(EINVAL);
+    }
+    let len = (len + 0xfff) & !0xfff;
+    let p = prot_of(prot);
+    let vm = my_vm();
+    let mut l = vm.lock();
+    for (s, v) in vma_cut(&mut l.vmas, addr, addr.saturating_add(len)) {
+        l.vmas.insert(s, Vma { prot: p, ..v });
+    }
+    let pid = sched::current_pid();
+    process::with_aspace(pid, |a, _| {
+        for pg in a.present_pages(addr, len) {
+            a.protect(pg, 4096, p & PW != 0, p & PX != 0);
+        }
+        Ok(())
+    })
+    .map_err(errno)?;
+    Ok(0)
+}
+
+fn sys_madvise(addr: u64, len: u64, advice: u64) -> R {
+    if !matches!(advice, 4 | 8 | 9) {
+        return Ok(0); // hints
+    }
+    // MADV_DONTNEED / FREE / REMOVE: the pages read as zero (or the file) again
+    let len = (len + 0xfff) & !0xfff;
+    let vm = my_vm();
+    let l = vm.lock();
+    let pid = sched::current_pid();
+    process::with_aspace(pid, |a, _| {
+        for pg in a.present_pages(addr, len) {
+            match vma_find(&l.vmas, pg) {
+                Some((_, v)) if v.shm.is_none() => {
+                    a.unmap(pg);
+                }
+                Some(_) => {}
+                None => a.write_bytes(pg, &[0u8; 4096])?,
+            }
+        }
+        Ok(())
+    })
+    .map_err(errno)?;
+    Ok(0)
+}
+
+// ------------------------------------------ shared memory, sockets, events
+
+/// Memory shared between mappings (memfd_create, /dev/shm).
+pub struct MemObj {
+    frames: Mutex<Vec<u64>>,
+    size: AtomicUsize,
+    seals: core::sync::atomic::AtomicU32,
+}
+
+impl MemObj {
+    fn new() -> Arc<MemObj> {
+        Arc::new(MemObj { frames: Mutex::new(Vec::new()), size: AtomicUsize::new(0), seals: core::sync::atomic::AtomicU32::new(0) })
+    }
+    fn frames_for(&self, bytes: usize) -> Option<Vec<u64>> {
+        let mut f = self.frames.lock();
+        while f.len() * 4096 < bytes {
+            let p = crate::pmm::alloc_frame()?;
+            unsafe { core::ptr::write_bytes(crate::vmm::phys_to_virt(p) as *mut u8, 0, 4096) };
+            f.push(p);
+        }
+        Some(f.clone())
+    }
+    fn read(&self, off: usize, len: usize) -> Vec<u8> {
+        let size = self.size.load(Ordering::SeqCst);
+        let end = (off + len).min(size);
+        let mut out = vec![0u8; end.saturating_sub(off)];
+        let f = self.frames.lock();
+        for (i, b) in out.iter_mut().enumerate() {
+            let a = off + i;
+            if let Some(p) = f.get(a / 4096) {
+                *b = unsafe { *((crate::vmm::phys_to_virt(*p) + (a % 4096) as u64) as *const u8) };
+            }
+        }
+        out
+    }
+    fn write(&self, off: usize, data: &[u8]) -> Option<()> {
+        let f = self.frames_for(off + data.len())?;
+        for (i, b) in data.iter().enumerate() {
+            let a = off + i;
+            unsafe { *((crate::vmm::phys_to_virt(f[a / 4096]) + (a % 4096) as u64) as *mut u8) = *b };
+        }
+        self.size.fetch_max(off + data.len(), Ordering::SeqCst);
+        Some(())
+    }
+    fn truncate(&self, n: usize) -> Option<()> {
+        self.frames_for(n)?;
+        self.size.store(n, Ordering::SeqCst);
+        Some(())
+    }
+}
+
+impl Drop for MemObj {
+    fn drop(&mut self) {
+        for p in self.frames.lock().drain(..) {
+            crate::pmm::free_frame(p);
+        }
+    }
+}
+
+static SHM_NAMES: Mutex<BTreeMap<String, Arc<MemObj>>> = Mutex::new(BTreeMap::new());
+
+struct Msg {
+    data: Vec<u8>,
+    fds: Vec<Desc>,
+}
+
+pub struct SockPair {
+    q: [Mutex<VecDeque<Msg>>; 2],
+    open: [core::sync::atomic::AtomicBool; 2],
+}
+
+pub struct SockEnd {
+    p: Arc<SockPair>,
+    side: usize,
+    stream: bool,
+    nb: bool,
+}
+
+impl Drop for SockEnd {
+    fn drop(&mut self) {
+        self.p.open[self.side].store(false, Ordering::SeqCst);
+    }
+}
+
+impl SockEnd {
+    fn pair(stream: bool, nb: bool) -> (SockEnd, SockEnd) {
+        let p = Arc::new(SockPair {
+            q: [Mutex::new(VecDeque::new()), Mutex::new(VecDeque::new())],
+            open: [core::sync::atomic::AtomicBool::new(true), core::sync::atomic::AtomicBool::new(true)],
+        });
+        (SockEnd { p: p.clone(), side: 0, stream, nb }, SockEnd { p, side: 1, stream, nb })
+    }
+    fn peer_open(&self) -> bool {
+        self.p.open[1 - self.side].load(Ordering::SeqCst)
+    }
+    fn readable(&self) -> bool {
+        !self.p.q[self.side].lock().is_empty() || !self.peer_open()
+    }
+}
+
+fn sock_send(p: &Arc<SockPair>, side: usize, data: Vec<u8>, fds: Vec<Desc>) -> R {
+    if !p.open[1 - side].load(Ordering::SeqCst) {
+        return Err(EPIPE);
+    }
+    let n = data.len();
+    p.q[1 - side].lock().push_back(Msg { data, fds });
+    Ok(n as u64)
+}
+
+/// Receive: (bytes, passed descriptors). `None` = would block.
+fn sock_recv(p: &Arc<SockPair>, side: usize, stream: bool, cap: usize, peek: bool) -> Option<(Vec<u8>, Vec<Desc>)> {
+    let mut q = p.q[side].lock();
+    if q.is_empty() {
+        return if p.open[1 - side].load(Ordering::SeqCst) { None } else { Some((Vec::new(), Vec::new())) };
+    }
+    if !stream || peek {
+        let m = if peek { None } else { q.pop_front() };
+        let (d, f) = match &m {
+            Some(m) => (&m.data, &m.fds),
+            None => (&q[0].data, &q[0].fds),
+        };
+        return Some((d[..d.len().min(cap)].to_vec(), if peek { Vec::new() } else { f.clone() }));
+    }
+    let mut out = Vec::new();
+    let mut fds = Vec::new();
+    while out.len() < cap {
+        let Some(m) = q.front_mut() else { break };
+        if !m.fds.is_empty() {
+            if !out.is_empty() {
+                break; // descriptors arrive with the start of their message
+            }
+            fds.append(&mut m.fds);
+        }
+        let take = (cap - out.len()).min(m.data.len());
+        out.extend(m.data.drain(..take));
+        if m.data.is_empty() {
+            q.pop_front();
+        }
+        if !fds.is_empty() {
+            break;
+        }
+    }
+    Some((out, fds))
+}
+
+pub struct EventObj {
+    count: Mutex<u64>,
+    sema: bool,
+}
+
+pub struct TcpSock {
+    k: Option<usize>,
+    owner: u64,
+    nb: bool,
+    rx: Vec<u8>,
+    eof: bool,
+}
+
+impl Drop for TcpSock {
+    fn drop(&mut self) {
+        if let Some(k) = self.k {
+            crate::net::tcp_close(self.owner, k);
+        }
+    }
+}
+
+type EpollSet = Arc<Mutex<Vec<(i32, u32, u64)>>>;
+
+/// Synthetic files under /proc and /sys.
+fn proc_file(p: &str, l: &Lx) -> Option<Vec<u8>> {
+    let si = process::sys_info();
+    let pid = sched::current_pid();
+    Some(match p {
+        "/proc/self/cmdline" => {
+            let mut v = l.exe.as_bytes().to_vec();
+            v.push(0);
+            v
+        }
+        "/proc/self/comm" => format!("{}\n", l.exe.rsplit('/').next().unwrap_or("prog")).into_bytes(),
+        "/proc/self/maps" => {
+            let mut s = String::new();
+            let vm = my_vm();
+            let vg = vm.lock();
+            for (k, v) in vg.vmas.iter() {
+                let pr = |b: u8, c: char| if v.prot & b != 0 { c } else { '-' };
+                s.push_str(&format!("{:x}-{:x} {}{}{}p 00000000 00:00 0\n", k, v.end, pr(PR, 'r'), pr(PW, 'w'), pr(PX, 'x')));
+            }
+            s.push_str(&format!("{:x}-{:x} rw-p 00000000 00:00 0 [stack]\n", layout::STACK_TOP - STACK_BYTES, layout::STACK_TOP));
+            s.into_bytes()
+        }
+        "/proc/self/status" => format!("Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nThreads:\t1\nVmRSS:\t100000 kB\n", l.exe.rsplit('/').next().unwrap_or(""), process::ppid(pid)).into_bytes(),
+        "/proc/self/stat" => format!("{pid} (prog) R {} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n", process::ppid(pid)).into_bytes(),
+        "/proc/self/statm" => b"25000 10000 1000 1 0 10000 0\n".to_vec(),
+        "/proc/self/limits" => b"Limit Soft Limit Hard Limit Units\nMax open files 1024 4096 files\n".to_vec(),
+        "/proc/self/auxv" => vec![0; 16],
+        "/proc/meminfo" => format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", si.mem_total / 1024, si.mem_free / 1024, si.mem_free / 1024).into_bytes(),
+        "/proc/cpuinfo" => {
+            let mut s = String::new();
+            for c in 0..si.cores.max(1) {
+                s.push_str(&format!("processor\t: {c}\nvendor_id\t: GenuineIntel\nmodel name\t: {}\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx avx2\n\n", crate::cpu::brand()));
+            }
+            s.into_bytes()
+        }
+        "/proc/stat" => b"cpu  100 0 100 1000 0 0 0 0 0 0\n".to_vec(),
+        "/proc/version" => b"Linux version 6.8.0-quartzos (QuartzOS Linux compatibility)\n".to_vec(),
+        "/proc/sys/kernel/osrelease" => b"6.8.0-quartzos\n".to_vec(),
+        "/proc/sys/kernel/random/boot_id" | "/proc/sys/kernel/random/uuid" => b"5a1c4f2e-3d0a-4f2e-9c62-0e5b7a1d4c33\n".to_vec(),
+        "/proc/sys/kernel/yama/ptrace_scope" => b"1\n".to_vec(),
+        "/proc/sys/vm/overcommit_memory" => b"0\n".to_vec(),
+        "/proc/sys/fs/inotify/max_user_watches" => b"8192\n".to_vec(),
+        "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => format!("0-{}\n", si.cores.max(1) - 1).into_bytes(),
+        "/etc/machine-id" | "/var/lib/dbus/machine-id" => b"5a1c4f2e3d0a4f2e9c620e5b7a1d4c33\n".to_vec(),
+        _ => return None,
+    })
+}
+
+fn sockaddr_in(addr: u64, len: u64) -> Result<(u32, u16), i64> {
+    let b = rd(addr, len.min(16) as usize)?;
+    if b.len() < 8 || u16::from_le_bytes([b[0], b[1]]) != 2 {
+        return Err(EAFNOSUPPORT);
+    }
+    Ok((u32::from_be_bytes([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]])))
+}
+
+fn sys_socket(domain: u64, ty: u64, _proto: u64) -> R {
+    let nb = ty & 0x800 != 0;
+    let cloexec = ty & 0x8_0000 != 0;
+    let o = match (domain, ty & 0xf) {
+        (2, 1) => Open::Tcp(TcpSock { k: None, owner: sched::current_pid(), nb, rx: Vec::new(), eof: false }),
+        // unix sockets with an address (D-Bus, Pulse): nothing listens here
+        (1, _) => Open::Unbound,
+        (2, 2) => Open::Dns(VecDeque::new()),
+        _ => return Err(EAFNOSUPPORT),
+    };
+    let lx = me();
+    let mut l = lx.lock();
+    add_fd(&mut l, Arc::new(Mutex::new(o)), cloexec, 0)
+}
+
+fn sys_socketpair(domain: u64, ty: u64, _proto: u64, out: u64) -> R {
+    if domain != 1 {
+        return Err(EAFNOSUPPORT);
+    }
+    let nb = ty & 0x800 != 0;
+    let cloexec = ty & 0x8_0000 != 0;
+    let (a, b) = SockEnd::pair(ty & 0xf == 1, nb);
+    let lx = me();
+    let mut l = lx.lock();
+    let x = add_fd(&mut l, Arc::new(Mutex::new(Open::Sock(a))), cloexec, 0)?;
+    let y = add_fd(&mut l, Arc::new(Mutex::new(Open::Sock(b))), cloexec, 0)?;
+    drop(l);
+    let mut v = [0u8; 8];
+    v[..4].copy_from_slice(&(x as u32).to_le_bytes());
+    v[4..].copy_from_slice(&(y as u32).to_le_bytes());
+    wr(out, &v)?;
+    Ok(0)
+}
+
+fn sys_connect(fd: u64, addr: u64, len: u64) -> R {
+    let d = get_fd(fd)?;
+    let mut o = d.lock();
+    match &mut *o {
+        Open::Tcp(t) => {
+            let (ip, port) = sockaddr_in(addr, len)?;
+            let k = crate::net::tcp_connect(t.owner, ip, port).map_err(|_| 111i64)?; // ECONNREFUSED
+            t.k = Some(k);
+            Ok(0)
+        }
+        Open::Unbound => Err(ENOENT),
+        _ => Err(ENOTSOCK),
+    }
+}
+
+const ENOTSOCK: i64 = 88;
+const ENODEV: i64 = 19;
+
+/// Receive on a socket-like descriptor: (data, fds), or EAGAIN.
+fn sock_read(d: &Desc, cap: usize, nb_flag: bool, peek: bool) -> Result<(Vec<u8>, Vec<Desc>), i64> {
+    loop {
+        {
+            let mut o = d.lock();
+            match &mut *o {
+                Open::Sock(s) => {
+                    let (p, side, stream, nb) = (s.p.clone(), s.side, s.stream, s.nb);
+                    drop(o);
+                    if let Some(r) = sock_recv(&p, side, stream, cap, peek) {
+                        return Ok(r);
+                    }
+                    if nb || nb_flag {
+                        return Err(EAGAIN);
+                    }
+                }
+                Open::Tcp(t) => {
+                    let Some(k) = t.k else { return Err(107) }; // ENOTCONN
+                    if t.rx.is_empty() && !t.eof {
+                        let mut buf = vec![0u8; cap.min(64 * 1024)];
+                        let wait = if t.nb || nb_flag { 1 } else { 60_000 };
+                        match crate::net::tcp_recv(t.owner, k, &mut buf, wait) {
+                            Ok(0) => t.eof = true,
+                            Ok(n) => t.rx.extend_from_slice(&buf[..n]),
+                            Err("timed out") => {
+                                if t.nb || nb_flag {
+                                    return Err(EAGAIN);
+                                }
+                                continue;
+                            }
+                            Err(_) => t.eof = true,
+                        }
+                    }
+                    let n = cap.min(t.rx.len());
+                    let v = if peek { t.rx[..n].to_vec() } else { t.rx.drain(..n).collect() };
+                    return Ok((v, Vec::new()));
+                }
+                Open::Unbound => return Err(107),
+                _ => return do_read(d, cap).map(|v| (v, Vec::new())),
+            }
+        }
+        if sched::kill_pending() {
+            return Err(EINTR);
+        }
+        sched::sleep_ms(1);
+    }
+}
+
+fn sock_write(d: &Desc, data: Vec<u8>, fds: Vec<Desc>) -> R {
+    let mut o = d.lock();
+    match &mut *o {
+        Open::Sock(s) => {
+            let (p, side) = (s.p.clone(), s.side);
+            drop(o);
+            sock_send(&p, side, data, fds)
+        }
+        Open::Tcp(t) => {
+            let Some(k) = t.k else { return Err(107) };
+            let owner = t.owner;
+            drop(o);
+            crate::net::tcp_send(owner, k, &data).map(|n| n as u64).map_err(|_| EPIPE)
+        }
+        Open::Unbound => Err(107),
+        _ => {
+            drop(o);
+            do_write(d, &data)
+        }
+    }
+}
+
+fn iov_gather(iov: u64, n: u64) -> Result<Vec<u8>, i64> {
+    let mut v = Vec::new();
+    for i in 0..n.min(1024) {
+        let base = rd_u64(iov + i * 16)?;
+        let len = rd_u64(iov + i * 16 + 8)? as usize;
+        if len > 0 {
+            v.extend(rd(base, len.min(1 << 22))?);
+        }
+    }
+    Ok(v)
+}
+
+fn iov_total(iov: u64, n: u64) -> Result<usize, i64> {
+    let mut t = 0;
+    for i in 0..n.min(1024) {
+        t += rd_u64(iov + i * 16 + 8)? as usize;
+    }
+    Ok(t)
+}
+
+fn iov_scatter(iov: u64, n: u64, mut data: &[u8]) -> Result<(), i64> {
+    for i in 0..n.min(1024) {
+        if data.is_empty() {
+            break;
+        }
+        let base = rd_u64(iov + i * 16)?;
+        let len = (rd_u64(iov + i * 16 + 8)? as usize).min(data.len());
+        wr(base, &data[..len])?;
+        data = &data[len..];
+    }
+    Ok(())
+}
+
+fn sys_sendmsg(fd: u64, msg: u64, _flags: u64) -> R {
+    let d = get_fd(fd)?;
+    let iov = rd_u64(msg + 16)?;
+    let n = rd_u64(msg + 24)?;
+    let ctl = rd_u64(msg + 32)?;
+    let clen = rd_u64(msg + 40)?;
+    let data = iov_gather(iov, n)?;
+    let mut fds = Vec::new();
+    if ctl != 0 && clen >= 16 {
+        let c = rd(ctl, clen.min(4096) as usize)?;
+        let mut o = 0;
+        while o + 16 <= c.len() {
+            let len = u64::from_le_bytes(c[o..o + 8].try_into().unwrap()) as usize;
+            let (level, ty) = (i32::from_le_bytes(c[o + 8..o + 12].try_into().unwrap()), i32::from_le_bytes(c[o + 12..o + 16].try_into().unwrap()));
+            if len < 16 || o + len > c.len() {
+                break;
+            }
+            if level == 1 && ty == 1 {
+                for k in (o + 16..o + len).step_by(4) {
+                    if k + 4 <= o + len {
+                        let f = u32::from_le_bytes(c[k..k + 4].try_into().unwrap());
+                        fds.push(get_fd(f as u64)?);
+                    }
+                }
+            }
+            o += (len + 7) & !7;
+        }
+    }
+    sock_write(&d, data, fds)
+}
+
+fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> R {
+    let d = get_fd(fd)?;
+    let iov = rd_u64(msg + 16)?;
+    let n = rd_u64(msg + 24)?;
+    let ctl = rd_u64(msg + 32)?;
+    let clen = rd_u64(msg + 40)?;
+    let cap = iov_total(iov, n)?;
+    let (data, fds) = sock_read(&d, cap, flags & 0x40 != 0, flags & 2 != 0)?;
+    iov_scatter(iov, n, &data)?;
+    let mut used = 0u64;
+    if !fds.is_empty() && ctl != 0 {
+        let room = ((clen as usize).saturating_sub(16)) / 4;
+        let lx = me();
+        let mut l = lx.lock();
+        let mut nums = Vec::new();
+        for f in fds.into_iter().take(room) {
+            nums.push(add_fd(&mut l, f, flags & 0x4000_0000 != 0, 0)? as u32);
+        }
+        drop(l);
+        let len = 16 + nums.len() * 4;
+        let mut c = Vec::new();
+        c.extend_from_slice(&(len as u64).to_le_bytes());
+        c.extend_from_slice(&1i32.to_le_bytes());
+        c.extend_from_slice(&1i32.to_le_bytes());
+        for x in nums {
+            c.extend_from_slice(&x.to_le_bytes());
+        }
+        wr(ctl, &c)?;
+        used = ((len + 7) & !7) as u64;
+    }
+    wr(msg + 40, &used.to_le_bytes())?;
+    wr(msg + 48, &0u32.to_le_bytes())?;
+    if rd_u64(msg)? != 0 {
+        wr(msg + 8, &0u32.to_le_bytes())?;
+    }
+    Ok(data.len() as u64)
+}
+
+fn sys_eventfd(init: u64, flags: u64) -> R {
+    if flags & !(1 | 0x800 | 0x8_0000) != 0 {
+        return Err(EINVAL); // unknown flags (Chrome probes with ~0)
+    }
+    let e = Arc::new(EventObj { count: Mutex::new(init), sema: flags & 1 != 0 });
+    let lx = me();
+    let mut l = lx.lock();
+    add_fd(&mut l, Arc::new(Mutex::new(Open::Event(e, flags & 0x800 != 0))), flags & 0x8_0000 != 0, 0)
+}
+
+fn sys_memfd(flags: u64) -> R {
+    let lx = me();
+    let mut l = lx.lock();
+    add_fd(&mut l, Arc::new(Mutex::new(Open::Mem(MemObj::new(), 0, false))), flags & 1 != 0, 0)
+}
+
+fn sys_epoll_create(flags: u64) -> R {
+    let lx = me();
+    let mut l = lx.lock();
+    add_fd(&mut l, Arc::new(Mutex::new(Open::Epoll(Arc::new(Mutex::new(Vec::new()))))), flags & 0x8_0000 != 0, 0)
+}
+
+fn epoll_set(fd: u64) -> Result<EpollSet, i64> {
+    let d = get_fd(fd)?;
+    let o = d.lock();
+    match &*o {
+        Open::Epoll(s) => Ok(s.clone()),
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_epoll_ctl(ep: u64, op: u64, fd: u64, ev: u64) -> R {
+    let set = epoll_set(ep)?;
+    get_fd(fd)?;
+    let (events, data) = if ev != 0 {
+        let b = rd(ev, 12)?;
+        (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[4..12].try_into().unwrap()))
+    } else {
+        (0, 0)
+    };
+    let mut s = set.lock();
+    let pos = s.iter().position(|e| e.0 == fd as i32);
+    match (op, pos) {
+        (1, None) => s.push((fd as i32, events, data)),
+        (1, Some(_)) => return Err(EEXIST),
+        (2, Some(i)) => {
+            s.remove(i);
+        }
+        (3, Some(i)) => s[i] = (fd as i32, events, data),
+        _ => return Err(ENOENT),
+    }
+    Ok(0)
+}
+
+fn sys_epoll_wait(ep: u64, out: u64, max: u64, timeout: i64) -> R {
+    let set = epoll_set(ep)?;
+    let deadline = if timeout < 0 { None } else { Some(crate::apic::now_ms() + timeout as u64) };
+    loop {
+        let entries = set.lock().clone();
+        let mut got = Vec::new();
+        for (fd, want, data) in entries {
+            let Ok(d) = get_fd(fd as u64) else {
+                set.lock().retain(|e| e.0 != fd);
+                continue;
+            };
+            let (r, w) = ready(&d);
+            let hup = match &*d.lock() {
+                Open::Sock(s) => !s.peer_open(),
+                Open::Pipe(p) => !p.write && p.p.writers.load(Ordering::SeqCst) == 0,
+                _ => false,
+            };
+            let mut ev = 0u32;
+            if r && want & 1 != 0 {
+                ev |= 1;
+            }
+            if w && want & 4 != 0 {
+                ev |= 4;
+            }
+            if hup {
+                ev |= 0x10 | (want & 0x2000);
+            }
+            if ev != 0 {
+                got.push((ev, data));
+                if got.len() as u64 >= max {
+                    break;
+                }
+            }
+        }
+        if !got.is_empty() || deadline.is_some_and(|t| crate::apic::now_ms() >= t) {
+            let mut b = Vec::new();
+            for (e, d) in &got {
+                b.extend_from_slice(&e.to_le_bytes());
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            wr(out, &b)?;
+            return Ok(got.len() as u64);
+        }
+        if sched::kill_pending() {
+            return Err(EINTR);
+        }
+        sched::sleep_ms(1);
+    }
+}
+
+/// Answer a DNS query (A records) through the network stack's resolver.
+fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
+    if q.len() < 17 {
+        return None;
+    }
+    let mut i = 12;
+    let mut name = String::new();
+    while i < q.len() && q[i] != 0 {
+        let l = q[i] as usize;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(q.get(i + 1..i + 1 + l)?));
+        i += 1 + l;
+    }
+    let qend = i + 5;
+    let qtype = u16::from_be_bytes([*q.get(i + 1)?, *q.get(i + 2)?]);
+    let mut r = q[..qend.min(q.len())].to_vec();
+    r[2] = 0x81;
+    r[3] = 0x80;
+    let ip = if qtype == 1 { crate::net::resolve(&name).ok() } else { None };
+    match ip {
+        Some(ip) => {
+            r[6..8].copy_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            r.extend_from_slice(&ip.to_be_bytes());
+        }
+        None if qtype == 1 => r[3] = 0x83, // name error
+        None => {}
+    }
+    Some(r)
 }

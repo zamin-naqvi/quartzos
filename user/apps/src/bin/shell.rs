@@ -360,6 +360,19 @@ impl Shell {
             }
             "exit" => return Some(rest.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
             "wifi" => self.wifi(&rest),
+            "chrome" => {
+                // Google Chrome (headless) through the Linux layer: renders a
+                // page into home/Pictures/chrome.jpg (open it in Photos)
+                let url = rest.first().copied().unwrap_or("file:///usr/share/quartz/hello.html");
+                let url = if url.contains("://") { String::from(url) } else { format!("https://{url}") };
+                let _ = fs::mkdir("home/Pictures");
+                let args = ["--no-sandbox", "--single-process", "--no-zygote", "--disable-gpu", "--disable-dev-shm-usage", "--headless", "--hide-scrollbars", "--window-size=1280,800", "--screenshot=/home/Pictures/chrome.jpeg", url.as_str()];
+                self.out(&format!("Chrome: opening {url} (takes a while the first time)\n"));
+                self.run("linux/opt/chrome/chrome-headless-shell", &args, background);
+                if fs::size("home/Pictures/chrome.jpeg").is_ok() {
+                    self.out("saved home/Pictures/chrome.jpeg (open Photos to see it)\n");
+                }
+            }
             "linux" | "busybox" | "sh" | "bash" => {
                 // Linux tools (BusyBox): `linux` alone opens a Linux shell
                 let mut args: Vec<&str> = Vec::new();
@@ -372,6 +385,10 @@ impl Shell {
                     args.extend(rest.iter().copied());
                 }
                 self.run("linux/busybox", &args, background);
+            }
+            _ if !cmd.contains('/') && fs::size(&format!("bin/{cmd}")).is_err() && fs::size(&format!("linux/bin/{cmd}")).is_ok() => {
+                // a Linux program from the apps archive (ffmpeg, ffprobe ...)
+                self.run(&format!("linux/bin/{cmd}"), &rest, background);
             }
             _ if !cmd.contains('/') && fs::size(&format!("bin/{cmd}")).is_err() && linux_applet(cmd) => {
                 let mut args: Vec<&str> = vec![cmd];

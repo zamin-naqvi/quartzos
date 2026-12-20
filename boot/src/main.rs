@@ -46,7 +46,12 @@ struct FbRaw {
 }
 
 /// The kernel image, embedded at build time (see build.rs).
-static KERNEL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.bin"));
+/// The ELF parser needs the image 8-byte aligned; `include_bytes!` alone
+/// guarantees nothing.
+#[repr(C, align(4096))]
+struct Aligned<T: ?Sized>(T);
+static KERNEL_ALIGNED: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/kernel.bin")));
+static KERNEL_ELF: &[u8] = &KERNEL_ALIGNED.0;
 
 /// Kernel stack: 128 KiB.
 const KERNEL_STACK_PAGES: usize = 32;
@@ -135,6 +140,7 @@ fn main() -> Status {
     let smbios = find_smbios();
     let (live, part_guid) = boot_source();
     let (img_phys, img_len) = read_own_image();
+    let (apps_phys, apps_len) = read_apps();
     // never handed on: QuartzOS does not call firmware runtime services
     let efi_runtime = 0u64;
     bprintln!("live={live} image={img_len} bytes runtime={efi_runtime:#x}");
@@ -180,6 +186,8 @@ fn main() -> Status {
         loader_image_len: img_len,
         efi_runtime,
         boot_part_guid: part_guid,
+        apps_image: apps_phys,
+        apps_len,
     };
 
     // The kernel reads BootInfo through the HHDM window.
@@ -306,6 +314,38 @@ fn boot_source() -> (bool, [u8; 16]) {
     })()
     .is_some();
     (usb || marker, guid)
+}
+
+/// Read `\QUARTZOS\APPS.TAR` (big programs, e.g. Chrome) if the volume has it.
+fn read_apps() -> (u64, u64) {
+    use uefi::proto::media::file::{File, FileAttribute, FileMode};
+    let r = (|| {
+        let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+        let mut root = fs.open_volume().ok()?;
+        let f = root.open(uefi::cstr16!("\\QUARTZOS\\APPS.TAR"), FileMode::Read, FileAttribute::empty()).ok()?;
+        let mut f = f.into_regular_file()?;
+        f.set_position(u64::MAX).ok()?;
+        let len = f.get_position().ok()? as usize;
+        f.set_position(0).ok()?;
+        if len == 0 || len > 2048 * 1024 * 1024 {
+            return None;
+        }
+        say("QuartzOS loader: loading apps (Chrome)...");
+        let pages = len.div_ceil(4096);
+        let phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).ok()?.as_ptr() as u64;
+        let buf = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, len) };
+        let mut got = 0;
+        while got < len {
+            let end = (got + 8 * 1024 * 1024).min(len);
+            let n = f.read(&mut buf[got..end]).ok()?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        (got == len).then_some((phys, len as u64))
+    })();
+    r.unwrap_or((0, 0))
 }
 
 /// Read our own `\EFI\BOOT\BOOTX64.EFI` into memory (for the installer).

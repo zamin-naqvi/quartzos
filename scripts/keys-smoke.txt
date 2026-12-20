@@ -1,0 +1,25 @@
+{wait:10}
+{enter}
+{wait:3}
+echo SMOKE-SHELL-OK
+{enter}
+{wait:2}
+uname -a
+{enter}
+{wait:3}
+get https://example.com/ smoke.html
+{enter}
+{wait:20}
+wifi
+{enter}
+{wait:2}
+sh /usr/share/quartz/selftest.sh
+{enter}
+{wait:60}
+chrome
+{enter}
+{wait:120}
+ls home/Pictures
+{enter}
+{wait:3}
+

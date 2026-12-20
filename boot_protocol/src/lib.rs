@@ -12,7 +12,7 @@
 pub const BOOT_MAGIC: u64 = 0x_0053_4e4f_5752_414b; // "KARWONS\0"-ish tag
 
 /// Current protocol revision. Bump whenever the layout changes.
-pub const BOOT_PROTOCOL_REVISION: u64 = 3;
+pub const BOOT_PROTOCOL_REVISION: u64 = 4;
 
 /// [`BootInfo::boot_flags`]: running from a live USB stick (not installed).
 pub const BOOT_LIVE: u64 = 1;
@@ -135,6 +135,10 @@ pub struct BootInfo {
     /// Unique GUID of the GPT partition the loader was started from (zero
     /// if unknown), in on-disk byte order.
     pub boot_part_guid: [u8; 16],
+    /// Revision 4: `\\QUARTZOS\\APPS.TAR` from the boot volume (big Linux
+    /// programs such as Chrome), physical address and length; 0 if absent.
+    pub apps_image: u64,
+    pub apps_len: u64,
 }
 
 impl BootInfo {

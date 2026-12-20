@@ -181,35 +181,100 @@ fn read_all(s: &mut TlsStream, limit: usize, progress: &mut impl FnMut(usize)) -
     }
 }
 
-/// HTTP or HTTPS GET: (status, headers, body). Follows up to 4 redirects.
-pub fn http_get(url: &str, mut progress: impl FnMut(usize)) -> core::result::Result<(u32, String, Vec<u8>), String> {
-    let mut url = String::from(url);
-    for _ in 0..5 {
+enum Conn {
+    Plain(TcpStream),
+    Tls(TlsStream),
+}
+
+impl Conn {
+    fn read(&mut self, buf: &mut [u8]) -> core::result::Result<usize, String> {
+        match self {
+            Conn::Plain(s) => s.read(buf, 30_000).map_err(|_| String::from("the download stopped")),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+/// HTTP or HTTPS GET with progress: `progress(body bytes so far, total if
+/// the server said)` returns false to cancel. Follows up to 5 redirects.
+/// Returns (status, headers, body).
+pub fn fetch(url: &str, mut progress: impl FnMut(usize, Option<usize>) -> bool) -> core::result::Result<(u32, String, Vec<u8>), String> {
+    let mut url = String::from(url.trim());
+    for _ in 0..6 {
         let u = parse_url(&url).ok_or_else(|| String::from("that is not a web address"))?;
         let req = alloc::format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: QuartzOS/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.path, u.host);
-        let all = if u.https {
+        let mut conn = if u.https {
             let mut s = tls_connect(&u.host, u.port)?;
             s.write_all(req.as_bytes())?;
-            read_all(&mut s, 32 * 1024 * 1024, &mut progress)?
+            Conn::Tls(s)
         } else {
             let ip = resolve(&u.host).map_err(|_| alloc::format!("could not find {}", u.host))?;
             let s = TcpStream::connect(ip, u.port).map_err(|_| alloc::format!("could not connect to {}", u.host))?;
             s.write_all(req.as_bytes()).map_err(|_| String::from("sending the request failed"))?;
-            s.read_to_end(32 * 1024 * 1024, &mut progress).map_err(|_| String::from("the download stopped"))?
+            Conn::Plain(s)
         };
-        let split = all.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| String::from("the server's answer was not HTTP"))?;
-        let head = String::from_utf8_lossy(&all[..split]).into_owned();
-        let status: u32 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut all: Vec<u8> = Vec::new();
+        let mut head: Option<usize> = None;
+        let mut total: Option<usize> = None;
+        let mut buf = alloc::vec![0u8; 32 * 1024];
+        loop {
+            let n = conn.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+            if head.is_none() {
+                if let Some(p) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head = Some(p);
+                    let h = String::from_utf8_lossy(&all[..p]).to_lowercase();
+                    total = h.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok());
+                    if let Some(t) = total {
+                        all.reserve(t);
+                    }
+                }
+            }
+            let body = head.map_or(0, |h| all.len() - h - 4);
+            if !progress(body, total) {
+                return Err(String::from("cancelled"));
+            }
+            if body > quartz_abi::MAX_FILE {
+                return Err(alloc::format!("the file is larger than {} MB", quartz_abi::MAX_FILE >> 20));
+            }
+            if total.is_some_and(|t| body >= t) {
+                break;
+            }
+        }
+        let split = head.ok_or_else(|| String::from("the server's answer was not HTTP"))?;
+        let headers = String::from_utf8_lossy(&all[..split]).into_owned();
+        let status: u32 = headers.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         if (300..400).contains(&status) {
-            if let Some(loc) = head.lines().find_map(|l| l.strip_prefix("Location: ").or_else(|| l.strip_prefix("location: "))) {
+            if let Some(loc) = headers.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("location") { Some(v.trim()) } else { None }
+            }) {
                 let scheme = if u.https { "https" } else { "http" };
-                url = if loc.starts_with('/') { alloc::format!("{scheme}://{}{}", u.host, loc.trim()) } else { String::from(loc.trim()) };
+                url = if loc.starts_with("//") {
+                    alloc::format!("{scheme}:{loc}")
+                } else if loc.starts_with('/') {
+                    alloc::format!("{scheme}://{}{}", u.host, loc)
+                } else {
+                    String::from(loc)
+                };
                 continue;
             }
         }
-        return Ok((status, head, all[split + 4..].to_vec()));
+        all.drain(..split + 4);
+        return Ok((status, headers, all));
     }
     Err(String::from("too many redirects"))
+}
+
+/// HTTP or HTTPS GET: (status, headers, body). Follows up to 5 redirects.
+pub fn http_get(url: &str, mut progress: impl FnMut(usize)) -> core::result::Result<(u32, String, Vec<u8>), String> {
+    fetch(url, |n, _| {
+        progress(n);
+        true
+    })
 }
 
 /// A Wi-Fi network seen in the last scan.

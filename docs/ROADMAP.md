@@ -321,8 +321,18 @@ including graphical apps.
   BusyBox provides the Linux tools and shell (`linux` in the Terminal, or a
   tool name such as `grep`). Programs in `home/` without the QuartzOS marker
   run as Linux programs.
-- ⬜ Linux: signal handlers, sockets, `/proc`, shared file mappings,
-  more libraries (X11/Wayland, GTK); then Wine on top for Windows programs.
+- ✅ Linux layer grown for big programs: memory on demand (areas filled on
+  first touch, so terabyte reservations cost nothing), memfd and /dev/shm
+  shared memory with seals, Unix socket pairs with descriptor passing,
+  epoll, eventfd, TCP sockets over the QuartzOS stack, a DNS shim, /proc
+  and /sys basics, W+X pages for JIT compilers.
+- ✅ Google Chrome (official headless build) runs and renders pages to
+  pictures: `chrome <link>` saves home/Pictures/chrome.jpeg. No Chrome
+  window yet (needs a display server: X11/Wayland).
+- ✅ FFmpeg runs (every common video/audio format); the Videos app uses it.
+- ✅ Apps archive: `\\QUARTZOS\\APPS.TAR` on the boot drive (Chrome, FFmpeg,
+  their libraries, fonts), loaded by the bootloader, copied by the installer.
+- ⬜ Linux: signal handlers, a display server for Chrome's window, Wine.
 
 **Deliverable:** native applications can run.
 

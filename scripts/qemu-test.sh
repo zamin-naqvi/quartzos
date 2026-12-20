@@ -55,7 +55,7 @@ fi
 ACCEL="-accel tcg"
 [ -w /dev/kvm ] && ACCEL="-accel kvm"
 
-qemu-system-x86_64 -machine $MACHINE $ACCEL -cpu max -m 1024M -smp 4 \
+qemu-system-x86_64 -machine $MACHINE $ACCEL -cpu max -m ${MEM:-1024M} -smp 4 \
   -drive if=pflash,format=raw,unit=0,file=$CODE,readonly=on \
   -drive if=pflash,format=raw,unit=1,file=/tmp/qtest_vars.fd \
   -device ahci,id=ahci \

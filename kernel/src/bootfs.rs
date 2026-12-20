@@ -19,6 +19,21 @@ pub struct Entry {
 }
 
 static INDEX: Once<Vec<Entry>> = Once::new();
+/// The bootloader's apps archive (HHDM address, length), set before `init`.
+static EXTRA: spin::Mutex<(u64, usize)> = spin::Mutex::new((0, 0));
+
+/// The apps archive (empty if the boot drive had none).
+pub fn extra() -> &'static [u8] {
+    let (v, n) = *EXTRA.lock();
+    if v == 0 {
+        return &[];
+    }
+    unsafe { core::slice::from_raw_parts(v as *const u8, n) }
+}
+
+pub fn set_extra(virt: u64, len: usize) {
+    *EXTRA.lock() = (virt, len);
+}
 
 fn octal(field: &[u8]) -> Option<usize> {
     let mut v = 0usize;
@@ -43,10 +58,20 @@ fn cstr(field: &[u8]) -> &[u8] {
 }
 
 fn parse() -> Vec<Entry> {
+    let mut out = parse_tar(ARCHIVE);
+    let (v, n) = *EXTRA.lock();
+    if v != 0 && n > 0 {
+        let extra: &'static [u8] = unsafe { core::slice::from_raw_parts(v as *const u8, n) };
+        out.extend(parse_tar(extra));
+    }
+    out
+}
+
+fn parse_tar(archive: &'static [u8]) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    while off + 512 <= ARCHIVE.len() {
-        let h = &ARCHIVE[off..off + 512];
+    while off + 512 <= archive.len() {
+        let h = &archive[off..off + 512];
         if h.iter().all(|&b| b == 0) {
             break; // end-of-archive marker
         }
@@ -63,7 +88,7 @@ fn parse() -> Vec<Entry> {
         name.extend_from_slice(cstr(&h[0..100]));
         let data_start = off + 512;
         let data_end = data_start + size;
-        if data_end > ARCHIVE.len() {
+        if data_end > archive.len() {
             break;
         }
         if typeflag == b'0' || typeflag == 0 {
@@ -72,7 +97,7 @@ fn parse() -> Vec<Entry> {
                 path = String::from(p);
             }
             if !path.is_empty() {
-                out.push(Entry { path, data: &ARCHIVE[data_start..data_end] });
+                out.push(Entry { path, data: &archive[data_start..data_end] });
             }
         }
         off = data_start + size.div_ceil(512) * 512;

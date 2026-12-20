@@ -233,6 +233,9 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
     serial_println!("self-test: survived the breakpoint, exceptions work");
 
     report_memory(boot_info);
+    if boot_info.revision >= 4 && boot_info.apps_len > 0 {
+        bootfs::set_extra(boot_info.hhdm_offset + boot_info.apps_image, boot_info.apps_len as usize);
+    }
     self_test_processes();
 
     // Phase 8 (first part): PCI, SATA disks, and home/ kept on a data disk.

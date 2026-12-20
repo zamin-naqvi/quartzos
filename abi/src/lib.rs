@@ -193,9 +193,9 @@ pub const FS_APPEND: u64 = 1;
 /// driver yet) and are lost at reboot.
 pub const HOME: &str = "home/";
 /// Largest single file under `home/` (a 4K wallpaper is ~25 MB of RGB).
-pub const MAX_FILE: usize = 32 * 1024 * 1024;
+pub const MAX_FILE: usize = 128 * 1024 * 1024;
 /// Total bytes all files under `home/` may take.
-pub const HOME_CAPACITY: usize = 64 * 1024 * 1024;
+pub const HOME_CAPACITY: usize = 384 * 1024 * 1024;
 
 /// Window protocol (v2), spoken over a channel connected to the port
 /// [`win::PORT`]. Every message starts with a little-endian `u32` opcode.
@@ -637,7 +637,7 @@ pub const MAX_MESSAGE: usize = 4096;
 /// `QueueFull`.
 pub const CHANNEL_QUEUE_DEPTH: usize = 64;
 /// Most threads one process may run at once.
-pub const MAX_THREADS: usize = 32;
+pub const MAX_THREADS: usize = 128;
 /// Most handles one process may hold.
 pub const MAX_HANDLES: usize = 256;
 /// Longest service-port name.

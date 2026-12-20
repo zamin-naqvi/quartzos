@@ -131,3 +131,13 @@ name = "store"
 path = "src/bin/store.rs"
 test = false
 bench = false
+[[bin]]
+name = "videos"
+path = "src/bin/videos.rs"
+test = false
+bench = false
+[[bin]]
+name = "downloads"
+path = "src/bin/downloads.rs"
+test = false
+bench = false

@@ -1009,6 +1009,15 @@ pub fn tcp_recv(owner: u64, k: usize, buf: &mut [u8], timeout: u64) -> Result<us
     r.unwrap_or(Err("timed out"))
 }
 
+/// Data (or the end) waiting on a connection?
+pub fn tcp_readable(owner: u64, k: usize) -> bool {
+    let mut st = STACK.lock();
+    match sock(&mut st, owner, k) {
+        Ok(t) => !t.rcvbuf.is_empty() || t.peer_fin || t.state == TcpState::Closed,
+        Err(_) => true,
+    }
+}
+
 pub fn tcp_close(owner: u64, k: usize) {
     let mut st = STACK.lock();
     if let Ok(t) = sock(&mut st, owner, k) {

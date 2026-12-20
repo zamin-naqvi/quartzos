@@ -83,6 +83,11 @@ struct ShmMapping {
 pub struct AddressSpace {
     pml4: u64,
     pages: usize,
+    /// Most pages this space may hold (Linux programs get more).
+    pub limit: usize,
+    /// Pages may be writable and executable at once (Linux programs with a
+    /// JIT compiler: Chrome's V8, Wine). Native programs keep strict W^X.
+    pub allow_wx: bool,
     shm: Vec<ShmMapping>,
 }
 
@@ -94,7 +99,7 @@ impl AddressSpace {
         for i in 256..512 {
             unsafe { u.add(i).write(k.add(i).read()) };
         }
-        Ok(AddressSpace { pml4, pages: 0, shm: Vec::new() })
+        Ok(AddressSpace { pml4, pages: 0, limit: MAX_USER_PAGES, allow_wx: false, shm: Vec::new() })
     }
 
     pub fn pml4(&self) -> u64 {
@@ -138,10 +143,10 @@ impl AddressSpace {
     /// unless `shared`, the frame becomes owned by this address space.
     pub fn map(&mut self, va: u64, phys: u64, writable: bool, exec: bool, shared: bool) -> Result<(), Error> {
         Self::check_va(va)?;
-        if writable && exec {
+        if writable && exec && !self.allow_wx {
             return Err(Error::InvalidArgument); // W^X
         }
-        if self.pages >= MAX_USER_PAGES {
+        if self.pages >= self.limit {
             return Err(Error::LimitReached);
         }
         let slot = self.leaf_slot(va)?;
@@ -242,6 +247,8 @@ impl AddressSpace {
     /// are not copied.
     pub fn duplicate(&self) -> Result<AddressSpace, Error> {
         let mut out = AddressSpace::new()?;
+        out.limit = self.limit;
+        out.allow_wx = self.allow_wx;
         let l4 = table(self.pml4);
         for i4 in 0..256u64 {
             let e4 = unsafe { l4.add(i4 as usize).read() };
@@ -294,7 +301,7 @@ impl AddressSpace {
                     if writable {
                         n |= RW;
                     }
-                    if !exec || writable {
+                    if !exec || (writable && !self.allow_wx) {
                         n |= NX;
                     }
                     unsafe { slot.write(n) };
@@ -305,6 +312,36 @@ impl AddressSpace {
             }
             a += 4096;
         }
+    }
+
+    /// Mapped pages in `[va, va+len)`, found by walking the tables (fast for
+    /// huge, mostly empty ranges).
+    pub fn present_pages(&self, va: u64, len: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let end = va.saturating_add(len).min(layout::USER_TOP);
+        let mut a = va & !0xfff;
+        while a < end {
+            let mut t = self.pml4;
+            let mut skip = 0u64;
+            for level in (1..=3).rev() {
+                let e = unsafe { table(t).add(idx(a, level)).read() };
+                if e & P == 0 {
+                    skip = 1u64 << (12 + 9 * level);
+                    break;
+                }
+                t = e & ADDR;
+            }
+            if skip != 0 {
+                a = (a & !(skip - 1)) + skip;
+                continue;
+            }
+            let e = unsafe { table(t).add(idx(a, 0)).read() };
+            if e & P != 0 {
+                out.push(a);
+            }
+            a += 4096;
+        }
+        out
     }
 
     /// Copy user memory out through the HHDM (pages must be mapped).

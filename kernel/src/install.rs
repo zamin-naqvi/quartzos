@@ -281,7 +281,7 @@ fn dirent(out: &mut [u8], name: [u8; 11], attr: u8, cluster: u32, size: u32) {
 
 /// Format `sectors` sectors at `base` as FAT32 holding one file,
 /// `\EFI\BOOT\BOOTX64.EFI` = `image`.
-fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8]) -> Result<(), String> {
+fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8], apps: &[u8]) -> Result<(), String> {
     let e = |m: &str| String::from(m);
     let (rsvd, spc, nfat) = (32u64, 2u64, 2u64);
     let fatsz = (sectors - rsvd).div_ceil((256 * spc + nfat) / 2);
@@ -292,10 +292,13 @@ fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8]) -> Result<(), Strin
     }
     let csize = (spc as usize) * SECTOR;
     let file_clusters = image.len().div_ceil(csize) as u64;
-    if 5 + file_clusters > clusters + 2 {
-        return Err(e("the loader does not fit the boot partition"));
+    let apps_clusters = apps.len().div_ceil(csize) as u64;
+    // after the loader: the QUARTZOS folder, then APPS.TAR (big programs)
+    let qdir = 5 + file_clusters;
+    let used = 3 + file_clusters + if apps.is_empty() { 0 } else { 1 + apps_clusters };
+    if used + 2 > clusters + 2 {
+        return Err(e("QuartzOS does not fit the boot partition"));
     }
-    let used = 3 + file_clusters; // root, EFI, BOOT, file
     // boot sector
     let mut bs = vec![0u8; SECTOR];
     bs[0..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
@@ -344,6 +347,13 @@ fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8]) -> Result<(), Strin
         let c = 5 + k;
         set(&mut fat, c, if k + 1 == file_clusters { 0x0fff_ffff } else { (c + 1) as u32 });
     }
+    if !apps.is_empty() {
+        set(&mut fat, qdir, 0x0fff_ffff);
+        for k in 0..apps_clusters {
+            let c = qdir + 1 + k;
+            set(&mut fat, c, if k + 1 == apps_clusters { 0x0fff_ffff } else { (c + 1) as u32 });
+        }
+    }
     for n in 0..nfat {
         blk::write(d, base + rsvd + n * fatsz, &fat).map_err(e)?;
     }
@@ -352,7 +362,31 @@ fn write_esp(d: Disk, base: u64, sectors: u64, image: &[u8]) -> Result<(), Strin
     let mut root = vec![0u8; csize];
     dirent(&mut root[0..32], *b"QUARTZOS   ", 0x08, 0, 0);
     dirent(&mut root[32..64], fat_name("EFI", ""), 0x10, 3, 0);
+    if !apps.is_empty() {
+        dirent(&mut root[64..96], fat_name("QUARTZOS", ""), 0x10, qdir as u32, 0);
+    }
     blk::write(d, at(2), &root).map_err(e)?;
+    if !apps.is_empty() {
+        let mut q = vec![0u8; csize];
+        dirent(&mut q[0..32], *b".          ", 0x10, qdir as u32, 0);
+        dirent(&mut q[32..64], *b"..         ", 0x10, 0, 0);
+        dirent(&mut q[64..96], fat_name("APPS", "TAR"), 0x20, (qdir + 1) as u32, apps.len() as u32);
+        blk::write(d, at(qdir), &q).map_err(e)?;
+        let whole = apps.len() / SECTOR * SECTOR;
+        let piece = 4 * 1024 * 1024;
+        let mut off = 0;
+        while off < whole {
+            let n = (whole - off).min(piece);
+            blk::write(d, at(qdir + 1) + (off / SECTOR) as u64, &apps[off..off + n]).map_err(e)?;
+            off += n;
+            set_step("Copying apps (Chrome, video engine)", 10 + (off * 10 / apps.len().max(1)) as u32);
+        }
+        if whole < apps.len() {
+            let mut tail = vec![0u8; SECTOR];
+            tail[..apps.len() - whole].copy_from_slice(&apps[whole..]);
+            blk::write(d, at(qdir + 1) + (whole / SECTOR) as u64, &tail).map_err(e)?;
+        }
+    }
     let mut efi = vec![0u8; csize];
     dirent(&mut efi[0..32], *b".          ", 0x10, 3, 0);
     dirent(&mut efi[32..64], *b"..         ", 0x10, 0, 0);
@@ -454,14 +488,20 @@ fn run(j: Job) -> Result<String, String> {
     if free_slots.len() < 2 {
         return Err(e("the partition table is full"));
     }
-    let esp = (first, first + ESP_SECTORS - 1);
+    let apps = crate::bootfs::extra();
+    // room for the loader, the apps archive and updates
+    let esp_sectors = (ESP_SECTORS).max(((image.len() + apps.len()) as u64 / SECTOR as u64 + 256 * 2048).div_ceil(2048) * 2048);
+    if sectors < esp_sectors + 512 * 2048 {
+        return Err(format!("QuartzOS with its apps needs at least {} MiB", (esp_sectors + 512 * 2048) / 2048));
+    }
+    let esp = (first, first + esp_sectors - 1);
     let home = (esp.1 + 1, first + sectors - 1);
     let esp_guid = new_guid();
     let _ = &esp_guid;
     let home_guid = new_guid();
     // 1. contents
     set_step("Making the boot partition", 10);
-    write_esp(j.disk, esp.0, ESP_SECTORS, image)?;
+    write_esp(j.disk, esp.0, esp_sectors, image, apps)?;
     set_step("Making your home partition", 82);
     homestore::prepare(j.disk, home.0, home.1 - home.0 + 1, j.flags & F_FILES != 0).map_err(e)?;
     // 2. partition table (primary, then backup)
