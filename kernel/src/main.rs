@@ -300,7 +300,7 @@ fn self_test_processes() {
     let n = bootfs::init();
     memfs::init();
     serial_println!("bootfs: {} files in the boot image", n);
-    for e in bootfs::entries() {
+    for e in bootfs::entries().iter().filter(|e| !e.path.starts_with("linux/")) {
         serial_println!("bootfs:   {:<24} {:>7} bytes", e.path, e.data.len());
     }
     match elf::self_test(bootfs::get("bin/hello")) {

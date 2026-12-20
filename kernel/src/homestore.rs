@@ -44,7 +44,9 @@ const VERSION: u32 = 1;
 const SLOT0: u64 = 8;
 const SECTOR: usize = ahci::SECTOR;
 /// Largest slot: the memfs limit plus metadata headroom.
-const MAX_SLOT_SECTORS: u64 = ((memfs::MAX_TOTAL + 8 * 1024 * 1024) / SECTOR) as u64;
+/// Slot size limit. Fixed (64 MiB of files + 8 MiB): it decides where slot B
+/// sits on the disk, so changing it would hide existing saves.
+const MAX_SLOT_SECTORS: u64 = ((64 * 1024 * 1024 + 8 * 1024 * 1024) / SECTOR) as u64;
 /// Smallest usable disk.
 const MIN_SECTORS: u64 = 4096; // 2 MiB
 

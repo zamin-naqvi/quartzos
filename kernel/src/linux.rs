@@ -1395,11 +1395,13 @@ fn build_stack(a: &mut AddressSpace, argv: &[String], envp: &[String], m: &Loade
 const E2BIG: i64 = 7;
 
 /// A file's contents by Linux path (for the interpreter and `execve`).
-fn read_linux_file(lp: &str, exe: &str) -> Result<(String, Vec<u8>), i64> {
+/// Boot-image files are used in place (Chrome and FFmpeg are hundreds of
+/// megabytes); files from home/ are copied.
+fn read_linux_file(lp: &str, exe: &str) -> Result<(String, alloc::borrow::Cow<'static, [u8]>), i64> {
     match map_path(lp, exe) {
         Node::File(p) => match file_bytes(&p) {
-            Some((Some(s), _)) => Ok((p, s.to_vec())),
-            Some((None, d)) => Ok((p, d)),
+            Some((Some(s), _)) => Ok((p, alloc::borrow::Cow::Borrowed(s))),
+            Some((None, d)) => Ok((p, alloc::borrow::Cow::Owned(d))),
             None => Err(ENOENT),
         },
         Node::Dir(_) => Err(EACCES),

@@ -98,7 +98,8 @@ pub fn init() {
     let Some(d) = pci::find_class(0x02, 0x80).into_iter().find(|d| d.vendor == 0x8086) else { return };
     let mut s = STATUS.lock();
     s.card = format!("{} (8086:{:04x})", card_name(d.device), d.device);
-    s.state = "starting";
+    s.state = "off";
+    s.detail = String::from("turn it on in Settings > Network (or: wifi scan)");
     drop(s);
     crate::serial_println!("wifi: {:02x}:{:02x}.{} {}", d.bus, d.dev, d.func, card_name(d.device));
     *DEV.lock() = Some(d);
@@ -936,6 +937,17 @@ pub fn main() {
     if crate::install::safe_mode() {
         set("off", "safe mode".into());
         return;
+    }
+    // wait until Wi-Fi is wanted
+    if memfs::read(SAVED).is_none() {
+        loop {
+            let wanted = REQS.lock().front().is_some_and(|r| !matches!(r, Req::Disconnect));
+            if wanted {
+                break;
+            }
+            REQS.lock().clear();
+            sched::sleep_ms(200);
+        }
     }
     let Some(fwd) = bootfs::get(FIRMWARE) else {
         set("error", "the Intel firmware file is missing".into());

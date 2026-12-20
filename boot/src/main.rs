@@ -140,7 +140,8 @@ fn main() -> Status {
     let smbios = find_smbios();
     let (live, part_guid) = boot_source();
     let (img_phys, img_len) = read_own_image();
-    let (apps_phys, apps_len) = read_apps();
+    // safe mode boots without the big apps file (Chrome, video engine)
+    let (apps_phys, apps_len) = if safe { (0, 0) } else { read_apps() };
     // never handed on: QuartzOS does not call firmware runtime services
     let efi_runtime = 0u64;
     bprintln!("live={live} image={img_len} bytes runtime={efi_runtime:#x}");
@@ -316,6 +317,21 @@ fn boot_source() -> (bool, [u8; 16]) {
     (usb || marker, guid)
 }
 
+/// A tiny formatter into a byte buffer (no allocator in the loader).
+struct Fmt<'a> {
+    b: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for Fmt<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let k = s.len().min(self.b.len() - self.n);
+        self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+        self.n += k;
+        Ok(())
+    }
+}
+
 /// Read `\QUARTZOS\APPS.TAR` (big programs, e.g. Chrome) if the volume has it.
 fn read_apps() -> (u64, u64) {
     use uefi::proto::media::file::{File, FileAttribute, FileMode};
@@ -335,6 +351,7 @@ fn read_apps() -> (u64, u64) {
         let phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).ok()?.as_ptr() as u64;
         let buf = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, len) };
         let mut got = 0;
+        let mut shown = 0;
         while got < len {
             let end = (got + 8 * 1024 * 1024).min(len);
             let n = f.read(&mut buf[got..end]).ok()?;
@@ -342,6 +359,14 @@ fn read_apps() -> (u64, u64) {
                 break;
             }
             got += n;
+            if got - shown >= 64 * 1024 * 1024 || got == len {
+                shown = got;
+                let mut line = [0u8; 64];
+                let mut w = Fmt { b: &mut line, n: 0 };
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("QuartzOS loader: apps {} of {} MB", got >> 20, len >> 20));
+                let n = w.n;
+                say(core::str::from_utf8(&line[..n]).unwrap_or(""));
+            }
         }
         (got == len).then_some((phys, len as u64))
     })();

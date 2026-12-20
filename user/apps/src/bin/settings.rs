@@ -1356,7 +1356,7 @@ fn page_wifi(st: &mut St, c: &mut Canvas, lay: &mut Lay, s: &Settings) {
         net::wifi_disconnect();
     }
     let sx = if on { r.x + r.w - 16 - gui::text_width("Disconnect", 13, true) - 40 } else { r.x + r.w - 16 };
-    if state != "scanning" && state != "starting" && small_button(&mut st.ui, c, sx, by, "Scan") {
+    if state != "scanning" && state != "starting" && small_button(&mut st.ui, c, sx, by, if state == "off" { "Turn on" } else { "Scan" }) {
         net::wifi_scan();
     }
 

@@ -21,7 +21,7 @@ pub const HEAP_BASE: u64 = 0xffff_c000_0000_0000;
 /// Smallest heap (enough for a 1280x800 desktop).
 const HEAP_MIN: usize = 32 * 1024 * 1024;
 /// Largest heap (the virtual window reserved for it).
-const HEAP_MAX: usize = 2048 * 1024 * 1024;
+const HEAP_MAX: usize = 1024 * 1024 * 1024;
 
 static SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -63,7 +63,7 @@ pub fn init(screen_bytes: usize) {
     // the screen buffers, plus 1/32 of RAM for everything else (file data,
     // the log, window lists), within [32 MiB, 512 MiB] and half of free RAM
     let free = pmm::free_frames() * 4096;
-    let want = (24 * 1024 * 1024 + screen_bytes * 7 + free / 16).max(HEAP_MIN);
+    let want = (24 * 1024 * 1024 + screen_bytes * 7 + free / 32).max(HEAP_MIN);
     let size = want.min(HEAP_MAX).min((free / 2).max(HEAP_MIN)) & !0xfff;
     let flags = Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE;
     let pages = size / 4096;
